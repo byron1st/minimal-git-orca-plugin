@@ -66,6 +66,7 @@ export default defineConfig({
   test: {
     root,
     restoreMocks: true,
+    unstubEnvs: true,
     coverage: { include: ["src/**/*.{ts,tsx}"] },
     projects: [
       {
@@ -84,6 +85,8 @@ export default defineConfig({
           environment: "node",
           include: ["src/**/*.test.ts"],
           exclude: ["src/panel/**"],
+          // The worker tests run hundreds of real Git commands.
+          testTimeout: 20_000,
         },
       },
     ],

@@ -1,0 +1,89 @@
+import { createHash } from "node:crypto";
+import type { GraphPage, RepoState, Worktree } from "../../protocol";
+import { fitting, jsonBytes, RESPONSE_BUDGET } from "./budget";
+import { readLog } from "./log";
+import { readRefs, splitRemotePath, type Refs } from "./refs";
+import { listRemotes } from "./remote";
+import type { Repo } from "./repo";
+import { readStatus } from "./status";
+import { listWorktrees } from "./worktree";
+
+export async function readState(repo: Repo, signal?: AbortSignal): Promise<RepoState> {
+  const [snapshot, remotes] = await Promise.all([
+    readSnapshot(repo, { track: true }, signal),
+    listRemotes(repo, signal),
+  ]);
+  const { refs, worktrees, status } = snapshot;
+  // `git svn` keeps refs such as `refs/remotes/trunk`, which are no branch of a remote.
+  const remoteBranches = refs.remoteBranches
+    .map(({ path, commit }) => ({ ...splitRemotePath(path, remotes), commit }))
+    .filter(({ branch }) => branch !== "" && branch !== "HEAD");
+
+  let budget = RESPONSE_BUDGET - jsonBytes([worktrees, remotes, status]);
+  const branches = refs.branches.slice(0, fitting(refs.branches, budget));
+  budget -= jsonBytes(branches);
+  // Tags can take what they need up to half, so that neither list pushes the other out.
+  const forTags = Math.min(jsonBytes(refs.tags), budget / 2);
+  const keptRemoteBranches = remoteBranches.slice(0, fitting(remoteBranches, budget - forTags));
+  const tags = refs.tags.slice(0, fitting(refs.tags, budget - jsonBytes(keptRemoteBranches)));
+
+  return {
+    head: status.head,
+    branches,
+    branchesTruncated: branches.length < refs.branches.length,
+    remoteBranches: keptRemoteBranches,
+    remoteBranchesTruncated: keptRemoteBranches.length < remoteBranches.length,
+    tags,
+    tagsTruncated: tags.length < refs.tags.length,
+    worktrees,
+    remotes,
+    changedFiles: status.changedFiles,
+    fingerprint: fingerprintOf(snapshot),
+    tips: digest(tipCommits(refs, worktrees)),
+  };
+}
+
+export async function readFingerprint(repo: Repo, signal?: AbortSignal): Promise<string> {
+  return fingerprintOf(await readSnapshot(repo, { track: false }, signal));
+}
+
+export async function readGraphPage(
+  repo: Repo,
+  { skip, limit }: { skip: number; limit: number },
+  signal?: AbortSignal,
+): Promise<GraphPage> {
+  const [refs, worktrees] = await Promise.all([readRefs(repo, { track: false }, signal), listWorktrees(repo, signal)]);
+  const tips = tipCommits(refs, worktrees);
+  return { ...(await readLog(repo, { tips, skip, limit }, signal)), tips: digest(tips) };
+}
+
+type Snapshot = { refs: Refs; worktrees: Worktree[]; status: Awaited<ReturnType<typeof readStatus>> };
+
+async function readSnapshot(repo: Repo, options: { track: boolean }, signal?: AbortSignal): Promise<Snapshot> {
+  const [refs, worktrees, status] = await Promise.all([
+    readRefs(repo, options, signal),
+    listWorktrees(repo, signal),
+    readStatus(repo, signal),
+  ]);
+  return { refs, worktrees, status };
+}
+
+/** Leaves out ahead, behind and gone: they follow from the refs, and a check does not compute them. */
+function fingerprintOf({ refs, worktrees, status }: Snapshot): string {
+  const branches = refs.branches.map(({ name, commit, upstream }) => [
+    name,
+    commit,
+    upstream && [upstream.remote, upstream.branch, upstream.ref],
+  ]);
+  return digest([branches, refs.remoteBranches, refs.tags, worktrees, status]);
+}
+
+/** Where the graph starts. Stashes are in none of these. */
+function tipCommits({ branches, remoteBranches, tags }: Refs, worktrees: Worktree[]): string[] {
+  const commits = [...branches, ...remoteBranches, ...tags, ...worktrees].map(({ commit }) => commit);
+  return [...new Set(commits.filter((commit) => commit !== null))].sort();
+}
+
+function digest(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
