@@ -1,8 +1,12 @@
 import { useId, useState } from "react";
-import type { RepoState } from "../../protocol";
+import type { AppError, RemoteTags, RepoState } from "../../protocol";
 import type { PanelHost } from "../host/types";
 import { describeFailure, type DialogWork } from "../state/dialogWork";
+import { defaultRemote } from "../state/labels";
+import { pushRef } from "../state/push";
+import type { PushTarget } from "../state/targets";
 import Dialog, { CommitChip } from "./Dialog";
+import { RemoteField } from "./PushDialog";
 
 type NameFieldProps = {
   label: string;
@@ -56,10 +60,14 @@ type CreateProps = {
   commit: string;
   subject: string | undefined;
   work: DialogWork;
+  onRemoteTags(remote: string, change: (known?: RemoteTags) => RemoteTags): void;
+  /** The tag is made, but the push after that has failed. */
+  onNotPushed(target: PushTarget, remote: string): void;
   onClose(): void;
 };
 
-export function CreateDialog({ host, workspaceId, state, kind, commit, subject, work, onClose }: CreateProps) {
+export function CreateDialog(props: CreateProps) {
+  const { host, workspaceId, state, kind, commit, subject, work, onRemoteTags, onNotPushed, onClose } = props;
   const field = useName(
     "",
     (kind === "branch" ? state.branches : state.tags).map(({ name }) => name),
@@ -67,18 +75,33 @@ export function CreateDialog({ host, workspaceId, state, kind, commit, subject, 
   );
   const [message, setMessage] = useState("");
   const messageId = useId();
+  /** Where "Create and push" goes. */
+  const [remote, setRemote] = useState(() => defaultRemote(state));
+  const [isPushing, setIsPushing] = useState(false);
   const canSend = field.canSend && work.busy === null;
 
-  async function create(): Promise<void> {
+  async function createBranch(): Promise<void> {
     const { name } = field;
-    const input = { workspaceId, name, commit };
-    const created = await work.change(
-      kind === "branch"
-        ? host.request("branch.create", input)
-        : host.request("tag.create", { ...input, message: message.trim() }),
-    );
-    if (created.ok) return work.finish(`Created ${kind} ${name}`);
-    const { error } = created;
+    const created = await work.change(host.request("branch.create", { workspaceId, name, commit }));
+    if (!created.ok) return refuse(name, created.error);
+    work.finish(`Created branch ${name}`);
+  }
+
+  async function createTag(pushTo: string | null): Promise<void> {
+    const { name } = field;
+    const input = { workspaceId, name, commit, message: message.trim() };
+    const created = await work.change(host.request("tag.create", input));
+    if (!created.ok) return refuse(name, created.error);
+    if (pushTo === null) return work.finish(`Created tag ${name}`);
+    setIsPushing(true);
+    const target = { kind: "tag" as const, name, objectId: created.value.objectId };
+    const problem = await pushRef({ host, workspaceId, work, onRemoteTags }, target, pushTo, { isNew: true });
+    if (!problem) return;
+    onNotPushed(target, pushTo);
+    work.fail(problem);
+  }
+
+  function refuse(name: string, error: AppError): void {
     if (error.code === "invalid_name" || error.code === "ref_exists") {
       return field.setRefusal({ name, message: error.message });
     }
@@ -90,11 +113,23 @@ export function CreateDialog({ host, workspaceId, state, kind, commit, subject, 
       title={`Create ${kind}`}
       locked={work.busy !== null}
       buttons={
-        <button type="submit" className="button button-primary" aria-disabled={!canSend}>
-          Create
-        </button>
+        <>
+          {kind === "tag" && remote !== null && (
+            <button
+              type="button"
+              className="button button-outline"
+              aria-disabled={!canSend}
+              onClick={() => void (canSend && createTag(remote))}
+            >
+              {isPushing ? "Pushing…" : "Create and push"}
+            </button>
+          )}
+          <button type="submit" className="button button-primary" aria-disabled={!canSend}>
+            Create
+          </button>
+        </>
       }
-      onSubmit={() => void (canSend && create())}
+      onSubmit={() => void (canSend && (kind === "tag" ? createTag(null) : createBranch()))}
       onClose={onClose}
     >
       <CommitChip hash={commit} subject={subject} />
@@ -119,6 +154,15 @@ export function CreateDialog({ host, workspaceId, state, kind, commit, subject, 
             With a message the tag is annotated. Without one it is lightweight.
           </span>
         </div>
+      )}
+      {kind === "tag" && remote !== null && state.remotes.length > 1 && (
+        <RemoteField
+          label="Remote to push to"
+          remotes={state.remotes}
+          value={remote}
+          locked={work.busy !== null}
+          onChange={setRemote}
+        />
       )}
     </Dialog>
   );

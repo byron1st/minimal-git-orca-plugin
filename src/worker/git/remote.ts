@@ -4,6 +4,7 @@ import type { RunResult } from "../exec/runner";
 import { fitting, RESPONSE_BUDGET } from "./budget";
 import { REQUEST_TIMEOUT_MS } from "./change";
 import { readGit, runRemoteGit, type Repo } from "./repo";
+import { listCheckouts } from "./worktree";
 import { withWriteLock } from "./writeLock";
 
 /** Names of the remotes that have a URL. */
@@ -15,13 +16,33 @@ export async function listRemotes(repo: Repo, signal?: AbortSignal): Promise<str
 
 const timeLeft = (deadline: number) => Math.max(1_000, deadline - performance.now());
 
+/** Updates what the settings of the remote name. Never overwrites a local tag, nor a local branch that has other commits. */
 export async function fetchRemote(repo: Repo, remote: string, deadline: number, signal?: AbortSignal): Promise<void> {
   await withWriteLock(repo.key, { signal, timeoutMs: REQUEST_TIMEOUT_MS }, async () => {
-    for (const argv of await fetchCommands(repo, remote, signal)) {
+    for (const { argv, isForBranches } of await fetchCommands(repo, remote, signal)) {
       // Without `signal`: a fetch that has started runs to its end.
-      await runRemoteGit(repo, argv, { timeoutMs: timeLeft(deadline) }, isOnlyTagClash);
+      await runRemoteGit(repo, argv, { timeoutMs: timeLeft(deadline) }, (result) =>
+        keptOnlyOurs(result, isForBranches),
+      );
     }
   });
+}
+
+/** Gets a commit that is the tip of a branch on the remote, given by its name or address, if it is not here yet. */
+export async function fetchCommit(
+  repo: Repo,
+  remote: string,
+  commit: string,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  const found = await readGit(repo, ["cat-file", "--batch-check"], { signal, stdin: `${commit}\n` });
+  if (!found.endsWith("missing\n")) return;
+  // Only the objects: no ref and no FETCH_HEAD.
+  const options = ["--no-recurse-submodules", "--no-tags", "--no-write-fetch-head"];
+  await withWriteLock(repo.key, { signal, timeoutMs: timeLeft(deadline) }, () =>
+    runRemoteGit(repo, ["fetch", ...options, "--", remote, commit], { timeoutMs: timeLeft(deadline) }),
+  );
 }
 
 /** Asks a remote for its tags. Git keeps no record of them. */
@@ -67,8 +88,14 @@ export async function requireRemote(repo: Repo, remote: string, signal?: AbortSi
   throw new AppFailure({ code: "git_failed", message: "This remote does not exist anymore." }, "unknown remote");
 }
 
-async function fetchCommands(repo: Repo, remote: string, signal?: AbortSignal): Promise<string[][]> {
-  await requireRemote(repo, remote, signal);
+type FetchCommand = {
+  argv: string[];
+  /** Whether it can write local branches. */
+  isForBranches: boolean;
+};
+
+/** What the settings say to fetch from a remote. */
+async function readRefspecs(repo: Repo, remote: string, signal?: AbortSignal): Promise<string[]> {
   const output = await readGit(
     repo,
     ["config", "-z", "--get-all", `remote.${remote}.fetch`],
@@ -76,41 +103,115 @@ async function fetchCommands(repo: Repo, remote: string, signal?: AbortSignal): 
     // 1 means that there is none.
     ({ exitCode }) => exitCode === 1,
   );
-  const refspecs = output.split("\0").filter(Boolean);
-  // A submodule has remotes and settings of its own.
+  return output.split("\0").filter(Boolean);
+}
+
+/**
+ * Whether Git keeps its record of where `ref` is on the remote in a local branch or tag. After a push it would
+ * overwrite or delete that one without a check.
+ */
+export async function isTrackedByLocalRef(
+  repo: Repo,
+  remote: string,
+  ref: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  // Git takes the first refspec that matches.
+  const refspec = (await readRefspecs(repo, remote, signal)).find((each) => {
+    const [before, after] = each.replace(/^\+/, "").split(":")[0].split("*");
+    if (destination(each) === "") return false;
+    if (after === undefined) return before === ref;
+    return ref.length >= before.length + after.length && ref.startsWith(before) && ref.endsWith(after);
+  });
+  return refspec !== undefined && /^refs\/(heads|tags)\//.test(localName(refspec, ref));
+}
+
+/** The refspecs of the settings, but so that none of them can lose a tag or a commit of a branch that is only here. */
+async function fetchCommands(repo: Repo, remote: string, signal?: AbortSignal): Promise<FetchCommand[]> {
+  await requireRemote(repo, remote, signal);
+  const refspecs = await readRefspecs(repo, remote, signal);
+  // A submodule has remotes and settings of its own. Refspecs on the command line take the place of the configured
+  // ones, which Git would follow as well without the `--refmap`.
   const fetch = (prune: "--prune" | "--no-prune", tags: "--tags" | "--no-tags", ...chosen: string[]) => [
-    ...["fetch", "--no-recurse-submodules", prune, "--no-prune-tags", tags, "--", remote],
-    ...chosen,
+    // Without a look at forced updates, Git takes every update for one that loses nothing.
+    ...["fetch", "--show-forced-updates", "--no-recurse-submodules", prune, "--no-prune-tags", tags],
+    ...(chosen.length > 0 ? ["--refmap="] : []),
+    ...["--", remote, ...chosen],
   ];
-  const fetchTags = fetch("--no-prune", "--no-tags", "refs/tags/*:refs/tags/*");
 
-  // A configured refspec for tags would delete tags that are only here and overwrite those that differ. Refspecs on
-  // the command line take the place of the configured ones.
+  // A configured refspec for tags would delete tags that are only here and overwrite those that differ.
   const others = refspecs.filter((refspec) => !destination(refspec).startsWith("refs/tags/"));
-  if (others.length === 0 && refspecs.length > 0) return [fetchTags];
-  // So would one for everything, as in a mirror clone. It gets the tags left out, and they come on their own.
-  if (others.some((refspec) => isPatternForTags(destination(refspec)))) {
-    return [fetch("--no-prune", "--no-tags", ...others, "^refs/tags/*"), fetchTags];
+  const exclusions = others.filter((refspec) => refspec.startsWith("^"));
+  const chosen = others.filter((refspec) => !refspec.startsWith("^"));
+  // Outside of `refs/remotes/`, pruning would delete refs that are only here.
+  const isSafeToPrune = (refspec: string) => /^(refs\/remotes\/|$)/.test(destination(refspec));
+  if (chosen.every(isSafeToPrune) && (others.length > 0 || refspecs.length === 0)) {
+    const argv = fetch("--prune", "--tags", ...(others.length < refspecs.length ? others : []));
+    return [{ argv, isForBranches: false }];
   }
-  // Outside of `refs/remotes/`, as in many bare repositories, pruning would delete branches that are only here.
-  const isSafeToPrune = others.map(destination).every((ref) => ref === "" || ref.startsWith("refs/remotes/"));
+
+  // One for everything, as in a mirror clone, would overwrite tags and branches too.
+  const isForAll = (refspec: string) => includesFolder(destination(refspec), "refs/tags/");
+  const isForBranches = (refspec: string) =>
+    destination(refspec).startsWith("refs/heads/") || includesFolder(destination(refspec), "refs/heads/");
+  // Without a `+`, Git keeps a branch that has commits of its own. Nor does it ever overwrite a tag then.
+  const branches = chosen
+    .filter(isForBranches)
+    .map((refspec) => (isForAll(refspec) ? "refs/heads/*:refs/heads/*" : refspec.replace(/^\+/, "")));
+  const isSameName = (refspec: string) => fullLocalName(refspec.split(":")[0]) === destination(refspec);
+  const sameName = branches.filter(isSameName);
+  // Git refuses all of a fetch that includes a branch which is checked out. An exclusion has the name on the remote, so
+  // it only helps where both are the same.
+  const checkouts = sameName.length > 0 ? await listCheckouts(repo, signal) : [];
+  const checkedOut = checkouts.map(({ branch }) => `^refs/heads/${branch}`);
+
+  // One by one, since an exclusion counts for every refspec of a command, and so does pruning.
+  const command = (prune: "--prune" | "--no-prune", isForBranches: boolean, group: string[], ...excluded: string[]) =>
+    group.length > 0 ? [{ argv: fetch(prune, "--no-tags", ...group, ...exclusions, ...excluded), isForBranches }] : [];
+  const elsewhere = chosen.filter((refspec) => !isForBranches(refspec) && !isSafeToPrune(refspec));
   return [
-    fetch(isSafeToPrune ? "--prune" : "--no-prune", "--tags", ...(others.length < refspecs.length ? others : [])),
+    ...command("--no-prune", false, chosen.filter(isForAll), "^refs/tags/*", "^refs/heads/*"),
+    ...command("--no-prune", false, elsewhere),
+    ...command("--prune", false, chosen.filter(isSafeToPrune)),
+    ...command("--no-prune", true, ["refs/tags/*:refs/tags/*", ...sameName], ...checkedOut),
+    ...command(
+      "--no-prune",
+      true,
+      branches.filter((refspec) => !isSameName(refspec)),
+    ),
   ];
 }
 
-/** Whether a pattern such as `refs/*` takes in `refs/tags/`. */
-function isPatternForTags(ref: string): boolean {
-  return ref.includes("*") && "refs/tags/".startsWith(ref.slice(0, ref.indexOf("*")));
+/** Whether a pattern such as `refs/*` takes in all of a folder such as `refs/tags/`. */
+function includesFolder(pattern: string, folder: string): boolean {
+  return pattern.includes("*") && folder.startsWith(pattern.slice(0, pattern.indexOf("*")));
 }
 
-/** The local side of a refspec such as `+refs/heads/*:refs/remotes/origin/*`. Empty when it has none. */
+/** The local side of a refspec such as `+refs/heads/*:refs/remotes/origin/*`, in full. Empty when it has none. */
 function destination(refspec: string): string {
-  return refspec.split(":")[1] ?? "";
+  return fullLocalName(refspec.split(":")[1] ?? "");
 }
 
-/** Git ends with 1 when it keeps a local tag that differs from the remote one, although it fetched all the rest. */
-function isOnlyTagClash({ exitCode, stderr }: RunResult): boolean {
+/** How Git reads a short name on the local side. */
+function fullLocalName(ref: string): string {
+  if (ref === "" || ref.startsWith("refs/")) return ref;
+  return /^(heads|tags|remotes)\//.test(ref) ? `refs/${ref}` : `refs/heads/${ref}`;
+}
+
+/** Where a refspec that matches `ref` puts it here. */
+function localName(refspec: string, ref: string): string {
+  const [before, after = ""] = refspec.replace(/^\+/, "").split(":")[0].split("*");
+  return destination(refspec).replace("*", () => ref.slice(before.length, ref.length - after.length));
+}
+
+/**
+ * Git ends with 1 when it keeps a local tag that differs from the remote one, although it fetched all the rest. The
+ * same goes for a branch.
+ */
+function keptOnlyOurs({ exitCode, stderr }: RunResult, isForBranches: boolean): boolean {
+  const reason = isForBranches
+    ? /\((would clobber existing tag|non-fast-forward)\)$/
+    : /\(would clobber existing tag\)$/;
   const refused = stderr.split("\n").filter((line) => line.startsWith(" ! "));
-  return exitCode === 1 && refused.length > 0 && refused.every((line) => line.endsWith("(would clobber existing tag)"));
+  return exitCode === 1 && refused.length > 0 && refused.every((line) => reason.test(line));
 }

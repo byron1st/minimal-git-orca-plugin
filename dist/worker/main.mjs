@@ -318,400 +318,6 @@ function fitting(items, budget) {
 	const end = items.findIndex((item) => (used += jsonBytes(item) + 1) > budget);
 	return end === -1 ? items.length : end;
 }
-// src/worker/git/remote.ts
-/** Names of the remotes that have a URL. */
-async function listRemotes(repo, signal) {
-	const names = (await readGit(repo, [
-		"config",
-		"--list",
-		"--name-only",
-		"-z"
-	], { signal })).split("\0").flatMap((key) => /^remote\.(.+)\.url$/s.exec(key)?.[1] ?? []);
-	return [...new Set(names)];
-}
-var timeLeft = (deadline) => Math.max(1e3, deadline - performance.now());
-async function fetchRemote(repo, remote, deadline, signal) {
-	await withWriteLock(repo.key, {
-		signal,
-		timeoutMs: REQUEST_TIMEOUT_MS
-	}, async () => {
-		for (const argv of await fetchCommands(repo, remote, signal)) await runRemoteGit(repo, argv, { timeoutMs: timeLeft(deadline) }, isOnlyTagClash);
-	});
-}
-/** Asks a remote for its tags. Git keeps no record of them. */
-async function readRemoteTags(repo, remote, deadline, signal) {
-	const tags = (await readRemoteRefs(repo, remote, null, {
-		deadline,
-		signal
-	})).map(({ ref, objectId }) => ({
-		name: ref.slice(10),
-		objectId
-	}));
-	const kept = tags.slice(0, fitting(tags, RESPONSE_BUDGET));
-	return {
-		tags: kept,
-		truncated: kept.length < tags.length
-	};
-}
-/** Asks a remote, given by its name or address, where these refs are, by their full names, or all of its tags. Leaves out those it lacks. */
-async function readRemoteRefs(repo, remote, refs, { deadline, signal }) {
-	return (await runRemoteGit(repo, [
-		"ls-remote",
-		...refs ? [] : ["--tags"],
-		"--refs",
-		"--",
-		remote,
-		...refs ?? []
-	], {
-		timeoutMs: timeLeft(deadline),
-		signal
-	})).split("\n").filter(Boolean).map((line) => {
-		const [objectId, ref] = line.split("	");
-		return {
-			ref,
-			objectId
-		};
-	}).filter(({ ref }) => refs === null || refs.includes(ref));
-}
-async function requireRemote(repo, remote, signal) {
-	if ((await listRemotes(repo, signal)).includes(remote)) return;
-	throw new AppFailure({
-		code: "git_failed",
-		message: "This remote does not exist anymore."
-	}, "unknown remote");
-}
-async function fetchCommands(repo, remote, signal) {
-	await requireRemote(repo, remote, signal);
-	const refspecs = (await readGit(repo, [
-		"config",
-		"-z",
-		"--get-all",
-		`remote.${remote}.fetch`
-	], { signal }, ({ exitCode }) => exitCode === 1)).split("\0").filter(Boolean);
-	const fetch = (prune, tags, ...chosen) => [...[
-		"fetch",
-		"--no-recurse-submodules",
-		prune,
-		"--no-prune-tags",
-		tags,
-		"--",
-		remote
-	], ...chosen];
-	const fetchTags = fetch("--no-prune", "--no-tags", "refs/tags/*:refs/tags/*");
-	const others = refspecs.filter((refspec) => !destination(refspec).startsWith("refs/tags/"));
-	if (others.length === 0 && refspecs.length > 0) return [fetchTags];
-	if (others.some((refspec) => isPatternForTags(destination(refspec)))) return [fetch("--no-prune", "--no-tags", ...others, "^refs/tags/*"), fetchTags];
-	return [fetch(others.map(destination).every((ref) => ref === "" || ref.startsWith("refs/remotes/")) ? "--prune" : "--no-prune", "--tags", ...others.length < refspecs.length ? others : [])];
-}
-/** Whether a pattern such as `refs/*` takes in `refs/tags/`. */
-function isPatternForTags(ref) {
-	return ref.includes("*") && "refs/tags/".startsWith(ref.slice(0, ref.indexOf("*")));
-}
-/** The local side of a refspec such as `+refs/heads/*:refs/remotes/origin/*`. Empty when it has none. */
-function destination(refspec) {
-	return refspec.split(":")[1] ?? "";
-}
-/** Git ends with 1 when it keeps a local tag that differs from the remote one, although it fetched all the rest. */
-function isOnlyTagClash({ exitCode, stderr }) {
-	const refused = stderr.split("\n").filter((line) => line.startsWith(" ! "));
-	return exitCode === 1 && refused.length > 0 && refused.every((line) => line.endsWith("(would clobber existing tag)"));
-}
-// src/worker/git/push.ts
-/** What Git and the servers say when the connection or a helper breaks. The remote can have done its part before that. */
-var BROKEN_OFF = /died of signal|hung up unexpectedly|unexpected disconnect|RPC failed|failed to report status/;
-/**
-* Deletes `ref` on the remote if it still is at `objectId`. The remote compares it too, so a push in the meantime is
-* never lost.
-*/
-async function deleteOnRemote(repo, { remote, ref, name, objectId }, deadline) {
-	await requireRemote(repo, remote);
-	const argv = [
-		...["push", "--porcelain"],
-		...["--no-follow-tags", "--recurse-submodules=no"],
-		...[
-			`--force-with-lease=${ref}:${objectId}`,
-			"--",
-			remote,
-			`:${ref}`
-		]
-	];
-	const start = performance.now();
-	const { runner, cwd } = repo;
-	const result = await orUnsettled(runner.run(argv, {
-		cwd,
-		env: BASE_ENV,
-		timeoutMs: timeToChange(deadline)
-	}));
-	if (result.exitCode === 0) return "deleted";
-	const failure = gitFailure(argv, result, performance.now() - start);
-	const detail = toDetail(`${result.stderr}\n${result.stdout}`);
-	const lines = result.stdout.split("\n");
-	const rejection = lines.find((line) => line.startsWith("!	"));
-	if (lines.some((line) => line.startsWith("-	")) || rejection !== void 0 && BROKEN_OFF.test(detail)) throw new AppFailure({
-		code: "git_failed",
-		message: `${remote} did not say for sure that it deleted ${name}.`,
-		detail,
-		unsettled: true
-	}, failure.message);
-	if (rejection === void 0) {
-		if (failure.interrupted) throw new AppFailure({
-			...failure.error,
-			unsettled: true
-		}, failure.message);
-		if (failure.error.code !== "git_failed" || !BROKEN_OFF.test(result.stderr)) throw failure;
-		const message = `The connection to ${remote} was lost.`;
-		throw new AppFailure({
-			...failure.error,
-			message,
-			unsettled: true
-		}, failure.message);
-	}
-	if (!rejection.includes("(stale info)")) throw new AppFailure({
-		code: "push_rejected_remote",
-		message: `${remote} did not accept the deletion.`,
-		detail
-	}, "the remote rejected git push");
-	const addresses = await pushAddresses(repo, remote);
-	if (!addresses.some(hasPassword)) {
-		if ((await Promise.all(addresses.map((address) => readRemoteRefs(repo, address, [ref], { deadline })))).every((refs) => refs.length === 0)) return "not there";
-	}
-	throw new AppFailure({
-		code: "lease_stale",
-		message: `${name} has changed on ${remote} since you checked it.`,
-		detail
-	}, "the lease of git push is stale");
-}
-/** Whether the URL can hold a password or a token. The user name of an SSH address is neither. */
-var hasPassword = (url) => /^https?:\/\/[^/]*@/i.test(url) || /^[^/]+:\/\/[^/]*:.*@/.test(url);
-/** What `git push` pushes to, which can be other places than where Git fetches from. For `readRemoteRefs`. */
-async function pushAddresses(repo, remote) {
-	const read = async (...options) => (await readGit(repo, [
-		"remote",
-		"get-url",
-		...options,
-		"--",
-		remote
-	])).split("\n").filter(Boolean);
-	const [[fetchUrl], pushUrls] = await Promise.all([read(), read("--push", "--all")]);
-	return pushUrls.map((url) => url === fetchUrl ? remote : url);
-}
-// src/worker/git/refName.ts
-/** The full name, which Git cannot take for an option or for another kind of ref. */
-var fullName = (kind, name) => kind === "branch" ? `refs/heads/${name}` : `refs/tags/${name}`;
-/** Rejects a name that is no ref name. */
-async function requireValidName(repo, kind, name, signal) {
-	if (!name.includes("\0")) try {
-		await readGit(repo, ["check-ref-format", fullName(kind, name)], { signal });
-		return;
-	} catch (cause) {
-		if (!(cause instanceof AppFailure) || cause.error.code !== "git_failed" || cause.error.detail) throw cause;
-	}
-	throw invalidName(kind);
-}
-/**
-* Rejects a name for a new ref that Git does not allow, or that is taken. With `renamed`, that branch makes room for
-* the new one.
-*/
-async function requireNewName(repo, kind, name, { signal, renamed } = {}) {
-	if (name.startsWith("-") || name === "HEAD") throw invalidName(kind);
-	await requireValidName(repo, kind, name, signal);
-	const parts = name.split("/");
-	const found = (await readGit(repo, [
-		"for-each-ref",
-		"--format=%(refname)",
-		...parts.map((_, index) => parts.slice(0, index + 1).join("/")).map((prefix) => fullName(kind, prefix))
-	], { signal })).split("\n").filter(Boolean).map((ref) => ref.slice(fullName(kind, "").length)).filter((existing) => existing !== renamed);
-	if (found.includes(name)) throw nameTaken(`A ${kind} named ${name} already exists.`);
-	const inTheWay = found.find((existing) => name.startsWith(`${existing}/`) || existing.startsWith(`${name}/`));
-	if (inTheWay !== void 0) throw nameTaken(`The ${kind} ${inTheWay} exists, and Git cannot keep ${name} next to it.`);
-}
-/** For what the check before could not see: a ref made in between, or a disk that ignores upper and lower case. */
-async function orNameTaken(command) {
-	try {
-		return await command;
-	} catch (cause) {
-		if (!(cause instanceof AppFailure)) throw cause;
-		if (!/already exists|exists; cannot create/.test(cause.error.detail ?? "")) throw cause;
-		throw nameTaken("Git found that this name is already taken.", cause.error.detail);
-	}
-}
-function invalidName(kind) {
-	return new AppFailure({
-		code: "invalid_name",
-		message: `Git does not allow this name for a ${kind}.`
-	}, `not a name for a ${kind}`);
-}
-function nameTaken(message, detail) {
-	return new AppFailure({
-		code: "ref_exists",
-		message,
-		detail
-	}, "the name is taken");
-}
-// src/worker/git/worktree.ts
-async function listWorktrees(repo, signal) {
-	const entries = (await readGit(repo, [
-		"worktree",
-		"list",
-		"--porcelain",
-		"-z"
-	], { signal })).split("\0\0").filter(Boolean).map((entry) => {
-		const attributes = new Map(entry.split("\0").map((attribute) => {
-			const [name] = attribute.split(" ", 1);
-			return [name, attribute.slice(name.length + 1)];
-		}));
-		const commit = attributes.get("HEAD") ?? "";
-		return {
-			path: attributes.get("worktree") ?? "",
-			branch: attributes.get("branch")?.replace(/^refs\/heads\//, "") ?? null,
-			commit: /^0*$/.test(commit) ? null : commit,
-			prunable: attributes.has("prunable"),
-			bare: attributes.has("bare")
-		};
-	});
-	if (repo.gitDir === repo.commonDir) entries[0].path = repo.cwd;
-	return entries.filter(({ bare }) => !bare).map(({ path, branch, commit, prunable }) => ({
-		path,
-		branch,
-		commit,
-		current: path === repo.cwd,
-		prunable
-	}));
-}
-/** Where Git notes the branches that a rebase or a bisect moves once it ends. HEAD is detached until then. */
-var OPERATION_FILES = [
-	"rebase-merge/head-name",
-	"rebase-apply/head-name",
-	"rebase-merge/update-refs",
-	"BISECT_START"
-];
-/** The path of a worktree that has the branch checked out, or will have it when a rebase or a bisect ends. */
-async function findCheckout(repo, branch, signal) {
-	const files = [...OPERATION_FILES, "gitdir"].flatMap((file) => [file, `:(glob)worktrees/*/${file}`]);
-	const [worktrees, notes] = await Promise.all([listWorktrees(repo, signal), readGit({
-		...repo,
-		cwd: repo.commonDir
-	}, [...[
-		"grep",
-		"--no-index",
-		"--no-color",
-		"--no-line-number",
-		"--no-column"
-	], ...[
-		"-a",
-		"-H",
-		"-z",
-		"-e",
-		"",
-		"--",
-		...files
-	]], { signal }, ({ exitCode }) => exitCode === 1)]);
-	const checkout = worktrees.find((worktree) => worktree.branch === branch);
-	if (checkout) return checkout.path;
-	const lines = notes.split("\n").filter(Boolean).map((line) => line.split("\0", 2));
-	const note = lines.find(([file, text]) => !file.endsWith("gitdir") && (text === `refs/heads/${branch}` || text === branch));
-	if (!note) return null;
-	const folder = /^worktrees\/[^/]+/.exec(note[0])?.[0];
-	if (folder === void 0) return repo.gitDir === repo.commonDir ? repo.cwd : dirname$1(repo.commonDir);
-	const [, gitFile = folder] = lines.find(([file]) => file === `${folder}/gitdir`) ?? [];
-	return dirname$1(resolve(repo.commonDir, folder, gitFile));
-}
-// src/worker/git/deleteRef.ts
-/**
-* Deletes a branch or a tag on the remote, on this machine, or both: then first on the remote, and here only when that
-* has worked. `settle` turns a failure into a `Result`.
-*/
-async function deleteRef(repo, { kind, local, remote }, { deadline, signal }, settle) {
-	return changeRepo(repo, {
-		deadline,
-		signal
-	}, async () => {
-		if (local) await requireDeletable(repo, kind, local, signal);
-		if (remote) {
-			await requireValidName(repo, kind, remote.name, signal);
-			if (await deleteOnRemote(repo, {
-				...remote,
-				ref: fullName(kind, remote.name)
-			}, deadline) === "not there") return { kind: "notOnRemote" };
-		}
-		if (!local) return { kind: "deleted" };
-		if (!remote) return {
-			kind: "deleted",
-			...await deleteLocal(repo, kind, local, deadline)
-		};
-		const deleted = await settle(async () => {
-			if (kind === "branch") await requireUnused(repo, local.name);
-			return deleteLocal(repo, kind, local, deadline);
-		});
-		return deleted.ok ? {
-			kind: "deleted",
-			...deleted.value
-		} : {
-			kind: "keptHere",
-			error: deleted.error
-		};
-	});
-}
-/** Rejects when the ref is not the one that the user saw, or when a worktree needs it. */
-async function requireDeletable(repo, kind, { name, objectId }, signal) {
-	await requireValidName(repo, kind, name, signal);
-	const current = await readGit(repo, [
-		"rev-parse",
-		"--verify",
-		"--quiet",
-		fullName(kind, name)
-	], { signal }, ({ exitCode }) => exitCode === 1);
-	if (current.trim() !== objectId) throw hasChanged(kind, name, current === "");
-	if (kind === "branch") await requireUnused(repo, name, signal);
-}
-/** Rejects when a worktree needs the branch. */
-async function requireUnused(repo, name, signal) {
-	const checkout = await findCheckout(repo, name, signal);
-	if (checkout === null) return;
-	throw new AppFailure({
-		code: "ref_checked_out",
-		message: `${name} is in use in ${checkout}.`
-	}, "a worktree uses the branch");
-}
-async function deleteLocal(repo, kind, { name, objectId }, deadline) {
-	try {
-		await writeGit(repo, [
-			"update-ref",
-			"--no-deref",
-			"-d",
-			fullName(kind, name),
-			objectId
-		], { deadline });
-	} catch (cause) {
-		const detail = cause instanceof AppFailure ? cause.error.detail : void 0;
-		if (detail && /but expected|unable to resolve reference/.test(detail)) throw hasChanged(kind, name, false);
-		throw cause;
-	}
-	if (kind === "tag") return {};
-	try {
-		await writeGit(repo, [
-			"config",
-			"--local",
-			"--remove-section",
-			`branch.${name}`
-		], { deadline });
-	} catch (cause) {
-		if (!(cause instanceof AppFailure)) throw cause;
-		if (/no such section/i.test(cause.error.detail ?? "")) return {};
-		const message = cause.error.unsettled ? `It is not known whether the upstream setting of ${name} is still in the Git config.` : `If ${name} had an upstream setting, that is still in the Git config.`;
-		return { warning: {
-			...cause.error,
-			message
-		} };
-	}
-	return {};
-}
-function hasChanged(kind, name, isGone) {
-	return new AppFailure({
-		code: "lease_stale",
-		message: isGone ? `The local ${kind} ${name} does not exist anymore.` : `The local ${kind} ${name} has moved since you checked it.`
-	}, `the ${kind} has changed`);
-}
 // src/worker/git/log.ts
 var MAX_TEXT_LENGTH = 500;
 /**
@@ -784,8 +390,762 @@ async function countCommits(repo, tips, signal) {
 		stdin: toLines(tips)
 	}));
 }
+/** The first commits that these arguments of `git rev-list` select, and how many there are. */
+async function readCommitList(repo, revisions, signal) {
+	const range = [...revisions, "--"];
+	const format = [
+		"%H",
+		"%s",
+		"%an"
+	];
+	const [log, total, isShallow] = await Promise.all([
+		readGit(repo, [
+			...[
+				"log",
+				"-z",
+				"--date-order",
+				`--format=${format.join("%x00")}`,
+				"--encoding=UTF-8",
+				"--no-show-signature"
+			],
+			`--max-count=100`,
+			...range
+		], { signal }),
+		readGit(repo, [
+			"rev-list",
+			"--count",
+			...range
+		], { signal }),
+		readGit(repo, ["rev-parse", "--is-shallow-repository"], { signal })
+	]);
+	const fields = log.split("\0");
+	const commits = [];
+	for (let index = 0; index + format.length <= fields.length; index += format.length) {
+		const [hash, subject, author] = fields.slice(index, index + format.length);
+		commits.push({
+			hash,
+			subject: shorten(subject),
+			author: shorten(author)
+		});
+	}
+	return {
+		commits,
+		total: Number(total),
+		...isShallow.trim() === "true" && { isPartial: true }
+	};
+}
 function shorten(text) {
 	return text.length > MAX_TEXT_LENGTH ? `${text.slice(0, MAX_TEXT_LENGTH)}…` : text;
+}
+// src/worker/git/worktree.ts
+async function listWorktrees(repo, signal) {
+	const entries = (await readGit(repo, [
+		"worktree",
+		"list",
+		"--porcelain",
+		"-z"
+	], { signal })).split("\0\0").filter(Boolean).map((entry) => {
+		const attributes = new Map(entry.split("\0").map((attribute) => {
+			const [name] = attribute.split(" ", 1);
+			return [name, attribute.slice(name.length + 1)];
+		}));
+		const commit = attributes.get("HEAD") ?? "";
+		return {
+			path: attributes.get("worktree") ?? "",
+			branch: attributes.get("branch")?.replace(/^refs\/heads\//, "") ?? null,
+			commit: /^0*$/.test(commit) ? null : commit,
+			prunable: attributes.has("prunable"),
+			bare: attributes.has("bare")
+		};
+	});
+	if (repo.gitDir === repo.commonDir) entries[0].path = repo.cwd;
+	return entries.filter(({ bare }) => !bare).map(({ path, branch, commit, prunable }) => ({
+		path,
+		branch,
+		commit,
+		current: path === repo.cwd,
+		prunable
+	}));
+}
+/** Where Git notes the branches that a rebase or a bisect moves once it ends. HEAD is detached until then. */
+var OPERATION_FILES = [
+	"rebase-merge/head-name",
+	"rebase-apply/head-name",
+	"rebase-merge/update-refs",
+	"BISECT_START"
+];
+/** The branches that a worktree has checked out, or will have when a rebase or a bisect ends, with its path. */
+async function listCheckouts(repo, signal) {
+	const files = [...OPERATION_FILES, "gitdir"].flatMap((file) => [file, `:(glob)worktrees/*/${file}`]);
+	const [worktrees, notes] = await Promise.all([listWorktrees(repo, signal), readGit({
+		...repo,
+		cwd: repo.commonDir
+	}, [...[
+		"grep",
+		"--no-index",
+		"--no-color",
+		"--no-line-number",
+		"--no-column"
+	], ...[
+		"-a",
+		"-H",
+		"-z",
+		"-e",
+		"",
+		"--",
+		...files
+	]], { signal }, ({ exitCode }) => exitCode === 1)]);
+	const lines = notes.split("\n").filter(Boolean).map((line) => line.split("\0", 2));
+	const pathOf = (file) => {
+		const folder = /^worktrees\/[^/]+/.exec(file)?.[0];
+		if (folder === void 0) return repo.gitDir === repo.commonDir ? repo.cwd : dirname$1(repo.commonDir);
+		const [, gitFile = folder] = lines.find(([other]) => other === `${folder}/gitdir`) ?? [];
+		return dirname$1(resolve(repo.commonDir, folder, gitFile));
+	};
+	return [...worktrees.flatMap(({ branch, path }) => branch === null ? [] : {
+		branch,
+		path
+	}), ...lines.flatMap(([file, text]) => {
+		if (file.endsWith("gitdir")) return [];
+		if (text.startsWith("refs/heads/")) return {
+			branch: text.slice(11),
+			path: pathOf(file)
+		};
+		return file.endsWith("BISECT_START") ? {
+			branch: text,
+			path: pathOf(file)
+		} : [];
+	})];
+}
+/** The path of a worktree that has the branch checked out, or will have it when a rebase or a bisect ends. */
+async function findCheckout(repo, branch, signal) {
+	return (await listCheckouts(repo, signal)).find((checkout) => checkout.branch === branch)?.path ?? null;
+}
+// src/worker/git/remote.ts
+/** Names of the remotes that have a URL. */
+async function listRemotes(repo, signal) {
+	const names = (await readGit(repo, [
+		"config",
+		"--list",
+		"--name-only",
+		"-z"
+	], { signal })).split("\0").flatMap((key) => /^remote\.(.+)\.url$/s.exec(key)?.[1] ?? []);
+	return [...new Set(names)];
+}
+var timeLeft = (deadline) => Math.max(1e3, deadline - performance.now());
+/** Updates what the settings of the remote name. Never overwrites a local tag, nor a local branch that has other commits. */
+async function fetchRemote(repo, remote, deadline, signal) {
+	await withWriteLock(repo.key, {
+		signal,
+		timeoutMs: REQUEST_TIMEOUT_MS
+	}, async () => {
+		for (const { argv, isForBranches } of await fetchCommands(repo, remote, signal)) await runRemoteGit(repo, argv, { timeoutMs: timeLeft(deadline) }, (result) => keptOnlyOurs(result, isForBranches));
+	});
+}
+/** Gets a commit that is the tip of a branch on the remote, given by its name or address, if it is not here yet. */
+async function fetchCommit(repo, remote, commit, deadline, signal) {
+	if (!(await readGit(repo, ["cat-file", "--batch-check"], {
+		signal,
+		stdin: `${commit}\n`
+	})).endsWith("missing\n")) return;
+	const options = [
+		"--no-recurse-submodules",
+		"--no-tags",
+		"--no-write-fetch-head"
+	];
+	await withWriteLock(repo.key, {
+		signal,
+		timeoutMs: timeLeft(deadline)
+	}, () => runRemoteGit(repo, [
+		"fetch",
+		...options,
+		"--",
+		remote,
+		commit
+	], { timeoutMs: timeLeft(deadline) }));
+}
+/** Asks a remote for its tags. Git keeps no record of them. */
+async function readRemoteTags(repo, remote, deadline, signal) {
+	const tags = (await readRemoteRefs(repo, remote, null, {
+		deadline,
+		signal
+	})).map(({ ref, objectId }) => ({
+		name: ref.slice(10),
+		objectId
+	}));
+	const kept = tags.slice(0, fitting(tags, RESPONSE_BUDGET));
+	return {
+		tags: kept,
+		truncated: kept.length < tags.length
+	};
+}
+/** Asks a remote, given by its name or address, where these refs are, by their full names, or all of its tags. Leaves out those it lacks. */
+async function readRemoteRefs(repo, remote, refs, { deadline, signal }) {
+	return (await runRemoteGit(repo, [
+		"ls-remote",
+		...refs ? [] : ["--tags"],
+		"--refs",
+		"--",
+		remote,
+		...refs ?? []
+	], {
+		timeoutMs: timeLeft(deadline),
+		signal
+	})).split("\n").filter(Boolean).map((line) => {
+		const [objectId, ref] = line.split("	");
+		return {
+			ref,
+			objectId
+		};
+	}).filter(({ ref }) => refs === null || refs.includes(ref));
+}
+async function requireRemote(repo, remote, signal) {
+	if ((await listRemotes(repo, signal)).includes(remote)) return;
+	throw new AppFailure({
+		code: "git_failed",
+		message: "This remote does not exist anymore."
+	}, "unknown remote");
+}
+/** What the settings say to fetch from a remote. */
+async function readRefspecs(repo, remote, signal) {
+	return (await readGit(repo, [
+		"config",
+		"-z",
+		"--get-all",
+		`remote.${remote}.fetch`
+	], { signal }, ({ exitCode }) => exitCode === 1)).split("\0").filter(Boolean);
+}
+/**
+* Whether Git keeps its record of where `ref` is on the remote in a local branch or tag. After a push it would
+* overwrite or delete that one without a check.
+*/
+async function isTrackedByLocalRef(repo, remote, ref, signal) {
+	const refspec = (await readRefspecs(repo, remote, signal)).find((each) => {
+		const [before, after] = each.replace(/^\+/, "").split(":")[0].split("*");
+		if (destination(each) === "") return false;
+		if (after === void 0) return before === ref;
+		return ref.length >= before.length + after.length && ref.startsWith(before) && ref.endsWith(after);
+	});
+	return refspec !== void 0 && /^refs\/(heads|tags)\//.test(localName(refspec, ref));
+}
+/** The refspecs of the settings, but so that none of them can lose a tag or a commit of a branch that is only here. */
+async function fetchCommands(repo, remote, signal) {
+	await requireRemote(repo, remote, signal);
+	const refspecs = await readRefspecs(repo, remote, signal);
+	const fetch = (prune, tags, ...chosen) => [
+		...[
+			"fetch",
+			"--show-forced-updates",
+			"--no-recurse-submodules",
+			prune,
+			"--no-prune-tags",
+			tags
+		],
+		...chosen.length > 0 ? ["--refmap="] : [],
+		...[
+			"--",
+			remote,
+			...chosen
+		]
+	];
+	const others = refspecs.filter((refspec) => !destination(refspec).startsWith("refs/tags/"));
+	const exclusions = others.filter((refspec) => refspec.startsWith("^"));
+	const chosen = others.filter((refspec) => !refspec.startsWith("^"));
+	const isSafeToPrune = (refspec) => /^(refs\/remotes\/|$)/.test(destination(refspec));
+	if (chosen.every(isSafeToPrune) && (others.length > 0 || refspecs.length === 0)) return [{
+		argv: fetch("--prune", "--tags", ...others.length < refspecs.length ? others : []),
+		isForBranches: false
+	}];
+	const isForAll = (refspec) => includesFolder(destination(refspec), "refs/tags/");
+	const isForBranches = (refspec) => destination(refspec).startsWith("refs/heads/") || includesFolder(destination(refspec), "refs/heads/");
+	const branches = chosen.filter(isForBranches).map((refspec) => isForAll(refspec) ? "refs/heads/*:refs/heads/*" : refspec.replace(/^\+/, ""));
+	const isSameName = (refspec) => fullLocalName(refspec.split(":")[0]) === destination(refspec);
+	const sameName = branches.filter(isSameName);
+	const checkedOut = (sameName.length > 0 ? await listCheckouts(repo, signal) : []).map(({ branch }) => `^refs/heads/${branch}`);
+	const command = (prune, isForBranches, group, ...excluded) => group.length > 0 ? [{
+		argv: fetch(prune, "--no-tags", ...group, ...exclusions, ...excluded),
+		isForBranches
+	}] : [];
+	const elsewhere = chosen.filter((refspec) => !isForBranches(refspec) && !isSafeToPrune(refspec));
+	return [
+		...command("--no-prune", false, chosen.filter(isForAll), "^refs/tags/*", "^refs/heads/*"),
+		...command("--no-prune", false, elsewhere),
+		...command("--prune", false, chosen.filter(isSafeToPrune)),
+		...command("--no-prune", true, ["refs/tags/*:refs/tags/*", ...sameName], ...checkedOut),
+		...command("--no-prune", true, branches.filter((refspec) => !isSameName(refspec)))
+	];
+}
+/** Whether a pattern such as `refs/*` takes in all of a folder such as `refs/tags/`. */
+function includesFolder(pattern, folder) {
+	return pattern.includes("*") && folder.startsWith(pattern.slice(0, pattern.indexOf("*")));
+}
+/** The local side of a refspec such as `+refs/heads/*:refs/remotes/origin/*`, in full. Empty when it has none. */
+function destination(refspec) {
+	return fullLocalName(refspec.split(":")[1] ?? "");
+}
+/** How Git reads a short name on the local side. */
+function fullLocalName(ref) {
+	if (ref === "" || ref.startsWith("refs/")) return ref;
+	return /^(heads|tags|remotes)\//.test(ref) ? `refs/${ref}` : `refs/heads/${ref}`;
+}
+/** Where a refspec that matches `ref` puts it here. */
+function localName(refspec, ref) {
+	const [before, after = ""] = refspec.replace(/^\+/, "").split(":")[0].split("*");
+	return destination(refspec).replace("*", () => ref.slice(before.length, ref.length - after.length));
+}
+/**
+* Git ends with 1 when it keeps a local tag that differs from the remote one, although it fetched all the rest. The
+* same goes for a branch.
+*/
+function keptOnlyOurs({ exitCode, stderr }, isForBranches) {
+	const reason = isForBranches ? /\((would clobber existing tag|non-fast-forward)\)$/ : /\(would clobber existing tag\)$/;
+	const refused = stderr.split("\n").filter((line) => line.startsWith(" ! "));
+	return exitCode === 1 && refused.length > 0 && refused.every((line) => reason.test(line));
+}
+// src/worker/git/refName.ts
+/** The full name, which Git cannot take for an option or for another kind of ref. */
+var fullName = (kind, name) => kind === "branch" ? `refs/heads/${name}` : `refs/tags/${name}`;
+/** What a local ref points to, by its full name. Empty when there is no such ref. */
+async function readObjectId(repo, ref, signal) {
+	const isMissing = ({ exitCode }) => exitCode === 1;
+	return (await readGit(repo, [
+		"rev-parse",
+		"--verify",
+		"--quiet",
+		ref
+	], { signal }, isMissing)).trim();
+}
+/** Rejects a name that is no ref name. */
+async function requireValidName(repo, kind, name, signal) {
+	if (!name.includes("\0")) try {
+		await readGit(repo, ["check-ref-format", fullName(kind, name)], { signal });
+		return;
+	} catch (cause) {
+		if (!(cause instanceof AppFailure) || cause.error.code !== "git_failed" || cause.error.detail) throw cause;
+	}
+	throw invalidName(kind);
+}
+/**
+* Rejects a name for a new ref that Git does not allow, or that is taken. With `renamed`, that branch makes room for
+* the new one.
+*/
+async function requireNewName(repo, kind, name, { signal, renamed } = {}) {
+	if (name.startsWith("-") || name === "HEAD") throw invalidName(kind);
+	await requireValidName(repo, kind, name, signal);
+	const parts = name.split("/");
+	const found = (await readGit(repo, [
+		"for-each-ref",
+		"--format=%(refname)",
+		...parts.map((_, index) => parts.slice(0, index + 1).join("/")).map((prefix) => fullName(kind, prefix))
+	], { signal })).split("\n").filter(Boolean).map((ref) => ref.slice(fullName(kind, "").length)).filter((existing) => existing !== renamed);
+	if (found.includes(name)) throw nameTaken(`A ${kind} named ${name} already exists.`);
+	const inTheWay = found.find((existing) => name.startsWith(`${existing}/`) || existing.startsWith(`${name}/`));
+	if (inTheWay !== void 0) throw nameTaken(`The ${kind} ${inTheWay} exists, and Git cannot keep ${name} next to it.`);
+}
+/** For what the check before could not see: a ref made in between, or a disk that ignores upper and lower case. */
+async function orNameTaken(command) {
+	try {
+		return await command;
+	} catch (cause) {
+		if (!(cause instanceof AppFailure)) throw cause;
+		if (!/already exists|exists; cannot create/.test(cause.error.detail ?? "")) throw cause;
+		throw nameTaken("Git found that this name is already taken.", cause.error.detail);
+	}
+}
+function invalidName(kind) {
+	return new AppFailure({
+		code: "invalid_name",
+		message: `Git does not allow this name for a ${kind}.`
+	}, `not a name for a ${kind}`);
+}
+function nameTaken(message, detail) {
+	return new AppFailure({
+		code: "ref_exists",
+		message,
+		detail
+	}, "the name is taken");
+}
+// src/worker/git/push.ts
+/**
+* What Git and the servers say when the connection or a helper breaks. The remote can have done its part before that,
+* but not when it is the hook that runs before the push.
+*/
+var BROKEN_OFF = /(?<!\/pre-push )died of signal|hung up unexpectedly|unexpected disconnect|RPC failed|failed to report status/;
+/** Pushes a local branch or tag, and nothing else, to the ref of the same name if that loses nothing by it. */
+async function pushRef(repo, { kind, remote, name, objectId }, { deadline, signal }) {
+	const ref = fullName(kind, name);
+	return changeRepo(repo, {
+		deadline,
+		signal
+	}, async () => {
+		await requireRemote(repo, remote, signal);
+		await requireValidName(repo, kind, name, signal);
+		const upstream = kind === "branch" ? await readUpstream(repo, name, signal) : null;
+		let options = [];
+		if (kind === "branch" && !(upstream?.remote === remote && upstream.ref === ref)) {
+			const { addresses } = await readableAddresses(repo, remote);
+			if ((await readAt(repo, addresses, ref, {
+				deadline,
+				signal
+			})).every((each) => each === null)) options = ["--set-upstream"];
+		}
+		if (await readObjectId(repo, ref, signal) !== objectId) return { kind: "moved" };
+		const result = await runPush(repo, {
+			remote,
+			name,
+			ref,
+			source: ref,
+			options
+		}, deadline);
+		if (result.kind === "ended") {
+			const pushed = describeEnd(result, remote, name);
+			const hasNewUpstream = pushed.kind === "pushed" && !pushed.warning && options.length > 0 && upstream !== null;
+			return hasNewUpstream ? {
+				...pushed,
+				hasNewUpstream
+			} : pushed;
+		}
+		if (!isElsewhere(result)) throw refused(result, `${remote} did not accept the push.`);
+		const detail = result.lines.join("\n").replaceAll("	", " ");
+		if (kind === "branch") throw new AppFailure({
+			code: "push_rejected_non_ff",
+			message: `${remote} has commits that ${name} does not have.`,
+			detail
+		}, "git push is no fast-forward");
+		throw new AppFailure({
+			code: "tag_exists_remote",
+			message: `${remote} already has a different ${name}. Delete the tag from ${remote} first, then push again.`,
+			detail
+		}, "the remote has another tag");
+	});
+}
+/** Finds out what a remote branch would lose if the local one of the same name took its place. Changes no ref. */
+async function reviewForcePush(repo, { remote, name, objectId }, { deadline, signal }) {
+	await requireValidName(repo, "branch", name, signal);
+	await requireRemote(repo, remote, signal);
+	const ref = fullName("branch", name);
+	const { addresses } = await readableAddresses(repo, remote);
+	const found = await readAt(repo, addresses, ref, {
+		deadline,
+		signal
+	});
+	const [commit] = found;
+	if (found.some((each) => each !== commit)) throw new AppFailure({
+		code: "git_failed",
+		message: `The addresses that ${remote} pushes to do not have the same ${name}, so one check cannot cover them.`
+	}, "the push addresses differ");
+	if (commit === null) return { kind: "notOnRemote" };
+	await fetchCommit(repo, addresses[0], commit, deadline, signal);
+	if (await readObjectId(repo, ref, signal) !== objectId) return { kind: "moved" };
+	const [lost, ours] = await Promise.all([readCommitList(repo, [
+		commit,
+		"--not",
+		objectId
+	], signal), readGit(repo, [
+		"rev-list",
+		"--count",
+		objectId,
+		"--not",
+		commit,
+		"--"
+	], { signal })]);
+	if (lost.total === 0 || Number(ours) > 0) return {
+		kind: "read",
+		commit,
+		lost
+	};
+	return {
+		kind: "behind",
+		ahead: {
+			total: lost.total,
+			isPartial: lost.isPartial
+		}
+	};
+}
+/** Puts `objectId` in the place of the remote branch if that still is at `lease`. The remote compares it too. */
+async function forcePush(repo, { remote, name, objectId, lease }, { deadline, signal }) {
+	const ref = fullName("branch", name);
+	return changeRepo(repo, {
+		deadline,
+		signal
+	}, async () => {
+		await requireRemote(repo, remote, signal);
+		await requireValidName(repo, "branch", name, signal);
+		if (await readObjectId(repo, ref, signal) !== objectId) return { kind: "moved" };
+		const result = await runPush(repo, {
+			remote,
+			name,
+			ref,
+			source: objectId,
+			options: [`--force-with-lease=${ref}:${lease}`]
+		}, deadline);
+		if (result.kind === "ended") return describeEnd(result, remote, name);
+		throw isElsewhere(result) ? stale(result, remote, name) : refused(result, `${remote} did not accept the push.`);
+	});
+}
+/**
+* Deletes `ref` on the remote if it still is at `objectId`. The remote compares it too, so a push in the meantime is
+* never lost.
+*/
+async function deleteOnRemote(repo, { remote, ref, name, objectId }, deadline) {
+	await requireRemote(repo, remote);
+	const result = await runPush(repo, {
+		remote,
+		name,
+		ref,
+		source: "",
+		options: [`--force-with-lease=${ref}:${objectId}`]
+	}, deadline);
+	if (result.kind === "ended") return "deleted";
+	if (!isElsewhere(result)) throw refused(result, `${remote} did not accept the deletion.`);
+	const { addresses, isExact } = await readableAddresses(repo, remote);
+	if (isExact) {
+		if ((await readAt(repo, addresses, ref, { deadline })).every((each) => each === null)) return "not there";
+	}
+	throw stale(result, remote, name);
+}
+/** Runs `git push` for one ref. Rejects with `unsettled` when the remote may have changed without a clear answer. */
+async function runPush(repo, { remote, name, ref, source, options }, deadline) {
+	const isMirror = await readConfig(repo, [
+		"--type=bool",
+		"--get",
+		`remote.${remote}.mirror`
+	]) === "true";
+	const isTrackedLocally = await isTrackedByLocalRef(repo, remote, ref);
+	const argv = [
+		...isMirror ? ["-c", `remote.${remote}.mirror=false`] : [],
+		...isTrackedLocally ? [ref, `^${ref}`].flatMap((each) => ["-c", `remote.${remote}.fetch=${each}`]) : [],
+		...["push", "--porcelain"],
+		...["--no-follow-tags", "--recurse-submodules=no"],
+		...[
+			...options,
+			"--",
+			remote,
+			`${source}:${ref}`
+		]
+	];
+	const start = performance.now();
+	const { runner, cwd } = repo;
+	const result = await orUnsettled(runner.run(argv, {
+		cwd,
+		env: BASE_ENV,
+		timeoutMs: timeToChange(deadline)
+	}));
+	const lines = result.stdout.split("\n").filter((line) => /^[ +*=!-]\t/.test(line) && line.includes(`:${ref}\t`));
+	const hasChanged = lines.some((line) => /^[ +*-]/.test(line));
+	if (result.exitCode === 0) return {
+		kind: "ended",
+		hasChanged,
+		stderr: result.stderr
+	};
+	const failure = gitFailure(argv, result, performance.now() - start);
+	const detail = toDetail(`${result.stderr}\n${result.stdout}`);
+	const rejections = lines.filter((line) => line.startsWith("!"));
+	if (hasChanged || rejections.length > 0 && BROKEN_OFF.test(detail)) throw new AppFailure({
+		code: "git_failed",
+		message: `${remote} did not say for sure that it ${source ? "took" : "deleted"} ${name}.`,
+		detail,
+		unsettled: true
+	}, failure.message);
+	if (rejections.length > 0) return {
+		kind: "rejected",
+		lines: rejections,
+		detail
+	};
+	if (failure.interrupted) throw new AppFailure({
+		...failure.error,
+		detail,
+		unsettled: true
+	}, failure.message);
+	const isStopped = result.exitCode === 1 && /^error: failed to push some refs/m.test(result.stderr);
+	if (!isStopped && failure.error.code !== "git_failed") throw new AppFailure({
+		...failure.error,
+		detail
+	}, failure.message);
+	if (BROKEN_OFF.test(result.stderr)) throw new AppFailure({
+		code: "git_failed",
+		message: `The connection to ${remote} was lost.`,
+		detail,
+		unsettled: true
+	}, failure.message);
+	throw new AppFailure({
+		code: "git_failed",
+		message: isStopped ? "Git could not complete the request. A pre-push hook has probably stopped it." : failure.error.message,
+		detail
+	}, failure.message);
+}
+/** What a server says when its ref has moved, was made or was deleted while it handled the push. */
+var MOVED_MEANWHILE = /cannot lock ref '.*': (is at \S+ but expected|reference already exists|unable to resolve reference)/;
+/**
+* Whether the remote refused because its ref is not where this push needs it. Git notices that itself, or the server
+* does. A server that has a rule against the push does not count.
+*/
+function isElsewhere({ lines, detail }) {
+	return lines.every((line) => /\t\[rejected\] \((fetch first|non-fast-forward|already exists|stale info)\)/.test(line) || /\t\[remote rejected\] \((incorrect old value provided|reference does not exist)\)/.test(line) || MOVED_MEANWHILE.test(line) || /\t\[remote rejected\] \((failed to update ref|reference already exists)\)/.test(line) && MOVED_MEANWHILE.test(detail));
+}
+function stale({ detail }, remote, name) {
+	return new AppFailure({
+		code: "lease_stale",
+		message: `${name} has changed on ${remote} since you checked it.`,
+		detail
+	}, "the lease of git push is stale");
+}
+/** What the settings name as the upstream of a branch, whether it exists or not. */
+async function readUpstream(repo, name, signal) {
+	const read = (key) => readConfig(repo, ["--get", `branch.${name}.${key}`], signal);
+	const [remote, ref] = await Promise.all([read("remote"), read("merge")]);
+	return remote && ref ? {
+		remote,
+		ref
+	} : null;
+}
+/** A value of the settings. Empty when it is not set. */
+async function readConfig(repo, options, signal) {
+	const isMissing = ({ exitCode }) => exitCode === 1;
+	return (await readGit(repo, ["config", ...options], { signal }, isMissing)).trim();
+}
+function describeEnd({ hasChanged, stderr }, remote, name) {
+	if (!hasChanged) return { kind: "upToDate" };
+	if (!stderr.includes("unable to write upstream branch configuration")) return { kind: "pushed" };
+	const message = `Git could not make ${remote}/${name} the upstream of ${name}.`;
+	return {
+		kind: "pushed",
+		warning: {
+			...classifyGitFailure(stderr),
+			message
+		}
+	};
+}
+/** For a rejection without a better explanation: by the server, or by Git itself. */
+function refused({ lines, detail }, message) {
+	return lines.some((line) => line.includes("	[remote rejected]")) ? new AppFailure({
+		code: "push_rejected_remote",
+		message,
+		detail
+	}, "the remote rejected git push") : new AppFailure({
+		code: "git_failed",
+		message: "Git refused to push this.",
+		detail
+	}, "git push was rejected");
+}
+/** Whether the URL can hold a password or a token. The user name of an SSH address is neither. */
+var hasPassword = (url) => /^https?:\/\/[^/]*@/i.test(url) || /^[^/]+:\/\/[^/]*:.*@/.test(url);
+/**
+* Where to read what `git push` pushes to, which can be other places than where Git fetches from. Not `isExact` when
+* that has to be the place to fetch from after all.
+*/
+async function readableAddresses(repo, remote) {
+	const read = async (...options) => (await readGit(repo, [
+		"remote",
+		"get-url",
+		...options,
+		"--",
+		remote
+	])).split("\n").filter(Boolean);
+	const [[fetchUrl], pushUrls] = await Promise.all([read(), read("--push", "--all")]);
+	const addresses = pushUrls.map((url) => url === fetchUrl ? remote : url);
+	return addresses.some(hasPassword) ? {
+		addresses: [remote],
+		isExact: false
+	} : {
+		addresses,
+		isExact: true
+	};
+}
+/** Where `ref` is at each of the addresses; null for none. */
+async function readAt(repo, addresses, ref, limits) {
+	return (await Promise.all(addresses.map((address) => readRemoteRefs(repo, address, [ref], limits)))).map(([at]) => at?.objectId ?? null);
+}
+// src/worker/git/deleteRef.ts
+/**
+* Deletes a branch or a tag on the remote, on this machine, or both: then first on the remote, and here only when that
+* has worked. `settle` turns a failure into a `Result`.
+*/
+async function deleteRef(repo, { kind, local, remote }, { deadline, signal }, settle) {
+	return changeRepo(repo, {
+		deadline,
+		signal
+	}, async () => {
+		if (local) await requireDeletable(repo, kind, local, signal);
+		if (remote) {
+			await requireValidName(repo, kind, remote.name, signal);
+			if (await deleteOnRemote(repo, {
+				...remote,
+				ref: fullName(kind, remote.name)
+			}, deadline) === "not there") return { kind: "notOnRemote" };
+		}
+		if (!local) return { kind: "deleted" };
+		if (!remote) return {
+			kind: "deleted",
+			...await deleteLocal(repo, kind, local, deadline)
+		};
+		const deleted = await settle(async () => {
+			if (kind === "branch") await requireUnused(repo, local.name);
+			return deleteLocal(repo, kind, local, deadline);
+		});
+		return deleted.ok ? {
+			kind: "deleted",
+			...deleted.value
+		} : {
+			kind: "keptHere",
+			error: deleted.error
+		};
+	});
+}
+/** Rejects when the ref is not the one that the user saw, or when a worktree needs it. */
+async function requireDeletable(repo, kind, { name, objectId }, signal) {
+	await requireValidName(repo, kind, name, signal);
+	const current = await readObjectId(repo, fullName(kind, name), signal);
+	if (current !== objectId) throw hasChanged(kind, name, current === "");
+	if (kind === "branch") await requireUnused(repo, name, signal);
+}
+/** Rejects when a worktree needs the branch. */
+async function requireUnused(repo, name, signal) {
+	const checkout = await findCheckout(repo, name, signal);
+	if (checkout === null) return;
+	throw new AppFailure({
+		code: "ref_checked_out",
+		message: `${name} is in use in ${checkout}.`
+	}, "a worktree uses the branch");
+}
+async function deleteLocal(repo, kind, { name, objectId }, deadline) {
+	try {
+		await writeGit(repo, [
+			"update-ref",
+			"--no-deref",
+			"-d",
+			fullName(kind, name),
+			objectId
+		], { deadline });
+	} catch (cause) {
+		const detail = cause instanceof AppFailure ? cause.error.detail : void 0;
+		if (detail && /but expected|unable to resolve reference/.test(detail)) throw hasChanged(kind, name, false);
+		throw cause;
+	}
+	if (kind === "tag") return {};
+	try {
+		await writeGit(repo, [
+			"config",
+			"--local",
+			"--remove-section",
+			`branch.${name}`
+		], { deadline });
+	} catch (cause) {
+		if (!(cause instanceof AppFailure)) throw cause;
+		if (/no such section/i.test(cause.error.detail ?? "")) return {};
+		const message = cause.error.unsettled ? `It is not known whether the upstream setting of ${name} is still in the Git config.` : `If ${name} had an upstream setting, that is still in the Git config.`;
+		return { warning: {
+			...cause.error,
+			message
+		} };
+	}
+	return {};
+}
+function hasChanged(kind, name, isGone) {
+	return new AppFailure({
+		code: "lease_stale",
+		message: isGone ? `The local ${kind} ${name} does not exist anymore.` : `The local ${kind} ${name} has moved since you checked it.`
+	}, `the ${kind} has changed`);
 }
 // src/worker/git/branch.ts
 /** Checks nothing out and sets no upstream. */
@@ -863,48 +1223,12 @@ async function readLostCommits(repo, { local, remoteBranch }, signal) {
 		["refs/remotes/", "--remotes"],
 		["refs/tags/", "--tags"]
 	].flatMap(([prefix, option]) => [...going.filter((ref) => ref.startsWith(prefix)).map((ref) => `--exclude=${ref.slice(prefix.length)}`), option]);
-	const range = [
+	return readCommitList(repo, [
 		...local ? [local.objectId] : [],
 		...remoteBranch ? [remoteBranch.commit] : [],
 		"--not",
-		...staying,
-		"--"
-	];
-	const format = [
-		"%H",
-		"%s",
-		"%an"
-	];
-	const [log, total] = await Promise.all([readGit(repo, [
-		...[
-			"log",
-			"-z",
-			"--date-order",
-			`--format=${format.join("%x00")}`,
-			"--encoding=UTF-8",
-			"--no-show-signature"
-		],
-		`--max-count=100`,
-		...range
-	], { signal }), readGit(repo, [
-		"rev-list",
-		"--count",
-		...range
-	], { signal })]);
-	const fields = log.split("\0");
-	const commits = [];
-	for (let index = 0; index + format.length <= fields.length; index += format.length) {
-		const [hash, subject, author] = fields.slice(index, index + format.length);
-		commits.push({
-			hash,
-			subject: shorten(subject),
-			author: shorten(author)
-		});
-	}
-	return {
-		commits,
-		total: Number(total)
-	};
+		...staying
+	], signal);
 }
 // src/worker/git/commit.ts
 var FORMAT = [
@@ -1299,9 +1623,9 @@ function digest(value) {
 	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 // src/worker/git/tag.ts
-/** Makes an annotated tag with the message, or a lightweight one when that is blank. */
+/** Makes an annotated tag with the message, or a lightweight one when that is blank. Returns its object id. */
 async function createTag(repo, { name, commit, message }, { deadline, signal }) {
-	await changeRepo(repo, {
+	return changeRepo(repo, {
 		deadline,
 		signal
 	}, async () => {
@@ -1321,6 +1645,15 @@ async function createTag(repo, { name, commit, message }, { deadline, signal }) 
 			deadline,
 			stdin
 		}));
+		try {
+			return await readObjectId(repo, fullName("tag", name));
+		} catch (cause) {
+			if (!(cause instanceof AppFailure)) throw cause;
+			throw new AppFailure({
+				...cause.error,
+				unsettled: true
+			}, cause.message);
+		}
 	});
 }
 // src/worker/exec/process.ts
@@ -1959,12 +2292,23 @@ function activate(orca) {
 	})));
 	orca.panels.handle("branch.lost", answer("branch.lost", parseLost, ({ repo }, input, signal) => readLostCommits(repo, input, signal)));
 	orca.panels.handle("tag.create", answer("tag.create", parseNewTag, async ({ repo }, { deadline, ...tag }, signal) => {
-		await createTag(repo, tag, {
+		return { objectId: await createTag(repo, tag, {
 			deadline,
 			signal
-		});
-		return null;
+		}) };
 	}));
+	orca.panels.handle("ref.push", answer("ref.push", parseRefPush, ({ repo }, { deadline, ...ref }, signal) => pushRef(repo, ref, {
+		deadline,
+		signal
+	})));
+	orca.panels.handle("branch.reviewForcePush", answer("branch.reviewForcePush", parsePush, ({ repo }, { deadline, ...branch }, signal) => reviewForcePush(repo, branch, {
+		deadline,
+		signal
+	})));
+	orca.panels.handle("branch.forcePush", answer("branch.forcePush", parseForcePush, ({ repo }, { deadline, ...branch }, signal) => forcePush(repo, branch, {
+		deadline,
+		signal
+	})));
 	orca.panels.handle("ref.delete", answer("ref.delete", parseDelete, ({ repo }, { deadline, ...refs }, signal) => deleteRef(repo, refs, {
 		deadline,
 		signal
@@ -2070,9 +2414,31 @@ function parseRemoteBranch(value) {
 		commit: parseHash(value, "commit")
 	};
 }
-function parseDelete(input) {
+function parsePush(input) {
+	return {
+		...parseRemote(input),
+		...parseRefAt(input)
+	};
+}
+function parseRefPush(input) {
+	return {
+		...parsePush(input),
+		kind: parseKind(input)
+	};
+}
+function parseForcePush(input) {
+	return {
+		...parsePush(input),
+		lease: parseHash(input, "lease")
+	};
+}
+function parseKind(input) {
 	const kind = field(input, "kind");
 	if (kind !== "branch" && kind !== "tag") throw invalid("kind");
+	return kind;
+}
+function parseDelete(input) {
+	const kind = parseKind(input);
 	const local = field(input, "local");
 	const remote = field(input, "remote");
 	if (local === null && remote === null) throw invalid("local and remote");

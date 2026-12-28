@@ -6,15 +6,16 @@ import { ask } from "./ask";
 /** `warning`: it is done, but not all of it. `detail` is what Git printed. */
 export type ToastMessage = { kind: "done" | "warning" | "failed"; title: string; text?: string; detail?: string };
 
-/** What refreshing one repository has brought so far, and the last message about it. Lives only as long as the panel. */
+/** What refreshing one repository has brought so far, and the messages about it. Lives only as long as the panel. */
 export type RefreshState = {
   running: boolean;
   /** By remote. A failed refresh keeps the tags of the one before. */
   tags: ReadonlyMap<string, RemoteTags>;
-  toast: ToastMessage | null;
+  /** The newest last. No two say the same. */
+  toasts: ToastMessage[];
 };
 
-const NEVER: RefreshState = { running: false, tags: new Map(), toast: null };
+const NEVER: RefreshState = { running: false, tags: new Map(), toasts: [] };
 const DONE_TOAST_MS = 2_600;
 
 export type Refresh = {
@@ -23,9 +24,9 @@ export type Refresh = {
   start(target: { workspaceId: string; repo: RepoInfo; remotes: string[] }): void;
   /** Notes what another request has found out about the tags of a remote. `known` is what was known before. */
   updateTags(repoKey: string, remote: string, change: (known?: RemoteTags) => RemoteTags): void;
-  /** Shows a message of another action in the place of the last one. */
+  /** Shows a message of another action. */
   say(repoKey: string, toast: ToastMessage): void;
-  dismiss(repoKey: string): void;
+  dismiss(repoKey: string, toast: ToastMessage): void;
 };
 
 /** `onEnd` is called when the repository may have changed, also after failures. */
@@ -41,10 +42,14 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
   }
 
   function say(repoKey: string, toast: ToastMessage): void {
-    update(repoKey, () => ({ toast }));
-    if (toast.kind === "done") {
-      setTimeout(() => update(repoKey, (state) => (state.toast === toast ? { toast: null } : {})), DONE_TOAST_MS);
-    }
+    update(repoKey, ({ toasts }) => ({
+      toasts: [...withoutDone(toasts).filter((other) => toastKey(other) !== toastKey(toast)), toast],
+    }));
+    if (toast.kind === "done") setTimeout(() => dismiss(repoKey, toast), DONE_TOAST_MS);
+  }
+
+  function dismiss(repoKey: string, toast: ToastMessage): void {
+    update(repoKey, ({ toasts }) => ({ toasts: toasts.filter((each) => each !== toast) }));
   }
 
   function updateTags(repoKey: string, remote: string, change: (known?: RemoteTags) => RemoteTags): void {
@@ -53,7 +58,7 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
 
   async function run({ workspaceId, repo, remotes }: Parameters<Refresh["start"]>[0]): Promise<void> {
     const repoKey = repo.key;
-    update(repoKey, () => ({ running: true, toast: null }));
+    update(repoKey, ({ toasts }) => ({ running: true, toasts: withoutDone(toasts) }));
     const failures: Failure[] = [];
     let lost: AppError | null = null;
     for (const remote of remotes) {
@@ -82,9 +87,15 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
     },
     updateTags,
     say,
-    dismiss: (repoKey) => update(repoKey, () => ({ toast: null })),
+    dismiss,
   };
 }
+
+/** What a message says, without the output of Git. */
+export const toastKey = ({ kind, title, text }: ToastMessage) => JSON.stringify([kind, title, text]);
+
+/** A failure or a warning stays until the user dismisses it. */
+const withoutDone = (toasts: ToastMessage[]) => toasts.filter(({ kind }) => kind !== "done");
 
 /** `known` with the tag `name` at `objectId`, or without it when that is null. */
 export function withTag(known: RemoteTags | undefined, name: string, objectId: string | null): RemoteTags {

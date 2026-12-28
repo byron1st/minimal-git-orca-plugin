@@ -1,7 +1,27 @@
-import type { ToastMessage } from "../state/refresh";
+import { useLayoutEffect, useRef } from "react";
+import { toastKey, type ToastMessage } from "../state/refresh";
 import Icon from "./Icon";
 
-export default function Toast({ toast, onDismiss }: { toast: ToastMessage; onDismiss(): void }) {
+type Props = { toasts: ToastMessage[]; onDismiss(toast: ToastMessage): void };
+
+/** The messages, with the newest at the bottom. */
+export default function Toasts({ toasts, onDismiss }: Props) {
+  const list = useRef<HTMLDivElement>(null);
+  const newest = toasts.at(-1);
+  // They scroll when they are too many for the panel.
+  useLayoutEffect(() => {
+    if (list.current) list.current.scrollTop = list.current.scrollHeight;
+  }, [newest]);
+  return (
+    <div ref={list} className="toasts">
+      {toasts.map((toast) => (
+        <Toast key={toastKey(toast)} toast={toast} onDismiss={() => onDismiss(toast)} />
+      ))}
+    </div>
+  );
+}
+
+function Toast({ toast, onDismiss }: { toast: ToastMessage; onDismiss(): void }) {
   const { kind, title, text, detail } = toast;
   return (
     <div role="status" className={`toast toast-${kind}`}>

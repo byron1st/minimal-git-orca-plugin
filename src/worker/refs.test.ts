@@ -105,6 +105,22 @@ test("rejects invalid input for branches and tags", async () => {
   }
 });
 
+test.each([
+  ["tag", "+refs/tags/*:refs/tags/*"],
+  ["branch", "+refs/heads/*:refs/heads/*"],
+  ["branch", "+refs/*:refs/*"],
+] as const)("a %s that is deleted on the remote stays here, whatever is fetched (%s)", async (kind, refspec) => {
+  const { repo, shared } = workspace();
+  const ref = `refs/${kind === "tag" ? "tags" : "heads"}/both`;
+  repo.git("update-ref", ref, shared);
+  repo.git("push", "--quiet", "origin", ref);
+  repo.git("config", "--replace-all", "remote.origin.fetch", refspec);
+  const worker = await mount(repo);
+  expect(await worker.request("ref.delete", deletion(kind, null, { name: "both", objectId: shared }))).toEqual(deleted);
+  expect(repo.git("ls-remote", "origin", ref)).toBe("");
+  expect(repo.git("rev-parse", ref)).toBe(shared);
+});
+
 test("creates a branch at any commit, without a checkout and without an upstream", async () => {
   const { repo, shared } = workspace();
   repo.git("config", "branch.autoSetupMerge", "always");
@@ -326,6 +342,45 @@ test("branch.lost lists 100 commits and counts them all", async () => {
   expect(lost.value.total).toBe(101);
   expect(lost.value.commits).toHaveLength(100);
   expect(lost.value.commits[0].subject).toBe("commit 100");
+});
+
+test("branch.lost of a shallow clone says that its count is a minimum", async () => {
+  const { bare } = workspace();
+  const shallow = cloneRepo(bare, "--depth=1");
+  const commit = shallow.git("commit-tree", "-p", "HEAD", "-m", "mine", "HEAD^{tree}");
+  shallow.git("update-ref", "refs/heads/mine", commit);
+  const lost = await (
+    await mount(shallow)
+  ).request("branch.lost", { ...here, local: { name: "mine", objectId: commit }, remoteBranch: null });
+  expect(lost).toMatchObject({ ok: true, value: { total: 1, isPartial: true } });
+});
+
+test("a tag whose id could not be read is made, so the result is not a failure", async () => {
+  const { repo } = workspace();
+  const worker = await mount(repo);
+  beforeGit('[ "$3 $6" = "rev-parse refs/tags/v9" ] && { echo "fatal: no memory" >&2; exit 128; }');
+  const made = await worker.request("tag.create", {
+    ...{ ...here, name: "v9", commit: repo.git("rev-parse", "HEAD"), message: "" },
+  });
+  expect(made).toMatchObject({ ok: false, error: { code: "git_failed", unsettled: true } });
+  expect(repo.git("rev-parse", "refs/tags/v9")).toBe(repo.git("rev-parse", "HEAD"));
+});
+
+test("a branch that moves or goes while the server handles its deletion is not said to be refused", async () => {
+  const { repo, bare, first, shared } = workspace();
+  const worker = await mount(repo);
+  const during = (...argv: string[]) => {
+    const file = join(bare.path, "hooks", "pre-receive");
+    writeFileSync(file, `#!/bin/sh\nunset GIT_QUARANTINE_PATH\n${realGit} update-ref ${argv.join(" ")}\n`);
+    chmodSync(file, 0o755);
+  };
+  const remove = () => worker.request("ref.delete", deletion("branch", null, { name: "shared", objectId: shared }));
+  during("refs/heads/shared", first);
+  expect(await remove()).toMatchObject(failure("lease_stale"));
+  expect(bare.git("rev-parse", "shared")).toBe(first);
+  bare.git("update-ref", "refs/heads/shared", shared);
+  during("-d", "refs/heads/shared");
+  expect(await remove()).toEqual({ ok: true, value: { kind: "notOnRemote" } });
 });
 
 test("deletes a remote branch and nothing else, whatever the push settings say", async () => {

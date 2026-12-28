@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { PluginRequestInput, PluginRequestOutput } from "orca";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { AppError, GraphPage, RepoInfo, Result } from "../../protocol";
 import {
@@ -1333,7 +1334,7 @@ function type(label: string, value: string): void {
 }
 
 /** Opens the menu of a label or a row, and chooses `item` in it. */
-async function choose(element: HTMLElement, item: string): Promise<void> {
+async function choose(element: HTMLElement, item: string | RegExp): Promise<void> {
   fireEvent.contextMenu(element);
   await click(screen.getByRole("menuitem", { name: item }));
 }
@@ -1341,7 +1342,7 @@ async function choose(element: HTMLElement, item: string): Promise<void> {
 /** Answers the next request `name` with `error`, and later ones as before. Collects the inputs. */
 function failOnce(
   answers: Answers,
-  name: "ref.delete" | "branch.create" | "branch.rename" | "tag.create",
+  name: "ref.delete" | "branch.create" | "branch.rename" | "tag.create" | "ref.push" | "branch.forcePush",
   error: AppError | null,
 ): unknown[] {
   const inputs: unknown[] = [];
@@ -1364,11 +1365,11 @@ test("a right click opens the menu of a commit, a branch, a remote branch and a 
   expect(menuTexts()).toEqual(["Create branch…", "Create tag…", "Copy hash"]);
   fireEvent.contextMenu(labelOf("fix/order-total"));
   expect(screen.getByRole("menu", { name: "Actions for fix/order-total" })).toBeTruthy();
-  expect(menuTexts()).toEqual(["Create branch from here…", "Rename…", "Delete…"]);
+  expect(menuTexts()).toEqual(["Push to originNo checkout needed", "Create branch from here…", "Rename…", "Delete…"]);
   fireEvent.contextMenu(labelOf("origin/main"));
   expect(menuTexts()).toEqual(["Create branch from here…", "Delete from origin…"]);
   fireEvent.contextMenu(labelOf("v2.3.1"));
-  expect(menuTexts()).toEqual(["Create branch from here…", "Delete…"]);
+  expect(menuTexts()).toEqual(["Push to originOnly this tag", "Create branch from here…", "Delete…"]);
   fireEvent.pointerDown(document.body);
   expect(screen.queryByRole("menu")).toBeNull();
 });
@@ -2047,12 +2048,622 @@ test("a change that left something behind is a success with a warning that stays
   await click(button("Delete…"));
   expect(screen.queryByRole("dialog")).toBeNull();
   await wait(10_000);
-  const toast = () => screen.getByText("Its settings are still there.").closest("[role=status]")!.textContent;
+  const toast = (index = 0) =>
+    screen.getAllByText("Its settings are still there.")[index].closest("[role=status]")!.textContent;
   expect(toast()).toContain("Deleted main");
   expect(toast()).toContain("config.lock");
 
   await choose(labelOf("main"), "Rename…");
   type("New name", "trunk");
   await click(within(dialog()).getByRole("button", { name: "Rename" }));
-  expect(toast()).toContain("Renamed main to trunk");
+  expect(toast()).toContain("Deleted main");
+  expect(toast(1)).toContain("Renamed main to trunk");
+});
+
+test("a failure stays through later messages and refreshes until it is dismissed, with the newest at the bottom", async () => {
+  const { answers } = await open(ordersWith(() => ({ remotes: ["mirror", "origin"] })));
+  const fetchNow = answers["remote.fetch"];
+  answers["remote.fetch"] = async (input) =>
+    input.remote === "mirror" ? { ok: false, error: offline } : fetchNow(input);
+  const titles = () => [...document.querySelectorAll(".toast-title")].map(({ textContent }) => textContent);
+  await click(button("Fetch all remotes"));
+  await click(button("Fetch all remotes"));
+  expect(titles()).toEqual(["Could not fetch mirror"]);
+  answers["remote.fetch"] = fetchNow;
+  await click(button("Fetch all remotes"));
+  expect(titles()).toEqual(["Could not fetch mirror", "Fetched mirror and origin"]);
+  await wait(2_600);
+  expect(titles()).toEqual(["Could not fetch mirror"]);
+  await click(button("Dismiss"));
+  expect(titles()).toEqual([]);
+});
+
+const HOTFIX = { workspaceId: "a", name: "hotfix/mask-tokens", objectId: full("3bb7d29"), remote: "origin" };
+const PUSH_HOTFIX = { ...HOTFIX, kind: "branch" };
+const DIVERGED_ERROR: AppError = {
+  code: "push_rejected_non_ff",
+  message: "origin has commits that hotfix/mask-tokens does not have.",
+  detail: "! hotfix [rejected] (fetch first)",
+};
+const pushHotfix = () => choose(labelOf("hotfix/mask-tokens"), /^Push to origin/);
+const dialogButtons = () =>
+  within(dialog())
+    .getAllByRole("button")
+    .map(({ textContent }) => textContent);
+
+test("a push without a choice starts at once, once, and tells when it is done", async () => {
+  const { host, answers, focus } = fakeHost({ a: fakeRepository(ordersApi()) });
+  // React runs effects twice in strict mode, as the real page does in development.
+  render(
+    <StrictMode>
+      <App host={host} />
+    </StrictMode>,
+  );
+  await focus("a");
+  const inputs = failOnce(answers, "ref.push", null);
+  await pushHotfix();
+  expect(inputs).toEqual([PUSH_HOTFIX]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByText("Pushed hotfix/mask-tokens to origin")).toBeTruthy();
+  expect(labelOf("hotfix/mask-tokens").textContent).not.toContain("↑1");
+
+  await click(button("Push"));
+  expect(inputs.at(-1)).toMatchObject({ kind: "branch", name: "feature/webhook-retry", objectId: full("9f3c1e2") });
+  expect(screen.getByText("Up to date with origin")).toBeTruthy();
+  await click(button("Push"));
+  expect(screen.getByText("origin already has feature/webhook-retry")).toBeTruthy();
+});
+
+test("a push goes on when its dialog is closed, and a message tells how it ended", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const answer = deferred<PluginRequestOutput<"ref.push">>();
+  answers["ref.push"] = () => answer.promise;
+  await pushHotfix();
+  expect(heading()).toBe("Push hotfix/mask-tokens");
+  expect(within(dialog()).getByText("Pushing to origin…")).toBeTruthy();
+  await click(button("Close"));
+  answer.resolve({ ok: false, error: DIVERGED_ERROR });
+  await settle();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByText("origin has commits that hotfix/mask-tokens does not have")).toBeTruthy();
+});
+
+test("with several remotes the push asks, and starts with the upstream, else with origin", async () => {
+  const repository = ordersWith((state) => ({
+    remotes: ["backup", "fork", "origin"],
+    branches: state.branches.map((each) =>
+      each.name === "develop" ? { ...each, upstream: upstreamOf("fork", "develop") } : each,
+    ),
+  }));
+  const { answers } = await open(repository);
+  const inputs = failOnce(answers, "ref.push", null);
+  const select = () => within(dialog()).getByRole<HTMLSelectElement>("combobox", { name: "Remote" });
+  await choose(labelOf("fix/order-total"), /^Push…/);
+  expect(within(dialog()).getByText(/^This repository has 3 remotes/)).toBeTruthy();
+  expect(select().value).toBe("origin");
+  await click(button("Cancel"));
+  await choose(labelOf("develop"), /^Push…/);
+  expect([...select().options].map(({ text }) => text)).toEqual(["backup", "fork (upstream)", "origin"]);
+  expect(select().value).toBe("fork");
+  expect(inputs).toEqual([]);
+  fireEvent.change(select(), { target: { value: "backup" } });
+  await click(within(dialog()).getByRole("button", { name: "Push" }));
+  expect(inputs).toEqual([expect.objectContaining({ name: "develop", remote: "backup" })]);
+  expect(screen.getByText("Pushed develop to backup. develop now follows backup/develop")).toBeTruthy();
+
+  const named = ordersWith((state) => ({
+    remotes: ["fork", "origin"],
+    branches: state.branches.map((each) =>
+      each.name === "fix/order-total" ? { ...each, upstream: upstreamOf("origin", "main") } : each,
+    ),
+  }));
+  cleanup();
+  await open(named);
+  await choose(labelOf("fix/order-total"), /^Push…/);
+  expect([...select().options].map(({ text }) => text)).toEqual(["fork", "origin (upstream: origin/main)"]);
+});
+
+test("the choice of the remote is locked while the push runs", async () => {
+  const { answers } = await open(ordersWith(() => ({ remotes: ["origin", "fork"] })));
+  const inputs: unknown[] = [];
+  answers["ref.push"] = (input) => {
+    inputs.push(input);
+    return new Promise(() => undefined);
+  };
+  await click(button("Push"));
+  const push = within(dialog()).getByRole("button", { name: "Push" });
+  await click(push);
+  await click(push);
+  expect(inputs).toHaveLength(1);
+  expect(within(dialog()).getByRole<HTMLSelectElement>("combobox").disabled).toBe(true);
+});
+
+test("without a remote the push says that one has to be added", async () => {
+  const { takeRequests } = await open(ordersWith(() => ({ remotes: [], remoteBranches: [] })));
+  takeRequests();
+  await click(button("Push"));
+  expect(heading()).toBe("There is no remote to push to");
+  expect(dialogButtons()).toEqual(["Close"]);
+  expect(takeRequests()).toEqual([]);
+  await click(button("Close"));
+  await choose(rowOf("Page orders by cursor").querySelector("button")!, "Create tag…");
+  expect(dialogButtons()).toEqual(["Cancel", "Create"]);
+});
+
+test("no push of a current branch where there is none", async () => {
+  await open(fakeRepository(detachedOrdersApi()));
+  expect(screen.queryByRole("button", { name: "Push" })).toBeNull();
+});
+
+test("only a history that has split leads to a force push, after the list of what goes", async () => {
+  const { answers, takeRequests } = await open(fakeRepository(ordersApi()));
+  failOnce(answers, "ref.push", DIVERGED_ERROR);
+  const forced = failOnce(answers, "branch.forcePush", null);
+  await pushHotfix();
+  expect(heading()).toBe("origin has commits that hotfix/mask-tokens does not have");
+  expect(within(dialog()).getByText(DIVERGED_ERROR.detail!)).toBeTruthy();
+  expect(dialogButtons()).toEqual(["Cancel", "Review force push…"]);
+  takeRequests();
+  await click(button("Review force push…"));
+  expect(takeRequests()).toContain("branch.reviewForcePush");
+  expect(heading()).toBe("Replace the remote branch with yours?");
+  expect(within(dialog()).getByText("2 commits to remove from origin")).toBeTruthy();
+  expect(within(dialog()).getByText("Mask tokens in error logs")).toBeTruthy();
+  expect(dialog().textContent).toContain("Checked against d41c9a0. Yours is at 3bb7d29.");
+  expect(forced).toEqual([]);
+  await click(button("Replace 2 commits"));
+  expect(forced).toEqual([{ ...HOTFIX, lease: full("d41c9a0") }]);
+  expect(screen.getByText("Pushed hotfix/mask-tokens to origin")).toBeTruthy();
+});
+
+test.each<[string, "branch" | "tag", AppError, string, string]>([
+  [
+    "the server",
+    "branch",
+    { code: "push_rejected_remote", message: "x", detail: "remote: GH006: Protected branch" },
+    "origin did not accept the push to hotfix/mask-tokens",
+    "remote: GH006: Protected branch",
+  ],
+  [
+    "a hook here",
+    "branch",
+    { ...offline, detail: "tests failed" },
+    "Could not push hotfix/mask-tokens to origin",
+    "tests failed",
+  ],
+  [
+    "another tag there",
+    "tag",
+    { code: "tag_exists_remote", message: "x", detail: "! already exists" },
+    "origin already has a different v2.3.0",
+    "Nothing was pushed. Delete the tag from origin first, then push again.",
+  ],
+])("a push that %s stops shows why, and offers no force push", async (_, kind, error, title, text) => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  failOnce(answers, "ref.push", error);
+  if (kind === "branch") await pushHotfix();
+  else await choose(labelOf("v2.3.0"), /^Push to origin/);
+  expect(heading()).toBe(title);
+  expect(within(dialog()).getByText(text)).toBeTruthy();
+  expect(dialogButtons()).toEqual(["Close"]);
+});
+
+test("a remote or a local branch that changed is reviewed again with its new commit before anything is replaced", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  failOnce(answers, "ref.push", DIVERGED_ERROR);
+  const stale: AppError = {
+    code: "lease_stale",
+    message: "hotfix/mask-tokens has changed on origin since you checked it.",
+  };
+  const forced = failOnce(answers, "branch.forcePush", stale);
+  await pushHotfix();
+  await click(button("Review force push…"));
+  await click(button("Replace 2 commits"));
+  expect(heading()).toBe("origin changed while you were reviewing");
+  expect(within(dialog()).getByText(`${stale.message} Nothing was replaced.`)).toBeTruthy();
+
+  const newest = { hash: full("abcdef1"), subject: "Later", author: "Priya" };
+  const review = { kind: "read" as const, commit: newest.hash, lost: { commits: [newest], total: 1 } };
+  answers["branch.reviewForcePush"] = async () => ({ ok: true, value: review });
+  await click(button("Review again"));
+  answers["branch.forcePush"] = async (input) => {
+    forced.push(input);
+    return { ok: true, value: { kind: "moved" } };
+  };
+  await click(button("Replace 1 commit"));
+  expect(forced.at(-1)).toEqual({ ...HOTFIX, lease: newest.hash });
+  expect(heading()).toBe("hotfix/mask-tokens changed while you were reviewing");
+
+  const commit = full("0c4be91");
+  const branches = repository.state.branches.map((each) => (each.name === HOTFIX.name ? { ...each, commit } : each));
+  Object.assign(repository, { state: { ...repository.state, branches }, fingerprint: "f2" });
+  await click(button("Review again"));
+  expect(dialog().textContent).toContain("Yours is at 0c4be91");
+  await click(button("Replace 1 commit"));
+  expect(forced.at(-1)).toEqual({ ...HOTFIX, objectId: commit, lease: newest.hash });
+});
+
+test("a review that finds nothing to replace goes back to a normal push", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const found: PluginRequestOutput<"branch.reviewForcePush">[] = [
+    { ok: false, error: offline },
+    { ok: true, value: { kind: "notOnRemote" } },
+    { ok: true, value: { kind: "read", commit: full("e64f7d8"), lost: { commits: [], total: 0 } } },
+  ];
+  const headings = ["Could not review origin/hotfix/mask-tokens", "origin does not have hotfix/mask-tokens anymore"];
+  for (const [index, answer] of found.entries()) {
+    const pushes = failOnce(answers, "ref.push", DIVERGED_ERROR);
+    answers["branch.reviewForcePush"] = async () => answer;
+    await pushHotfix();
+    await click(button("Review force push…"));
+    expect(heading()).toBe(headings[index] ?? "origin has no other commits anymore");
+    if (index === 0) {
+      expect(dialogButtons()).toEqual(["Cancel", "Review again"]);
+      await click(button("Cancel"));
+      continue;
+    }
+    await click(button("Push again"));
+    expect(pushes).toEqual([PUSH_HOTFIX, PUSH_HOTFIX]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  }
+});
+
+test("a branch that is only behind has nothing to push, and no replacement is offered", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  failOnce(answers, "ref.push", DIVERGED_ERROR);
+  answers["branch.reviewForcePush"] = async () => ({ ok: true, value: { kind: "behind", ahead: { total: 2 } } });
+  await pushHotfix();
+  await click(button("Review force push…"));
+  expect(heading()).toBe("hotfix/mask-tokens is behind origin");
+  expect(dialog().textContent).toContain("There is nothing to push.");
+  expect(dialog().textContent).toContain("is ahead by 2 commits.");
+  expect(dialogButtons()).toEqual(["Close"]);
+});
+
+test("the count of a shallow clone is not called exact, before a force push and before a deletion", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const lost = { commits: [{ hash: full("d41c9a0"), subject: "Newer", author: "Priya" }], total: 1 };
+  const shallow = { ...lost, isPartial: true as const };
+  failOnce(answers, "ref.push", DIVERGED_ERROR);
+  const review = { kind: "read" as const, commit: full("d41c9a0"), lost: shallow };
+  answers["branch.reviewForcePush"] = async () => ({ ok: true, value: review });
+  await pushHotfix();
+  await click(button("Review force push…"));
+  expect(within(dialog()).getByText("About 1 commit to remove from origin")).toBeTruthy();
+  expect(within(dialog()).getByText(/this list can be wrong/)).toBeTruthy();
+  expect(dialogButtons()).toContain("Replace about 1 commit");
+  await click(button("Cancel"));
+
+  answers["branch.lost"] = async () => ({ ok: true, value: shallow });
+  await choose(labelOf("hotfix/mask-tokens"), "Delete…");
+  await click(button("Delete…"));
+  expect(heading()).toBe("About 1 commit is only on this branch");
+});
+
+test("a push that nobody saw end is not called a failure", async () => {
+  const { answers, takeRequests } = await open(fakeRepository(ordersApi()));
+  const lost: AppError = { code: "push_rejected_remote", message: "It is not sure.", unsettled: true };
+  failOnce(answers, "ref.push", lost);
+  await pushHotfix();
+  expect(heading()).toBe("The result is not known");
+  expect(within(dialog()).getByText(/Git may still have pushed hotfix\/mask-tokens to origin/)).toBeTruthy();
+  takeRequests();
+  await click(button("Refresh"));
+  expect(takeRequests()).toContain("remote.fetch");
+
+  failOnce(answers, "ref.push", DIVERGED_ERROR);
+  failOnce(answers, "branch.forcePush", lost);
+  await pushHotfix();
+  await click(button("Review force push…"));
+  await click(button("Replace 2 commits"));
+  expect(heading()).toBe("The result is not known");
+  expect(dialogButtons()).toEqual(["Close", "Refresh"]);
+});
+
+test("messages of two branches with the same title both stay, also through a success", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const ends: ((result: { ok: false; error: AppError }) => void)[] = [];
+  const pushNow = answers["ref.push"];
+  answers["ref.push"] = () => new Promise((resolve) => ends.push(resolve));
+  for (const name of ["hotfix/mask-tokens", "fix/order-total"]) {
+    await choose(labelOf(name), /^Push to origin/);
+    await click(button("Close"));
+  }
+  const error: AppError = { code: "push_rejected_remote", message: "It is not sure.", unsettled: true };
+  await act(async () => ends.forEach((end) => end({ ok: false, error })));
+  expect(screen.getAllByText("The result is not known")).toHaveLength(2);
+  answers["ref.push"] = pushNow;
+  await pushHotfix();
+  expect(screen.getAllByText("The result is not known")).toHaveLength(2);
+});
+
+test("a branch that moved before the push is not pushed, and one that is not linked says so", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answers["ref.push"] = async () => ({ ok: true, value: { kind: "moved" } });
+  await pushHotfix();
+  expect(heading()).toBe("hotfix/mask-tokens changed before it was pushed");
+  await click(button("Close"));
+  const warning = { ...offline, message: "Git could not make it the upstream." };
+  answers["ref.push"] = async () => ({ ok: true, value: { kind: "pushed", warning } });
+  await pushHotfix();
+  expect(screen.getByText("Pushed hotfix/mask-tokens to origin")).toBeTruthy();
+  expect(screen.getByText(warning.message)).toBeTruthy();
+});
+
+test("the details offer a push of what the remote lacks, and the label of a pushed tag follows", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  await click(button("Fetch all remotes"));
+  const inputs = failOnce(answers, "ref.push", null);
+  const pushButtons = async (subject: string) => {
+    await click(rowOf(subject).querySelector("button")!);
+    return within(details())
+      .queryAllByRole("button", { name: /^Push / })
+      .map((each) => each.getAttribute("aria-label"));
+  };
+  expect(await pushButtons("Release 2.3.1")).toEqual([]);
+  expect(await pushButtons("Cache product lookups")).toEqual([]);
+  expect(await pushButtons("Close idle database connections")).toEqual([]);
+  expect(await pushButtons("Round order totals once, at the end")).toEqual(["Push fix/order-total"]);
+  expect(await pushButtons("Return 409 on duplicate order keys")).toEqual(["Push v2.4.0-rc.1"]);
+  await click(button("Push v2.4.0-rc.1"));
+  expect(inputs).toEqual([
+    { workspaceId: "a", kind: "tag", name: "v2.4.0-rc.1", objectId: full("2e91c05"), remote: "origin" },
+  ]);
+  expect(labelOf("v2.4.0-rc.1").textContent).toBe("Tag, same on the remote: v2.4.0-rc.1");
+  expect(within(details()).queryByRole("button", { name: /^Push / })).toBeNull();
+});
+
+test("the details offer no push of a branch that the remote already has, whatever it follows", async () => {
+  const at = (commit?: string) =>
+    ordersWith((state) => {
+      const branch = state.branches.find(({ name }) => name === "fix/order-total")!;
+      const there = { remote: "origin", branch: branch.name, commit: commit ?? branch.commit };
+      return {
+        branches: state.branches.map((each) =>
+          each === branch ? { ...each, upstream: upstreamOf("origin", "main") } : each,
+        ),
+        remoteBranches: [...state.remoteBranches, there],
+      };
+    });
+  for (const [commit, count] of [
+    [undefined, 0],
+    [full("e64f7d8"), 1],
+  ] as const) {
+    await open(at(commit));
+    await click(rowOf("Round order totals once, at the end").querySelector("button")!);
+    expect(within(details()).queryAllByRole("button", { name: "Push fix/order-total" })).toHaveLength(count);
+    cleanup();
+  }
+});
+
+test("a new tag that could not be pushed stays, and only the push is tried again", async () => {
+  const { answers, takeRequests } = await open(fakeRepository(ordersApi()));
+  const objectId = full("abc");
+  const create = answers["tag.create"];
+  answers["tag.create"] = async (input) => {
+    const made = await create(input);
+    return made.ok ? { ok: true, value: { objectId } } : made;
+  };
+  const refused: AppError = { code: "push_rejected_remote", message: "origin did not accept it.", detail: "no tags" };
+  const pushes: unknown[] = [];
+  const results: PluginRequestOutput<"ref.push">[] = [
+    { ok: false, error: refused },
+    { ok: false, error: { ...refused, unsettled: true } },
+    { ok: true, value: { kind: "pushed" } },
+  ];
+  answers["ref.push"] = async (input) => {
+    pushes.push(input);
+    return results[pushes.length === 1 ? 0 : 2];
+  };
+  const createAndPush = async (name: string) => {
+    await choose(rowOf("Page orders by cursor").querySelector("button")!, "Create tag…");
+    type("Name", name);
+    takeRequests();
+    await click(button("Create and push"));
+  };
+  await createAndPush("v3");
+  expect(heading()).toBe("v3 was created but not pushed");
+  expect(within(dialog()).getByText("origin did not accept it.")).toBeTruthy();
+  expect(within(dialog()).getByText("no tags")).toBeTruthy();
+  expect(labelOf("v3")).toBeTruthy();
+  expect(takeRequests().filter((name) => /^(tag|ref)\./.test(name))).toEqual(["tag.create", "ref.push"]);
+  await click(button("Push again"));
+  expect(takeRequests()).not.toContain("tag.create");
+  const input = { workspaceId: "a", kind: "tag", name: "v3", objectId, remote: "origin" };
+  expect(pushes).toEqual([input, input]);
+  expect(screen.getByText("Pushed v3 to origin")).toBeTruthy();
+
+  answers["ref.push"] = async () => results[1];
+  await createAndPush("v4");
+  expect(heading()).toBe("v4 was created, but nobody knows if it was pushed");
+  expect(dialogButtons()).toEqual(["Close", "Refresh"]);
+});
+
+test("Create and push goes to the remote that was chosen, and never pushes a tag that was not made", async () => {
+  const { answers } = await open(ordersWith(() => ({ remotes: ["fork", "origin"] })));
+  const pushes = failOnce(answers, "ref.push", null);
+  failOnce(answers, "tag.create", { code: "invalid_name", message: "Not this name." });
+  await choose(rowOf("Page orders by cursor").querySelector("button")!, "Create tag…");
+  await click(button("Create and push"));
+  type("Name", "v3");
+  type("Remote to push to", "fork");
+  await click(button("Create and push"));
+  expect(screen.getByText("Not this name.")).toBeTruthy();
+  expect(pushes).toEqual([]);
+  type("Name", "v4");
+  await click(button("Create and push"));
+  expect(pushes).toEqual([expect.objectContaining({ name: "v4", remote: "fork" })]);
+});
+
+test("the remote that was picked stays the one that is reviewed and replaced", async () => {
+  const { answers } = await open(ordersWith(() => ({ remotes: ["origin", "fork"] })));
+  const pushes = failOnce(answers, "ref.push", DIVERGED_ERROR);
+  const forced = failOnce(answers, "branch.forcePush", null);
+  const reviews: unknown[] = [];
+  const review = answers["branch.reviewForcePush"];
+  answers["branch.reviewForcePush"] = (input) => {
+    reviews.push(input);
+    return review(input);
+  };
+  await choose(labelOf("hotfix/mask-tokens"), /^Push…/);
+  type("Remote", "fork");
+  await click(within(dialog()).getByRole("button", { name: "Push" }));
+  await click(button("Review force push…"));
+  expect(dialog().textContent).toContain("no longer be on fork/hotfix/mask-tokens");
+  await click(button("Replace 2 commits"));
+  const onFork = { ...HOTFIX, remote: "fork" };
+  expect([pushes, reviews, forced]).toEqual([
+    [{ ...onFork, kind: "branch" }],
+    [onFork],
+    [{ ...onFork, lease: full("d41c9a0") }],
+  ]);
+  expect(screen.getByText("Pushed hotfix/mask-tokens to fork")).toBeTruthy();
+});
+
+test("a repository that changes behind the review does not change what is confirmed", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  failOnce(answers, "ref.push", DIVERGED_ERROR);
+  const forced = failOnce(answers, "branch.forcePush", null);
+  await pushHotfix();
+  await click(button("Review force push…"));
+  const change = { commit: full("0c4be91") };
+  const branches = repository.state.branches.map((each) => (each.name === HOTFIX.name ? { ...each, ...change } : each));
+  Object.assign(repository, { state: { ...repository.state, branches }, fingerprint: "f2" });
+  await wait(3_000);
+  expect(rowOf("Drop the unused currency helper").textContent).toContain("hotfix/mask-tokens");
+  expect(dialog().textContent).toContain("Checked against d41c9a0. Yours is at 3bb7d29.");
+  await click(button("Replace 2 commits"));
+  expect(forced).toEqual([{ ...HOTFIX, lease: full("d41c9a0") }]);
+  // The fake answers as the worker does: the local branch is not where it was reviewed.
+  expect(heading()).toBe("hotfix/mask-tokens changed while you were reviewing");
+});
+
+test("a force push that runs when the workspace switches ends in its own repository", async () => {
+  const fake = fakeHost({
+    a: fakeRepository(ordersApi(), "first"),
+    b: { ...fakeRepository(ordersApi(), "second"), fingerprint: "f2", tips: "t2" },
+  });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  failOnce(fake.answers, "ref.push", DIVERGED_ERROR);
+  await pushHotfix();
+  await click(button("Review force push…"));
+  const inputs: unknown[] = [];
+  const answer = deferred<PluginRequestOutput<"branch.forcePush">>();
+  fake.answers["branch.forcePush"] = (input) => {
+    inputs.push(input);
+    return answer.promise;
+  };
+  await click(button("Replace 2 commits"));
+  await fake.focus("b");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  answer.resolve({ ok: false, error: { code: "lease_stale", message: "Someone pushed." } });
+  await settle();
+  expect(inputs).toEqual([{ ...HOTFIX, lease: full("d41c9a0") }]);
+  expect(title()).toBe("second");
+  expect(screen.queryByText("origin changed while you were reviewing")).toBeNull();
+  await fake.focus("a");
+  expect(screen.getByText("origin changed while you were reviewing")).toBeTruthy();
+});
+
+test("a review that the user leaves, or that the workspace switch ends, opens nothing later", async () => {
+  const fake = fakeHost({
+    a: fakeRepository(ordersApi(), "first"),
+    b: { ...fakeRepository(ordersApi(), "second"), fingerprint: "f2", tips: "t2" },
+  });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  const review = fake.answers["branch.reviewForcePush"];
+  for (const leave of [() => click(button("Cancel")), () => fake.focus("b")]) {
+    failOnce(fake.answers, "ref.push", DIVERGED_ERROR);
+    const gate = deferred<void>();
+    fake.answers["branch.reviewForcePush"] = async (input) => {
+      await gate.promise;
+      return review(input);
+    };
+    await pushHotfix();
+    await click(button("Review force push…"));
+    await leave();
+    gate.resolve();
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  }
+  expect(fake.takeRequests()).not.toContain("branch.forcePush");
+});
+
+test("the remote for a new tag is locked while it is made, and the tag is pushed although the workspace switches", async () => {
+  const two = { ...ordersApi().state, remotes: ["fork", "origin"] };
+  const fake = fakeHost({
+    a: { ...fakeRepository(ordersApi(), "first"), state: two },
+    b: { ...fakeRepository(ordersApi(), "second"), fingerprint: "f2", tips: "t2" },
+  });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  const create = fake.answers["tag.create"];
+  const gate = deferred<void>();
+  fake.answers["tag.create"] = async (input) => {
+    await gate.promise;
+    return create(input);
+  };
+  const refused: AppError = { code: "push_rejected_remote", message: "fork did not accept it." };
+  const pushes = failOnce(fake.answers, "ref.push", refused);
+  await choose(rowOf("Page orders by cursor").querySelector("button")!, "Create tag…");
+  type("Name", "v3");
+  type("Remote to push to", "fork");
+  await click(button("Create and push"));
+  expect(screen.getByLabelText<HTMLSelectElement>("Remote to push to").disabled).toBe(true);
+  await fake.focus("b");
+  gate.resolve();
+  await settle();
+  expect(pushes).toEqual([expect.objectContaining({ workspaceId: "a", name: "v3", remote: "fork" })]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await fake.focus("a");
+  expect(screen.getByText("v3 was created but not pushed")).toBeTruthy();
+  expect(labelOf("v3")).toBeTruthy();
+});
+
+test("another try to push a new tag says again that the tag is there, and goes to the same remote", async () => {
+  const { answers } = await open(ordersWith(() => ({ remotes: ["fork", "origin"] })));
+  const refused: AppError = { code: "tag_exists_remote", message: "fork already has a different v3." };
+  const pushes: unknown[] = [];
+  answers["ref.push"] = async (input) => {
+    pushes.push(input);
+    return { ok: false, error: refused };
+  };
+  await choose(rowOf("Page orders by cursor").querySelector("button")!, "Create tag…");
+  type("Name", "v3");
+  type("Remote to push to", "fork");
+  await click(button("Create and push"));
+  await click(button("Push again"));
+  expect(heading()).toBe("v3 was created but not pushed");
+  expect(within(dialog()).getByText(refused.message)).toBeTruthy();
+  expect(pushes).toEqual([pushes[0], pushes[0]]);
+  expect(pushes[0]).toMatchObject({ kind: "tag", name: "v3", remote: "fork" });
+});
+
+test("a branch that is gone when it is reviewed again leaves nothing to push", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  failOnce(answers, "ref.push", DIVERGED_ERROR);
+  answers["branch.reviewForcePush"] = async () => ({ ok: true, value: { kind: "moved" } });
+  await pushHotfix();
+  await click(button("Review force push…"));
+  expect(heading()).toBe("hotfix/mask-tokens changed while you were reviewing");
+  const branches = repository.state.branches.filter(({ name }) => name !== HOTFIX.name);
+  Object.assign(repository, { state: { ...repository.state, branches, branchesTruncated: true }, fingerprint: "f2" });
+  await click(button("Review again"));
+  // A list that is cut does not prove that the branch is gone.
+  expect(heading()).toBe("Could not find hotfix/mask-tokens");
+  expect(dialogButtons()).toEqual(["Close"]);
+  await click(button("Close"));
+});
+
+test("no push of a current branch that has no commits, while other branches can be pushed", async () => {
+  const { answers } = await open(ordersWith(() => ({ head: { kind: "unborn", name: "fresh" } })));
+  const inputs = failOnce(answers, "ref.push", null);
+  expect(screen.queryByRole("button", { name: "Push" })).toBeNull();
+  await pushHotfix();
+  expect(inputs).toEqual([PUSH_HOTFIX]);
 });

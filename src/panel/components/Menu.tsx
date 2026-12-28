@@ -4,6 +4,8 @@ import Icon, { type IconName } from "./Icon";
 export type MenuItem = {
   icon: IconName;
   text: string;
+  /** A second line. */
+  note?: string;
   danger?: boolean;
   /** A line goes above it. */
   separated?: boolean;
@@ -83,7 +85,7 @@ export default function Menu({ title, items, at, onClose }: Props) {
       <div className="popover-title ellipsis" title={title}>
         {title}
       </div>
-      {items.map(({ icon, text, danger, separated, onSelect }) => (
+      {items.map(({ icon, text, note, danger, separated, onSelect }) => (
         <button
           key={text}
           type="button"
@@ -96,7 +98,10 @@ export default function Menu({ title, items, at, onClose }: Props) {
           }}
         >
           <Icon name={icon} />
-          {text}
+          <span>
+            {text}
+            {note && <span className="menu-item-note">{note}</span>}
+          </span>
         </button>
       ))}
     </div>

@@ -5,6 +5,7 @@ import {
   MAX_SEARCH_COMMITS,
   type DeleteInput,
   type LostInput,
+  type PushInput,
   type RefAt,
   type RemoteBranch,
   type Result,
@@ -17,6 +18,7 @@ import { createBranch, readLostCommits, renameBranch } from "./git/branch";
 import { requestDeadline } from "./git/change";
 import { readCommit } from "./git/commit";
 import { deleteRef } from "./git/deleteRef";
+import { forcePush, pushRef, reviewForcePush } from "./git/push";
 import { fullName, requireValidName } from "./git/refName";
 import { fetchRemote, readRemoteRefs, readRemoteTags, requireRemote } from "./git/remote";
 import { readFingerprint, readGraphPage, readState, searchGraph } from "./git/state";
@@ -124,9 +126,26 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle(
     "tag.create",
     answer("tag.create", parseNewTag, async ({ repo }, { deadline, ...tag }, signal) => {
-      await createTag(repo, tag, { deadline, signal });
-      return null;
+      return { objectId: await createTag(repo, tag, { deadline, signal }) };
     }),
+  );
+  orca.panels.handle(
+    "ref.push",
+    answer("ref.push", parseRefPush, ({ repo }, { deadline, ...ref }, signal) =>
+      pushRef(repo, ref, { deadline, signal }),
+    ),
+  );
+  orca.panels.handle(
+    "branch.reviewForcePush",
+    answer("branch.reviewForcePush", parsePush, ({ repo }, { deadline, ...branch }, signal) =>
+      reviewForcePush(repo, branch, { deadline, signal }),
+    ),
+  );
+  orca.panels.handle(
+    "branch.forcePush",
+    answer("branch.forcePush", parseForcePush, ({ repo }, { deadline, ...branch }, signal) =>
+      forcePush(repo, branch, { deadline, signal }),
+    ),
   );
   orca.panels.handle(
     "ref.delete",
@@ -220,9 +239,26 @@ function parseRemoteBranch(value: unknown): RemoteBranch {
   };
 }
 
-function parseDelete(input: unknown): Timed & DeleteInput {
+function parsePush(input: unknown): Timed & PushInput {
+  return { ...parseRemote(input), ...parseRefAt(input) };
+}
+
+function parseRefPush(input: unknown): Timed & PushInput & { kind: "branch" | "tag" } {
+  return { ...parsePush(input), kind: parseKind(input) };
+}
+
+function parseForcePush(input: unknown): Timed & PushInput & { lease: string } {
+  return { ...parsePush(input), lease: parseHash(input, "lease") };
+}
+
+function parseKind(input: unknown): "branch" | "tag" {
   const kind = field(input, "kind");
   if (kind !== "branch" && kind !== "tag") throw invalid("kind");
+  return kind;
+}
+
+function parseDelete(input: unknown): Timed & DeleteInput {
+  const kind = parseKind(input);
   const local = field(input, "local");
   const remote = field(input, "remote");
   if (local === null && remote === null) throw invalid("local and remote");

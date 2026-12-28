@@ -8,7 +8,7 @@ export type Problem = {
   title: string;
   text: string;
   detail?: string;
-  next?: "review" | "refresh";
+  next?: "review" | "refresh" | "push" | "review force push";
 };
 
 export type DialogWork = {

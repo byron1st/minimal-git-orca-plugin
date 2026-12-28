@@ -2,8 +2,8 @@ import type { DeleteInput, Deletion, Done, RefAt, Result } from "../../protocol"
 import { AppFailure } from "../errors";
 import { changeRepo, writeGit, type Limits } from "./change";
 import { deleteOnRemote } from "./push";
-import { fullName, requireValidName } from "./refName";
-import { readGit, type Repo } from "./repo";
+import { fullName, readObjectId, requireValidName } from "./refName";
+import type { Repo } from "./repo";
 import { findCheckout } from "./worktree";
 
 type Kind = DeleteInput["kind"];
@@ -45,14 +45,8 @@ export async function requireDeletable(
   signal?: AbortSignal,
 ): Promise<void> {
   await requireValidName(repo, kind, name, signal);
-  const current = await readGit(
-    repo,
-    ["rev-parse", "--verify", "--quiet", fullName(kind, name)],
-    { signal },
-    // 1 means that there is none.
-    ({ exitCode }) => exitCode === 1,
-  );
-  if (current.trim() !== objectId) throw hasChanged(kind, name, current === "");
+  const current = await readObjectId(repo, fullName(kind, name), signal);
+  if (current !== objectId) throw hasChanged(kind, name, current === "");
   if (kind === "branch") await requireUnused(repo, name, signal);
 }
 

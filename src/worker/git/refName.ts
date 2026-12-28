@@ -6,6 +6,13 @@ type Kind = "branch" | "tag";
 /** The full name, which Git cannot take for an option or for another kind of ref. */
 export const fullName = (kind: Kind, name: string) => (kind === "branch" ? `refs/heads/${name}` : `refs/tags/${name}`);
 
+/** What a local ref points to, by its full name. Empty when there is no such ref. */
+export async function readObjectId(repo: Repo, ref: string, signal?: AbortSignal): Promise<string> {
+  // 1 means that there is none.
+  const isMissing = ({ exitCode }: { exitCode: number }) => exitCode === 1;
+  return (await readGit(repo, ["rev-parse", "--verify", "--quiet", ref], { signal }, isMissing)).trim();
+}
+
 /** Rejects a name that is no ref name. */
 export async function requireValidName(repo: Repo, kind: Kind, name: string, signal?: AbortSignal): Promise<void> {
   // No program takes an argument with a NUL.

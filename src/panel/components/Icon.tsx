@@ -53,6 +53,7 @@ const SHAPES = {
     </>
   ),
   trash: <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 9h6.6l.7-9" />,
+  upload: <path d="M8 10V2M4.5 5.5L8 2l3.5 3.5M2.5 13.5h11" />,
   warning: (
     <>
       <path d="M8 2L14.5 13.5h-13z" />
