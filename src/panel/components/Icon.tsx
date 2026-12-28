@@ -31,6 +31,14 @@ const SHAPES = {
       <path d="M4.5 4.7h1M4.5 11.2h1" />
     </>
   ),
+  more: (
+    <g fill="currentColor" stroke="none">
+      <circle cx="3.5" cy="8" r="1.3" />
+      <circle cx="8" cy="8" r="1.3" />
+      <circle cx="12.5" cy="8" r="1.3" />
+    </g>
+  ),
+  pencil: <path d="M10.5 2.5l3 3-8 8h-3v-3z" />,
   refresh: <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9L13.5 5.7M13.5 2.5v3.2h-3.2" />,
   search: (
     <>
@@ -44,6 +52,7 @@ const SHAPES = {
       <circle cx="5.2" cy="5.7" r="1" fill="currentColor" stroke="none" />
     </>
   ),
+  trash: <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 9h6.6l.7-9" />,
   warning: (
     <>
       <path d="M8 2L14.5 13.5h-13z" />

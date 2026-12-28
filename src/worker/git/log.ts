@@ -89,6 +89,6 @@ async function countCommits(repo: Repo, tips: string[], signal?: AbortSignal): P
   return Number(await readGit(repo, ["rev-list", "--count", "--stdin"], { signal, stdin: toLines(tips) }));
 }
 
-function shorten(text: string): string {
+export function shorten(text: string): string {
   return text.length > MAX_TEXT_LENGTH ? `${text.slice(0, MAX_TEXT_LENGTH)}…` : text;
 }

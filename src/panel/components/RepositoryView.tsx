@@ -1,14 +1,17 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import type { PanelHost, ViewSettings } from "../host/types";
-import { defaultRemote, labelsByCommit } from "../state/labels";
+import { defaultRemote, labelsByCommit, type Label } from "../state/labels";
 import type { Refresh } from "../state/refresh";
 import type { Repository, View } from "../state/repository";
 import { useSearch } from "../state/search";
+import { nameOf, targetOf, type Action, type RefTarget } from "../state/targets";
 import CommitDetail from "./CommitDetail";
 import GraphView from "./GraphView";
 import { BranchBar, RepoBar } from "./Header";
 import Icon from "./Icon";
+import Menu, { type MenuItem, type Point } from "./Menu";
 import { Notice } from "./Notice";
+import RefDialog from "./RefDialog";
 import SearchBar, { SearchProgress } from "./SearchBar";
 import StaleStrip, { PageErrorStrip } from "./StaleStrip";
 import Toast from "./Toast";
@@ -21,6 +24,11 @@ type Props = Pick<Repository, "loadMore" | "check"> & {
   onToggleSetting(key: keyof ViewSettings): void;
   refresh: Refresh;
 };
+
+/** A menu or a dialog. `workspaceId` is the one it was opened in, and `commit` the row it belongs to. */
+type Overlay = { workspaceId: string; commit: string } & (
+  { kind: "menu"; at: Point; target: RefTarget | null } | { kind: "dialog"; action: Action }
+);
 
 const ALL_LABELS: ViewSettings = { showRemoteBranches: true, showTags: true };
 
@@ -35,6 +43,10 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
   /** What the graph should scroll to: a commit, or whichever match becomes the current one. */
   const [target, setTarget] = useState<{ kind: "commit"; hash: string } | { kind: "match" } | null>(null);
   const graphElement = useRef<HTMLElement>(null);
+  const [overlay, setOverlay] = useState<Overlay | null>(null);
+  // Another worktree of the same repository is another place to act in.
+  if (overlay && overlay.workspaceId !== workspaceId) setOverlay(null);
+  const closeOverlay = useCallback(() => setOverlay(null), []);
 
   const query = searchText?.trim() ?? "";
   const { result, retry } = useSearch(host, { workspaceId, state, query, onOutdated: check });
@@ -71,6 +83,49 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
     setSteppedTo(hash);
     setTarget({ kind: "commit", hash });
     if (selected !== null) setSelected(hash);
+  }
+
+  const act = (commit: string, action: Action) => setOverlay({ kind: "dialog", workspaceId, commit, action });
+
+  function openMenu(at: Point, commit: string, label: Label | null): void {
+    const target = label && targetOf(label, commit, state);
+    setOverlay({ kind: "menu", workspaceId, commit, at, target });
+  }
+
+  async function copyHash(hash: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(hash);
+      refresh.say(repo.key, { kind: "done", title: `Copied ${hash.slice(0, 7)}` });
+    } catch (cause) {
+      console.error("[minimal-git] Could not copy the hash", cause);
+      const text = "Orca does not allow copying here. Open the commit to select its hash.";
+      refresh.say(repo.key, { kind: "failed", title: "Could not copy the hash", text });
+    }
+  }
+
+  function menuItems(commit: string, target: RefTarget | null): MenuItem[] {
+    const branch: MenuItem = {
+      icon: "branch",
+      text: target ? "Create branch from here…" : "Create branch…",
+      onSelect: () => act(commit, { kind: "createBranch", commit }),
+    };
+    if (!target) {
+      return [
+        branch,
+        { icon: "tag", text: "Create tag…", onSelect: () => act(commit, { kind: "createTag", commit }) },
+        { icon: "copy", text: "Copy hash", separated: true, onSelect: () => void copyHash(commit) },
+      ];
+    }
+    const remove: MenuItem = {
+      icon: "trash",
+      text: target.kind === "remoteBranch" ? `Delete from ${target.remote}…` : "Delete…",
+      danger: true,
+      separated: target.kind !== "branch",
+      onSelect: () => act(commit, { kind: "delete", target }),
+    };
+    if (target.kind !== "branch") return [branch, remove];
+    const { name } = target;
+    return [branch, { icon: "pencil", text: "Rename…", onSelect: () => act(commit, { kind: "rename", name }) }, remove];
   }
 
   if (graph.commits.length === 0) {
@@ -136,6 +191,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
         state={state}
         labels={labels}
         selected={target?.kind === "match" ? (match ?? selected) : (selected ?? match)}
+        marked={overlay?.commit ?? null}
         query={query}
         matches={result?.matches ?? null}
         target={target}
@@ -143,6 +199,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
         paused={stale !== null || pageError !== null}
         onLoadMore={loadMore}
         onSelect={select}
+        onMenu={openMenu}
       />
       {result && !result.done && <SearchProgress result={result} onRetry={retry} />}
       {selected !== null && (
@@ -154,10 +211,36 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           labels={allLabels.get(selected) ?? []}
           remote={remote}
           onSelect={select}
+          onCreate={(kind) => act(selected, { kind, commit: selected })}
+          hasMenu={(label) => targetOf(label, selected, state) !== null}
+          onMenu={(at, label) => openMenu(at, selected, label)}
           onClose={() => {
             setSelected(null);
             graphElement.current?.focus();
           }}
+        />
+      )}
+      {overlay?.kind === "menu" && (
+        <Menu
+          title={overlay.target ? nameOf(overlay.target) : overlay.commit.slice(0, 7)}
+          items={menuItems(overlay.commit, overlay.target)}
+          at={overlay.at}
+          onClose={closeOverlay}
+        />
+      )}
+      {overlay?.kind === "dialog" && (
+        <RefDialog
+          host={host}
+          workspaceId={overlay.workspaceId}
+          state={state}
+          remoteTags={remoteTags}
+          action={overlay.action}
+          subjectOf={(hash) => graph.commits.find((commit) => commit.hash === hash)?.subject}
+          onChanged={check}
+          onRefresh={() => refresh.start({ workspaceId, repo, remotes: state.remotes })}
+          onRemoteTags={(remote, change) => refresh.updateTags(repo.key, remote, change)}
+          say={(toast) => refresh.say(repo.key, toast)}
+          onClose={closeOverlay}
         />
       )}
       {refreshState.toast && <Toast toast={refreshState.toast} onDismiss={() => refresh.dismiss(repo.key)} />}

@@ -2,7 +2,7 @@
 
 Orca sidebar plugin that shows a commit graph and runs the branch, tag, worktree and repository settings actions people use most, for local repositories and repositories on SSH hosts.
 Stack: TypeScript (strict), React 19, Vite 8 (panel and worker bundled separately), system `git` and `ssh`, pnpm 12.30.1, Node 26.
-Status: the panel shows the commit graph of the focused workspace, commit details, search, and a refresh that fetches every remote and compares tags, for repositories on this machine, on SSH hosts and on paired Orca servers. Branch and tag actions, checkout, push and the settings screen do not exist yet.
+Status: the panel shows the commit graph of the focused workspace, commit details, search, and a refresh that fetches every remote and compares tags, and it creates, renames and deletes branches and creates and deletes tags, for repositories on this machine, on SSH hosts and on paired Orca servers. Checkout, push and the settings screen do not exist yet.
 
 ## Key Requirements
 
@@ -37,11 +37,12 @@ Status: the panel shows the commit graph of the focused workspace, commit detail
 - `src/protocol.ts`: The only panel ↔ worker contract: request names, inputs and outputs.
 - `src/worker/`: Node side. `main.ts` registers request handlers and checks their input; `workspaces.ts` turns a workspace id into a `Repo` and remembers those on other hosts; `orcaCli.ts` asks the `orca` command about hosts and paired servers; `errors.ts` classifies failures and masks credentials.
 - `src/worker/exec/`: `Runner`, which runs `git` on the machine that holds the repository: `local.ts` here, `ssh.ts` on a host over one lasting connection. Both spawn through `process.ts`.
-- `src/worker/git/`: Git commands and their parsers, one file per topic. Reads go through `readGit` in `repo.ts` and never contact a remote; commands that do go through `runRemoteGit`. Whatever changes the repository runs inside `withWriteLock` (`writeLock.ts`).
+- `src/worker/git/`: Git commands and their parsers, one file per topic. Reads go through `readGit` in `repo.ts` and never contact a remote; commands that do go through `runRemoteGit`. Whatever changes the repository runs inside `withWriteLock` (`writeLock.ts`); branch and tag actions do so through `changeRepo` (`change.ts`). An action that was cut off (timeout, lost connection) fails with `unsettled: true`, because Git may still finish it: never report it as undone. One that worked but left something behind (`Done` in `src/protocol.ts`) succeeds with a `warning`. `deleteRef.ts` deletes only the object id that the user confirmed.
 - `src/graph/layout.ts`: Pure function from commits to lanes and lines. It continues an earlier layout, so rows that are already drawn never move.
 - `src/panel/`: React UI. `host/` is the only layer that touches `window.orca`: `types.ts` (`PanelHost`), `orcaHost.ts`, `devHost.ts` (dev server and E2E).
-- `src/panel/host/devData.ts`: The `orders-api` repository of the design screens. `?scenario=` opens a variant (`detached`, `large`, `fetch-partial`, `stale`, `unreachable`, …; see `devHost.ts`).
-- `src/panel/state/`: `repository.ts` follows the workspace, reads pages and checks for changes; `search.ts`, `commit.ts` and `refresh.ts` run their own requests and drop late answers; `labels.ts` and `viewSettings.ts`. Requests go through `ask`.
+- `src/panel/host/devData.ts`: The `orders-api` repository of the design screens. `?scenario=` opens a variant (`detached`, `large`, `fetch-partial`, `stale`, `unreachable`, `lease-stale`, …; see `devHost.ts`). Branch and tag actions change it in memory until the page reloads.
+- `src/panel/state/`: `repository.ts` follows the workspace, reads pages and checks for changes; `search.ts`, `commit.ts` and `refresh.ts` run their own requests and drop late answers; `dialogWork.ts` runs the requests of an open dialog and reads the repository again after every change; `targets.ts` describes what a menu or dialog is about; `labels.ts` and `viewSettings.ts`. Requests go through `ask`.
+- `src/panel/components/`: `RepositoryView.tsx` holds the open menu or dialog; `Menu.tsx` and `Dialog.tsx` are the shared frames (a dialog that asks something new needs a new `key`, so that a double click cannot confirm it); `RefDialog.tsx` picks the dialog of an action and keeps the state it was opened with.
 - `src/panel/styles/tokens.css`: The only file with colors of our own (lanes and warning).
 - `test/`: Vitest setup, the local stand-in for `orca/testing`, `gitRepo.ts` for real repositories isolated from the user's Git config, and `fakePrograms.ts` for a fake `ssh` and `orca`.
 - `.orca-types/`: Orca typings, copied from what `orca plugin types <dir>` writes to `<dir>/.orca/types`. Refresh them when `engines.orca` goes up; never edit them.

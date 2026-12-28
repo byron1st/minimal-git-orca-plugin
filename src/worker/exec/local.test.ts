@@ -45,6 +45,7 @@ test("reports a timeout without waiting for the command", async () => {
   const start = performance.now();
   await expect(localRunner.run(["status"], { ...options, timeoutMs: 100 })).rejects.toMatchObject({
     error: { code: "timeout" },
+    interrupted: true,
   });
   expect(performance.now() - start).toBeLessThan(2000);
 });

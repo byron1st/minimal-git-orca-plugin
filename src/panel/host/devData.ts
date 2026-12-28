@@ -1,10 +1,13 @@
+import type { PluginRequestInput, PluginRequestOutput } from "orca";
 import type {
+  AppError,
   ChangedFile,
   Commit,
   CommitDetails,
   RemoteTags,
   RepoInfo,
   RepoState,
+  Result,
   SearchInput,
   SearchPart,
 } from "../../protocol";
@@ -15,6 +18,9 @@ export type DevRepository = { repo: RepoInfo; state: Omit<RepoState, "fingerprin
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+
+/** One that changes. A new `fingerprint` tells that something is new, and new `tips` that the graph is. */
+export type ServedRepository = DevRepository & { fingerprint: string; tips: string };
 
 /** Hash, parents, subject, author and age in seconds. */
 const COMMITS: [string, string, string, string, number][] = [
@@ -198,5 +204,98 @@ export function originTags(): RemoteTags {
       { name: "v2.3.0", objectId: hash("62cc0e4") },
     ],
     truncated: false,
+  };
+}
+
+type RefRequest = "remote.tag" | "branch.create" | "branch.rename" | "branch.lost" | "tag.create" | "ref.delete";
+type RefAnswers = {
+  [K in RefRequest]: (input: PluginRequestInput<K>) => Promise<PluginRequestOutput<K>>;
+};
+
+/** Changes the branches and tags of `repository` in memory, much like the worker does with Git. */
+export function refAnswers(repository: ServedRepository, remoteTags = originTags()): RefAnswers {
+  const ok = <T>(value: T): Result<T> => ({ ok: true, value });
+  const refuse = (code: AppError["code"], message: string): Result<never> => ({ ok: false, error: { code, message } });
+
+  function reachable(except: { branch?: string; remote?: string }): Set<string> {
+    const { head, branches, remoteBranches, tags } = repository.state;
+    const parents = new Map(repository.commits.map((commit) => [commit.hash, commit.parents]));
+    const queue = [
+      ...branches.filter(({ name }) => name !== except.branch).map(({ commit }) => commit),
+      ...remoteBranches.filter(({ branch }) => branch !== except.remote).map(({ commit }) => commit),
+      ...tags.flatMap(({ commit }) => commit ?? []),
+      ...(except.branch === undefined && head.kind !== "unborn" ? [head.commit] : []),
+    ];
+    const found = new Set<string>();
+    for (let hash = queue.pop(); hash !== undefined; hash = queue.pop()) {
+      if (found.has(hash)) continue;
+      found.add(hash);
+      queue.push(...(parents.get(hash) ?? []));
+    }
+    return found;
+  }
+
+  function change(state: Partial<DevRepository["state"]>): void {
+    repository.state = { ...repository.state, ...state };
+    const kept = reachable({});
+    repository.commits = repository.commits.filter(({ hash }) => kept.has(hash));
+    repository.fingerprint += "+";
+    repository.tips += "+";
+  }
+
+  function refusal(kind: "branch" | "tag", name: string): Result<never> | null {
+    if (/[\s~^:?*[\\]|\.\.|^[-/]|\/$/.test(name))
+      return refuse("invalid_name", `Git does not allow this name for a ${kind}.`);
+    const refs: { name: string }[] = kind === "branch" ? repository.state.branches : repository.state.tags;
+    return refs.some((ref) => ref.name === name)
+      ? refuse("ref_exists", `A ${kind} named ${name} already exists.`)
+      : null;
+  }
+
+  return {
+    "remote.tag": async ({ name }) =>
+      ok({ objectId: remoteTags.tags.find((tag) => tag.name === name)?.objectId ?? null }),
+    async "branch.create"({ name, commit }) {
+      const refused = refusal("branch", name);
+      if (refused) return refused;
+      change({ branches: [...repository.state.branches, { name, commit }] });
+      return ok(null);
+    },
+    async "branch.rename"({ name, newName }) {
+      const refused = refusal("branch", newName);
+      if (refused) return refused;
+      const { head, branches, worktrees } = repository.state;
+      change({
+        head: head.kind === "branch" && head.name === name ? { ...head, name: newName } : head,
+        branches: branches.map((branch) => (branch.name === name ? { ...branch, name: newName } : branch)),
+        worktrees: worktrees.map((each) => (each.branch === name ? { ...each, branch: newName } : each)),
+      });
+      return ok({});
+    },
+    async "branch.lost"({ local, remoteBranch }) {
+      const kept = reachable({ branch: local?.name, remote: remoteBranch?.branch });
+      const all = reachable({});
+      const lost = repository.commits.filter(({ hash }) => all.has(hash) && !kept.has(hash));
+      return ok({ commits: lost, total: lost.length });
+    },
+    async "tag.create"({ name, commit }) {
+      const refused = refusal("tag", name);
+      if (refused) return refused;
+      change({ tags: [{ name, objectId: commit, commit }, ...repository.state.tags] });
+      return ok(null);
+    },
+    async "ref.delete"({ kind, local, remote }) {
+      const { branches, remoteBranches, tags } = repository.state;
+      if (kind === "tag") {
+        if (remote) remoteTags.tags = remoteTags.tags.filter(({ name }) => name !== remote.name);
+        change({ tags: tags.filter(({ name }) => name !== local?.name) });
+      } else {
+        change({
+          branches: branches.filter(({ name }) => name !== local?.name),
+          remoteBranches: remoteBranches.filter(({ branch }) => branch !== remote?.name),
+        });
+      }
+      return ok({ kind: "deleted" });
+    },
   };
 }

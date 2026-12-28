@@ -29,7 +29,8 @@ export function sshRunner(host: string): Runner {
         case "exited": {
           const { exitCode, stdout, stderr } = outcome;
           const start = stdout.indexOf(MARKER);
-          if (exitCode === 255) throw connectionFailure(host, outcome, name);
+          // Over 128 without the marker: ssh itself was stopped by a signal.
+          if (exitCode === 255 || (start === -1 && exitCode > 128)) throw lostConnection(host, outcome, name);
           if (start === -1) {
             throw unreachable(host, "The server did not run the command.", name, `${stdout.toString()}\n${stderr}`);
           }
@@ -46,7 +47,7 @@ export function sshRunner(host: string): Runner {
           // The network under the connection can be gone. Then every later command would hang in it too.
           await leaveConnection(host);
           if (outcome.stdout.includes(MARKER)) throw timeoutFailure(argv, timeoutMs);
-          throw connectionFailure(host, outcome, name);
+          throw lostConnection(host, outcome, name);
         case "not started":
           throw connectionFailure(host, outcome, name);
         default: {
@@ -89,6 +90,12 @@ async function open(host: string, name: string): Promise<void> {
   const outcome = await ssh(["-o", "ControlMaster=auto"], host, ["true"], { name, timeoutMs: OPEN_TIMEOUT_MS });
   // Any other exit code is the server's, and the next command finds out what is wrong.
   if (outcome.kind !== "exited" || outcome.exitCode === 255) throw connectionFailure(host, outcome, name);
+}
+
+/** The command was sent, and even without any output nobody knows how far it got. */
+function lostConnection(host: string, outcome: Outcome, name: string): AppFailure {
+  const { error, message } = connectionFailure(host, outcome, name);
+  return new AppFailure(error, message, true);
 }
 
 function connectionFailure(host: string, outcome: Outcome, name: string): AppFailure {

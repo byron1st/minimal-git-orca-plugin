@@ -1,0 +1,78 @@
+import { AppFailure } from "../errors";
+import { readGit, type Repo } from "./repo";
+
+type Kind = "branch" | "tag";
+
+/** The full name, which Git cannot take for an option or for another kind of ref. */
+export const fullName = (kind: Kind, name: string) => (kind === "branch" ? `refs/heads/${name}` : `refs/tags/${name}`);
+
+/** Rejects a name that is no ref name. */
+export async function requireValidName(repo: Repo, kind: Kind, name: string, signal?: AbortSignal): Promise<void> {
+  // No program takes an argument with a NUL.
+  if (!name.includes("\0")) {
+    try {
+      await readGit(repo, ["check-ref-format", fullName(kind, name)], { signal });
+      return;
+    } catch (cause) {
+      // Git prints nothing when it only dislikes the name.
+      if (!(cause instanceof AppFailure) || cause.error.code !== "git_failed" || cause.error.detail) throw cause;
+    }
+  }
+  throw invalidName(kind);
+}
+
+/**
+ * Rejects a name for a new ref that Git does not allow, or that is taken. With `renamed`, that branch makes room for
+ * the new one.
+ */
+export async function requireNewName(
+  repo: Repo,
+  kind: Kind,
+  name: string,
+  { signal, renamed }: { signal?: AbortSignal; renamed?: string } = {},
+): Promise<void> {
+  // Ref names, but `git branch` and `git tag` refuse them, or did not always.
+  if (name.startsWith("-") || name === "HEAD") throw invalidName(kind);
+  await requireValidName(repo, kind, name, signal);
+
+  // Git keeps refs in folders, so `a` and `a/b` cannot both exist.
+  const parts = name.split("/");
+  const prefixes = parts.map((_, index) => parts.slice(0, index + 1).join("/"));
+  const output = await readGit(
+    repo,
+    ["for-each-ref", "--format=%(refname)", ...prefixes.map((prefix) => fullName(kind, prefix))],
+    { signal },
+  );
+  const found = output
+    .split("\n")
+    .filter(Boolean)
+    .map((ref) => ref.slice(fullName(kind, "").length))
+    .filter((existing) => existing !== renamed);
+  if (found.includes(name)) throw nameTaken(`A ${kind} named ${name} already exists.`);
+  const inTheWay = found.find((existing) => name.startsWith(`${existing}/`) || existing.startsWith(`${name}/`));
+  if (inTheWay !== undefined) {
+    throw nameTaken(`The ${kind} ${inTheWay} exists, and Git cannot keep ${name} next to it.`);
+  }
+}
+
+/** For what the check before could not see: a ref made in between, or a disk that ignores upper and lower case. */
+export async function orNameTaken<T>(command: Promise<T>): Promise<T> {
+  try {
+    return await command;
+  } catch (cause) {
+    if (!(cause instanceof AppFailure)) throw cause;
+    if (!/already exists|exists; cannot create/.test(cause.error.detail ?? "")) throw cause;
+    throw nameTaken("Git found that this name is already taken.", cause.error.detail);
+  }
+}
+
+function invalidName(kind: Kind): AppFailure {
+  return new AppFailure(
+    { code: "invalid_name", message: `Git does not allow this name for a ${kind}.` },
+    `not a name for a ${kind}`,
+  );
+}
+
+function nameTaken(message: string, detail?: string): AppFailure {
+  return new AppFailure({ code: "ref_exists", message, detail }, "the name is taken");
+}

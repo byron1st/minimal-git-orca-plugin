@@ -7,8 +7,10 @@ import {
   largeOrdersApi,
   ordersApi,
   originTags,
+  refAnswers,
   searchCommits,
   type DevRepository,
+  type ServedRepository,
 } from "./devData";
 import "./devTheme.css";
 import type { PanelHost, RequestName, ViewSettings } from "./types";
@@ -47,6 +49,22 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
     return {
       ...handlers,
       "remote.fetch": (input) => (input.remote === "mirror" ? refuse() : handlers["remote.fetch"](input)),
+    };
+  },
+  /** Someone pushes between the first look at a remote branch and its deletion. */
+  "lease-stale": () => {
+    const handlers = serve(ordersApi());
+    let isFirst = true;
+    return {
+      ...handlers,
+      "ref.delete"(input) {
+        if (!isFirst || !input.remote) return handlers["ref.delete"](input);
+        isFirst = false;
+        return fail({
+          code: "lease_stale",
+          message: `${input.remote.name} has changed on ${input.remote.remote} since you checked it.`,
+        })();
+      },
     };
   },
   loading: () => ({ ...serve(remoteOrdersApi()), "repo.state": () => new Promise(() => undefined) }),
@@ -97,19 +115,25 @@ export function createDevHost(): PanelHost {
 }
 
 /** Answers like the worker would for this repository. */
-function serve(repository: DevRepository): Handlers {
-  const { repo, state, commits } = repository;
-  const version = { fingerprint: "1", tips: "1" };
+function serve(initial: DevRepository): Handlers {
+  const repository: ServedRepository = { ...initial, fingerprint: "1", tips: "1" };
+  const remoteTags = originTags();
   return {
-    "repo.open": async () => ok(repo),
-    "repo.state": async () => ok({ ...state, ...version }),
-    "repo.check": async ({ fingerprint }) => ok({ changed: fingerprint !== version.fingerprint }),
-    "graph.page": async ({ skip, limit }) =>
-      ok({ commits: commits.slice(skip, skip + limit), done: skip + limit >= commits.length, tips: version.tips }),
-    "graph.search": async (input) => ok({ ...searchCommits(repository, input), tips: version.tips }),
+    "repo.open": async () => ok(repository.repo),
+    "repo.state": async () => {
+      const { state, fingerprint, tips } = repository;
+      return ok({ ...state, fingerprint, tips });
+    },
+    "repo.check": async ({ fingerprint }) => ok({ changed: fingerprint !== repository.fingerprint }),
+    "graph.page": async ({ skip, limit }) => {
+      const { commits, tips } = repository;
+      return ok({ commits: commits.slice(skip, skip + limit), done: skip + limit >= commits.length, tips });
+    },
+    "graph.search": async (input) => ok({ ...searchCommits(repository, input), tips: repository.tips }),
     "commit.details": async ({ hash }) => ok(detailsOf(repository, hash)),
     "remote.fetch": async ({ remote }) =>
-      ok({ remoteTags: ok(remote === "origin" ? originTags() : { tags: [], truncated: false }) }),
+      ok({ remoteTags: ok(remote === "origin" ? { ...remoteTags } : { tags: [], truncated: false }) }),
+    ...refAnswers(repository, remoteTags),
   };
 }
 

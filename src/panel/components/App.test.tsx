@@ -9,8 +9,10 @@ import {
   largeOrdersApi,
   ordersApi,
   originTags,
+  refAnswers,
   searchCommits,
   type DevRepository,
+  type ServedRepository,
 } from "../host/devData";
 import type { FocusedWorkspace, PanelHost, RequestName, ViewSettings } from "../host/types";
 import App from "./App";
@@ -18,7 +20,7 @@ import App from "./App";
 type Answers = { [K in RequestName]: (input: PluginRequestInput<K>) => Promise<PluginRequestOutput<K>> };
 
 /** A repository behind the fake host. A test changes it as Git would, with a new fingerprint and maybe new tips. */
-type FakeRepository = DevRepository & { fingerprint: string; tips: string };
+type FakeRepository = ServedRepository;
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -53,6 +55,8 @@ function fakeHost(repositories: Record<string, FakeRepository>) {
     },
     "commit.details": async ({ workspaceId, hash }) => ok(detailsOf(repositories[workspaceId], hash)),
     "remote.fetch": async () => ok({ remoteTags: ok(originTags()) }),
+    // Only the first repository can be changed.
+    ...refAnswers(Object.values(repositories)[0]),
   };
   const requests: { name: RequestName; input: unknown }[] = [];
   const settings: ViewSettings = { showRemoteBranches: true, showTags: true };
@@ -1314,4 +1318,741 @@ test("a refresh without a remote says so and still looks for changes", async () 
   await click(button("Fetch all remotes"));
   expect(takeRequests()).toEqual(["repo.check"]);
   expect(screen.getByText("There is no remote to fetch")).toBeTruthy();
+});
+
+// Branches and tags
+
+const labelOf = (name: string) => within(graph()).getByText(name).closest<HTMLElement>(".label")!;
+const menuTexts = () => screen.getAllByRole("menuitem").map(({ textContent }) => textContent);
+const dialog = () => screen.getByRole("dialog");
+const heading = () => within(dialog()).getByRole("heading", { level: 2 }).textContent;
+const full = (short: string) => short.padEnd(40, "0");
+
+function type(label: string, value: string): void {
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+}
+
+/** Opens the menu of a label or a row, and chooses `item` in it. */
+async function choose(element: HTMLElement, item: string): Promise<void> {
+  fireEvent.contextMenu(element);
+  await click(screen.getByRole("menuitem", { name: item }));
+}
+
+/** Answers the next request `name` with `error`, and later ones as before. Collects the inputs. */
+function failOnce(
+  answers: Answers,
+  name: "ref.delete" | "branch.create" | "branch.rename" | "tag.create",
+  error: AppError | null,
+): unknown[] {
+  const inputs: unknown[] = [];
+  const target: Record<string, (input: never) => Promise<unknown>> = answers;
+  const answer = target[name];
+  let isFirst = true;
+  target[name] = async (input: never) => {
+    inputs.push(input);
+    const fails = isFirst && error;
+    isFirst = false;
+    return fails ? { ok: false, error } : answer(input);
+  };
+  return inputs;
+}
+
+test("a right click opens the menu of a commit, a branch, a remote branch and a tag", async () => {
+  await open(fakeRepository(ordersApi()));
+  fireEvent.contextMenu(rowOf("Add delivery attempt table").querySelector("button")!);
+  expect(screen.getByRole("menu", { name: "Actions for 41d0b7a" })).toBeTruthy();
+  expect(menuTexts()).toEqual(["Create branch…", "Create tag…", "Copy hash"]);
+  fireEvent.contextMenu(labelOf("fix/order-total"));
+  expect(screen.getByRole("menu", { name: "Actions for fix/order-total" })).toBeTruthy();
+  expect(menuTexts()).toEqual(["Create branch from here…", "Rename…", "Delete…"]);
+  fireEvent.contextMenu(labelOf("origin/main"));
+  expect(menuTexts()).toEqual(["Create branch from here…", "Delete from origin…"]);
+  fireEvent.contextMenu(labelOf("v2.3.1"));
+  expect(menuTexts()).toEqual(["Create branch from here…", "Delete…"]);
+  fireEvent.pointerDown(document.body);
+  expect(screen.queryByRole("menu")).toBeNull();
+});
+
+test("the label of a detached HEAD has the menu of its commit, and no button in the details", async () => {
+  await open(fakeRepository(detachedOrdersApi()));
+  fireEvent.contextMenu(labelOf("HEAD"));
+  expect(screen.getByRole("menu", { name: "Actions for 2e91c05" })).toBeTruthy();
+  await click(rowOf("Return 409 on duplicate order keys").querySelector("button")!);
+  expect(screen.queryByRole("button", { name: "More actions for HEAD" })).toBeNull();
+  expect(button("More actions for v2.4.0-rc.1")).toBeTruthy();
+});
+
+test("the menu works with the keyboard and gives the focus back", async () => {
+  await open(fakeRepository(ordersApi()));
+  const row = rowOf("Add delivery attempt table").querySelector("button")!;
+  row.focus();
+  fireEvent.keyDown(row, { key: "F10", shiftKey: true });
+  const focused = () => document.activeElement?.textContent;
+  const press = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
+  expect(focused()).toBe("Create branch…");
+  press("ArrowUp");
+  expect(focused()).toBe("Copy hash");
+  press("ArrowDown");
+  press("ArrowDown");
+  expect(focused()).toBe("Create tag…");
+  press("End");
+  press("Home");
+  expect(focused()).toBe("Create branch…");
+  press("Escape");
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(document.activeElement).toBe(row);
+});
+
+test("creating a branch tells about taken and refused names in place, then shows the new label", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs = failOnce(answers, "branch.create", null);
+  await choose(rowOf("Page orders by cursor").querySelector("button")!, "Create branch…");
+  expect(within(dialog()).getByText("Page orders by cursor")).toBeTruthy();
+  const create = within(dialog()).getByRole("button", { name: "Create" });
+  await click(create);
+  type("Name", "develop");
+  expect(screen.getByText("A branch named develop already exists.")).toBeTruthy();
+  await click(create);
+  expect(inputs).toEqual([]);
+
+  type("Name", "a b");
+  await click(create);
+  expect(screen.getByText("Git does not allow this name for a branch.")).toBeTruthy();
+  expect(create.getAttribute("aria-disabled")).toBe("true");
+  type("Name", " cursor ");
+  await click(create);
+  expect(inputs.at(-1)).toEqual({ workspaceId: "a", name: "cursor", commit: full("a1160fe") });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByText("Created branch cursor")).toBeTruthy();
+  expect(within(rowOf("Page orders by cursor")).getByText("cursor")).toBeTruthy();
+});
+
+test("the details create a tag with a message, and Git's refusal is shown with its output", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const error = { ...offline, message: "Git could not sign the tag.", detail: "error: gpg failed" };
+  const inputs = failOnce(answers, "tag.create", error);
+  await click(rowOf("Page orders by cursor").querySelector("button")!);
+  await click(within(details()).getByRole("button", { name: "Tag…" }));
+  type("Name", "v3");
+  type("Message (optional)", "Third\n");
+  await click(within(dialog()).getByRole("button", { name: "Create" }));
+  expect(inputs).toEqual([{ workspaceId: "a", name: "v3", commit: full("a1160fe"), message: "Third" }]);
+  expect(heading()).toBe("Could not create v3");
+  expect(within(dialog()).getByText("Git could not sign the tag.")).toBeTruthy();
+  expect(within(dialog()).getByText("error: gpg failed")).toBeTruthy();
+  await click(button("Close"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("renaming says that the remote branch keeps its name", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs = failOnce(answers, "branch.rename", null);
+  await choose(labelOf("hotfix/mask-tokens"), "Rename…");
+  expect(within(dialog()).getByText(/^origin\/hotfix\/mask-tokens keeps its name/)).toBeTruthy();
+  await click(within(dialog()).getByRole("button", { name: "Rename" }));
+  expect(inputs).toEqual([]);
+  type("New name", "hotfix/redact");
+  await click(within(dialog()).getByRole("button", { name: "Rename" }));
+  expect(inputs).toEqual([{ workspaceId: "a", name: "hotfix/mask-tokens", newName: "hotfix/redact" }]);
+  expect(labelOf("hotfix/redact")).toBeTruthy();
+});
+
+test("a branch with commits of its own is deleted only after they were shown", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs = failOnce(answers, "ref.delete", null);
+  await choose(labelOf("hotfix/mask-tokens"), "Delete…");
+  await click(button("Delete…"));
+  expect(heading()).toBe("1 commit is only on this branch");
+  expect(within(dialog()).getByText("Mask tokens in request logs")).toBeTruthy();
+  expect(document.activeElement).toBe(button("Cancel"));
+  expect(inputs).toEqual([]);
+  await click(button("Delete branch and commit"));
+  const local = { name: "hotfix/mask-tokens", objectId: full("3bb7d29") };
+  expect(inputs).toEqual([{ workspaceId: "a", kind: "branch", local, remote: null }]);
+  expect(screen.getByText("Deleted hotfix/mask-tokens")).toBeTruthy();
+  expect(within(graph()).queryByText("Mask tokens in request logs")).toBeNull();
+});
+
+test("a branch without commits of its own goes at once, and more than 100 are counted", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  await choose(labelOf("main"), "Delete…");
+  await click(button("Delete…"));
+  expect(screen.getByText("Deleted main")).toBeTruthy();
+
+  const commit = { hash: "1", subject: "One", author: "Ada" };
+  answers["branch.lost"] = async () => ({ ok: true, value: { commits: [commit], total: 1_201 } });
+  await choose(labelOf("develop"), "Delete…");
+  await click(button("Delete…"));
+  expect(heading()).toBe("1,201 commits are only on this branch");
+  expect(screen.getByText("and 1,200 more")).toBeTruthy();
+});
+
+test("cancelling while the commits are being read deletes nothing", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const late = deferred<PluginRequestOutput<"branch.lost">>();
+  answers["branch.lost"] = () => late.promise;
+  const inputs = failOnce(answers, "ref.delete", null);
+  await choose(labelOf("main"), "Delete…");
+  await click(button("Delete…"));
+  await click(button("Cancel"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  late.resolve({ ok: true, value: { commits: [], total: 0 } });
+  await settle();
+  expect(inputs).toEqual([]);
+});
+
+test("a branch in use can only be deleted from the remote", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs = failOnce(answers, "ref.delete", null);
+  await choose(labelOf("fix/order-total"), "Delete…");
+  expect(within(dialog()).getByText(/^Checked out in \/code\/orders-api-totals\./)).toBeTruthy();
+  await click(button("Close"));
+
+  await choose(labelOf("feature/webhook-retry"), "Delete…");
+  const radio = (name: RegExp) => screen.getByRole<HTMLInputElement>("radio", { name });
+  expect(radio(/^This machine only/).disabled).toBe(true);
+  expect(radio(/^Both/).disabled).toBe(true);
+  expect(radio(/^origin only/).checked).toBe(true);
+  await click(button("Delete…"));
+  expect(heading()).toBe("Delete this branch from origin?");
+  expect(within(dialog()).getByText("Extract the webhook sender")).toBeTruthy();
+  expect(inputs).toEqual([]);
+  await click(button("Delete from origin"));
+  const remote = { remote: "origin", name: "feature/webhook-retry", objectId: full("7ac4410") };
+  expect(inputs).toEqual([{ workspaceId: "a", kind: "branch", local: null, remote }]);
+});
+
+test("a remote that changed is reviewed again, and then the new commit is the one to delete", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers, takeRequests } = await open(repository);
+  const stale: AppError = { code: "lease_stale", message: "develop has changed on origin. Nothing was deleted." };
+  const inputs = failOnce(answers, "ref.delete", stale);
+  await choose(labelOf("develop"), "Delete…");
+  await click(screen.getByRole("radio", { name: /^Both/ }));
+  await click(button("Delete…"));
+  await click(button("Delete from origin and here"));
+  expect(heading()).toBe("develop changed while you were reviewing");
+
+  const pushed = full("41d0b7a");
+  const remoteBranches = repository.state.remoteBranches.map((each) =>
+    each.branch === "develop" ? { ...each, commit: pushed } : each,
+  );
+  Object.assign(repository, { state: { ...repository.state, remoteBranches }, fingerprint: "f2" });
+  takeRequests();
+  await click(button("Review again"));
+  expect(takeRequests()).toEqual(expect.arrayContaining(["remote.fetch", "repo.state"]));
+  await click(screen.getByRole("radio", { name: /^Both/ }));
+  await click(button("Delete…"));
+  expect(within(dialog()).getByText("Add delivery attempt table")).toBeTruthy();
+  await click(button("Delete from origin and here"));
+  expect(inputs).toEqual([
+    expect.objectContaining({ remote: { remote: "origin", name: "develop", objectId: full("c8e52f1") } }),
+    expect.objectContaining({
+      local: { name: "develop", objectId: full("c8e52f1") },
+      remote: { remote: "origin", name: "develop", objectId: pushed },
+    }),
+  ]);
+  expect(screen.getByText("Deleted develop here and from origin")).toBeTruthy();
+});
+
+test("the dialog keeps the commit that it showed when the graph changes behind it", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  const inputs = failOnce(answers, "ref.delete", null);
+  await choose(labelOf("origin/feature/webhook-retry"), "Delete from origin…");
+  const remoteBranches = repository.state.remoteBranches.map((each) => ({ ...each, commit: full("9f3c1e2") }));
+  Object.assign(repository, { state: { ...repository.state, remoteBranches }, fingerprint: "f2" });
+  await wait(3_000);
+  expect(within(dialog()).getByText("7ac4410")).toBeTruthy();
+  await click(button("Delete from origin"));
+  expect(inputs).toEqual([expect.objectContaining({ remote: expect.objectContaining({ objectId: full("7ac4410") }) })]);
+});
+
+test("the dialog tells what a deletion did not do", async () => {
+  const { answers, takeRequests } = await open(fakeRepository(ordersApi()));
+  const deleteFromOrigin = async () => {
+    await choose(labelOf("origin/main"), "Delete from origin…");
+    await click(button("Delete from origin"));
+  };
+  answers["ref.delete"] = async () => ({ ok: true, value: { kind: "notOnRemote" } });
+  await deleteFromOrigin();
+  expect(heading()).toBe("origin does not have main");
+  takeRequests();
+  await click(button("Refresh"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(takeRequests()).toContain("remote.fetch");
+
+  const rejected: AppError = {
+    code: "push_rejected_remote",
+    message: "origin did not accept it.",
+    detail: "protected",
+  };
+  answers["ref.delete"] = async () => ({ ok: false, error: rejected });
+  await deleteFromOrigin();
+  expect(heading()).toBe("Could not delete main from origin");
+  expect(within(dialog()).getByText("protected")).toBeTruthy();
+  await click(button("Close"));
+
+  answers["ref.delete"] = async () => ({ ok: true, value: { kind: "keptHere", error: offline } });
+  await deleteFromOrigin();
+  expect(heading()).toBe("origin deleted main, but this machine did not");
+  await click(button("Close"));
+});
+
+test("a change that nobody saw end is not called a failure, and the state is read again", async () => {
+  const { answers, takeRequests } = await open(fakeRepository(ordersApi()));
+  const lost: AppError = { code: "host_unreachable", message: "The SSH connection was lost.", unsettled: true };
+  failOnce(answers, "ref.delete", lost);
+  await choose(labelOf("origin/main"), "Delete from origin…");
+  takeRequests();
+  await click(button("Delete from origin"));
+  expect(heading()).toBe("The result is not known");
+  expect(within(dialog()).getByText(/Git may still have deleted main from origin/)).toBeTruthy();
+  expect(takeRequests()).toEqual(["branch.lost", "ref.delete", "repo.check"]);
+  await click(button("Close"));
+
+  // The same when the worker itself does not answer.
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  answers["branch.create"] = () => Promise.reject(new Error("timeout"));
+  await choose(labelOf("origin/main"), "Create branch from here…");
+  type("Name", "new");
+  await click(within(dialog()).getByRole("button", { name: "Create" }));
+  expect(heading()).toBe("The result is not known");
+});
+
+test("a tag whose remote side is not known is read first, and shown when it differs", async () => {
+  const { answers, takeRequests } = await open(fakeRepository(ordersApi()));
+  const inputs = failOnce(answers, "ref.delete", null);
+  await choose(labelOf("v2.3.0"), "Delete…");
+  await click(screen.getByRole("radio", { name: /^Both/ }));
+  takeRequests();
+  await click(button("Delete tag"));
+  expect(takeRequests()).toEqual(["remote.tag"]);
+  expect(screen.getByRole("alert").textContent).toBe("The tag on origin is not the same as here: 62cc0e4.");
+  expect(inputs).toEqual([]);
+  await click(button("Delete tag"));
+  const local = { name: "v2.3.0", objectId: full("d7719ab") };
+  const remote = { remote: "origin", name: "v2.3.0", objectId: full("62cc0e4") };
+  expect(inputs).toEqual([{ workspaceId: "a", kind: "tag", local, remote }]);
+
+  // The same tag on both sides needs no second look.
+  await choose(labelOf("v2.3.1"), "Delete…");
+  await click(screen.getByRole("radio", { name: /^origin only/ }));
+  await click(button("Delete tag"));
+  expect(inputs.at(-1)).toMatchObject({ local: null, remote: { objectId: full("e64f7d8") } });
+});
+
+test("a tag that is only here is deleted here", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs = failOnce(answers, "ref.delete", null);
+  await click(button("Fetch all remotes"));
+  await choose(labelOf("v2.4.0-rc.1"), "Delete…");
+  expect(screen.queryByRole("radio")).toBeNull();
+  expect(within(dialog()).getByText(/^v2\.4\.0-rc\.1 is not on origin/)).toBeTruthy();
+  await click(button("Delete tag"));
+  expect(inputs).toEqual([expect.objectContaining({ kind: "tag", remote: null })]);
+});
+
+test("another workspace closes the dialog, and a change that still runs reports its end", async () => {
+  const repository = fakeRepository(ordersApi());
+  // Another worktree of the same repository.
+  const fake = fakeHost({ a: repository, b: repository });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  await choose(labelOf("origin/main"), "Delete from origin…");
+  await fake.focus("b");
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  const late = deferred<PluginRequestOutput<"ref.delete">>();
+  fake.answers["ref.delete"] = () => late.promise;
+  await choose(labelOf("origin/main"), "Delete from origin…");
+  await click(button("Delete from origin"));
+  // It runs, so Cancel would promise too much.
+  await click(button("Cancel"));
+  expect(dialog()).toBeTruthy();
+  await fake.focus("a");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  late.resolve({ ok: false, error: { ...offline, message: "It is protected." } });
+  await settle();
+  const toast = screen.getByText("Could not delete main from origin").closest("[role=status]")!;
+  expect(toast.textContent).toContain("It is protected.");
+});
+
+test("the hash is copied from the menu, or the message says why not", async () => {
+  await open(fakeRepository(ordersApi()));
+  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("denied"));
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const row = rowOf("Page orders by cursor").querySelector("button")!;
+  await choose(row, "Copy hash");
+  expect(writeText).toHaveBeenCalledWith(full("a1160fe"));
+  expect(screen.getByText("Copied a1160fe")).toBeTruthy();
+  await choose(row, "Copy hash");
+  expect(screen.getByText("Could not copy the hash")).toBeTruthy();
+  Reflect.deleteProperty(navigator, "clipboard");
+});
+
+test("a review that fails can be tried again, and ends when there is nothing left to delete", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  const inputs = failOnce(answers, "ref.delete", { code: "lease_stale", message: "It has changed." });
+  await choose(labelOf("origin/feature/webhook-retry"), "Delete from origin…");
+  await click(button("Delete from origin"));
+  const fetched = answers["remote.fetch"];
+  answers["remote.fetch"] = async () => ({ ok: false, error: { ...offline, detail: "no route" } });
+  await click(button("Review again"));
+  expect(heading()).toBe("Could not review again");
+  expect(within(dialog()).getByText("no route")).toBeTruthy();
+
+  answers["remote.fetch"] = fetched;
+  const state = { ...repository.state, remoteBranches: [], remoteBranchesTruncated: true };
+  Object.assign(repository, { state, fingerprint: "f2" });
+  await click(button("Review again"));
+  expect(dialog().textContent).toContain("too many branches or tags");
+  Object.assign(repository, { state: { ...state, remoteBranchesTruncated: false }, fingerprint: "f3" });
+  await click(button("Review again"));
+  expect(heading()).toBe("origin/feature/webhook-retry does not exist anymore");
+  expect(button("Close")).toBeTruthy();
+  expect(inputs).toHaveLength(1);
+});
+
+test("a local branch that moved is reviewed with its new commit and its new list", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  const inputs = failOnce(answers, "ref.delete", null);
+  const asked: PluginRequestInput<"branch.lost">[] = [];
+  const lost = answers["branch.lost"];
+  answers["branch.lost"] = async (input) => {
+    asked.push(input);
+    return asked.length === 1 ? { ok: false, error: { code: "lease_stale", message: "It has moved." } } : lost(input);
+  };
+  await choose(labelOf("hotfix/mask-tokens"), "Delete…");
+  await click(button("Delete…"));
+  expect(heading()).toBe("hotfix/mask-tokens changed while you were reviewing");
+  const moved = full("a1160fe");
+  const branches = repository.state.branches.map((each) =>
+    each.name === "hotfix/mask-tokens" ? { ...each, commit: moved } : each,
+  );
+  Object.assign(repository, { state: { ...repository.state, branches }, fingerprint: "f2" });
+  await click(button("Review again"));
+  expect(inputs).toEqual([]);
+  await click(button("Delete…"));
+  expect(asked.map(({ local }) => local?.objectId)).toEqual([full("3bb7d29"), moved]);
+});
+
+test("another choice while the commits are being read does not end in the deletion of the first one", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs = failOnce(answers, "ref.delete", null);
+  const late = deferred<PluginRequestOutput<"branch.lost">>();
+  answers["branch.lost"] = () => late.promise;
+  await choose(labelOf("develop"), "Delete…");
+  await click(button("Delete…"));
+  const onlyRemote = screen.getByRole<HTMLInputElement>("radio", { name: /^origin only/ });
+  if (!onlyRemote.disabled) await click(onlyRemote);
+  const wantsLocalKept = onlyRemote.checked;
+  late.resolve({ ok: true, value: { commits: [], total: 0 } });
+  await settle();
+  // Whoever chose "origin only" was told that the local branch stays.
+  expect(inputs).toEqual(wantsLocalKept ? [] : [expect.objectContaining({ remote: null })]);
+});
+
+test("the commits shown before both go are those that both lose, also when that was chosen late", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const commits = ["Only on develop", "Also on origin"].map((subject, index) => ({
+    hash: full(`c8e52f${index}`),
+    subject,
+    author: "Ada",
+  }));
+  let reading = deferred<void>();
+  answers["branch.lost"] = async ({ remoteBranch }) => {
+    await reading.promise;
+    const lost = commits.slice(0, remoteBranch ? 2 : 1);
+    return { ok: true, value: { commits: lost, total: lost.length } };
+  };
+  await choose(labelOf("develop"), "Delete…");
+  await click(screen.getByRole("radio", { name: /^Both/ }));
+  await click(button("Delete…"));
+  reading.resolve();
+  await settle();
+  expect(within(dialog()).getByText("This leaves 2 commits without a name.")).toBeTruthy();
+  expect(within(dialog()).getByText("Also on origin")).toBeTruthy();
+  await click(button("Cancel"));
+
+  reading = deferred<void>();
+  await choose(labelOf("develop"), "Delete…");
+  await click(button("Delete…"));
+  const both = screen.getByRole<HTMLInputElement>("radio", { name: /^Both/ });
+  if (!both.disabled) await click(both);
+  reading.resolve();
+  await settle();
+  // Never the button for both above the list for one.
+  if (screen.queryByRole("button", { name: "Delete from origin and here" })) {
+    expect(within(dialog()).queryByText("Also on origin")).toBeTruthy();
+  }
+});
+
+test("another choice while the tag is read from the remote is the one that counts", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs = failOnce(answers, "ref.delete", null);
+  const late = deferred<PluginRequestOutput<"remote.tag">>();
+  answers["remote.tag"] = () => late.promise;
+  await choose(labelOf("v2.3.1"), "Delete…");
+  await click(screen.getByRole("radio", { name: /^Both/ }));
+  await click(button("Delete tag"));
+  const here = screen.getByRole<HTMLInputElement>("radio", { name: /^This machine only/ });
+  if (!here.disabled) await click(here);
+  const wantsRemoteKept = here.checked;
+  late.resolve({ ok: true, value: { objectId: full("e64f7d8") } });
+  await settle();
+  const touchesRemote = expect.objectContaining({ remote: expect.anything() });
+  if (wantsRemoteKept) expect(inputs).not.toContainEqual(touchesRemote);
+  else expect(inputs).toEqual([touchesRemote]);
+});
+
+test("a tag that the remote cannot tell about, or does not have, is not deleted here either", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs = failOnce(answers, "ref.delete", null);
+  const deleteBoth = async () => {
+    await choose(labelOf("v2.3.1"), "Delete…");
+    await click(screen.getByRole("radio", { name: /^Both/ }));
+    await click(button("Delete tag"));
+  };
+  answers["remote.tag"] = async () => ({ ok: false, error: offline });
+  await deleteBoth();
+  expect(heading()).toBe("Could not read the tag on origin");
+  expect(within(dialog()).getByText(/Nothing was deleted\./)).toBeTruthy();
+  await click(button("Close"));
+  answers["remote.tag"] = async () => ({ ok: true, value: { objectId: null } });
+  await deleteBoth();
+  expect(heading()).toBe("origin does not have v2.3.1");
+  expect(inputs).toEqual([]);
+});
+
+test("when the remote is done and nobody saw the end here, the message says that this side is unknown", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const error: AppError = { code: "host_unreachable", message: "The SSH connection was lost.", unsettled: true };
+  answers["ref.delete"] = async () => ({ ok: true, value: { kind: "keptHere", error } });
+  await choose(labelOf("develop"), "Delete…");
+  await click(screen.getByRole("radio", { name: /^Both/ }));
+  await click(button("Delete…"));
+  await click(button("Delete from origin and here"));
+  expect(dialog().textContent).toContain("It is not known whether develop is deleted here too.");
+  // So the title must not say that it is known.
+  expect(heading()).not.toBe("origin deleted develop, but this machine did not");
+});
+
+test("a deletion that ends after a switch to another repository reports to its own", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()), b: fakeRepository(largeOrdersApi(30), "other") });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  const late = deferred<PluginRequestOutput<"ref.delete">>();
+  fake.answers["ref.delete"] = () => late.promise;
+  await choose(labelOf("origin/main"), "Delete from origin…");
+  await click(button("Delete from origin"));
+  await fake.focus("b");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  late.resolve({ ok: false, error: { ...offline, message: "It is protected." } });
+  await settle();
+  expect(screen.queryByText("Could not delete main from origin")).toBeNull();
+  await fake.focus("a");
+  expect(screen.getByText("Could not delete main from origin")).toBeTruthy();
+});
+
+test("the end of a double click, a click right after it, and a held Enter do not confirm what they have not shown", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs = failOnce(answers, "ref.delete", null);
+  const mouse = async (name: string, detail: number) => {
+    fireEvent.click(button(name), { detail });
+    await settle();
+  };
+  await choose(labelOf("develop"), "Delete…");
+  await click(screen.getByRole("radio", { name: /^origin only/ }));
+  await wait(1_000);
+  await mouse("Delete…", 1);
+  expect(heading()).toBe("Delete this branch from origin?");
+  await mouse("Delete from origin", 2);
+  await mouse("Delete from origin", 1);
+  expect(inputs).toEqual([]);
+  // `false` tells that the key was stopped.
+  expect(fireEvent.keyDown(button("Delete from origin"), { key: "Enter", repeat: true })).toBe(false);
+  expect(fireEvent.keyDown(button("Delete from origin"), { key: "Enter" })).toBe(true);
+  await wait(1_000);
+  await mouse("Delete from origin", 2);
+  expect(inputs).toEqual([]);
+  await mouse("Delete from origin", 1);
+  expect(inputs).toHaveLength(1);
+
+  // The button stays the same here, only the text above it is new.
+  await choose(labelOf("v2.3.0"), "Delete…");
+  await click(screen.getByRole("radio", { name: /^Both/ }));
+  await wait(1_000);
+  await mouse("Delete tag", 1);
+  expect(screen.getByRole("alert")).toBeTruthy();
+  await mouse("Delete tag", 1);
+  expect(inputs).toHaveLength(1);
+  await wait(1_000);
+  await mouse("Delete tag", 1);
+  expect(inputs).toHaveLength(2);
+});
+
+/** `ordersApi` with another state. */
+function ordersWith(change: (state: DevRepository["state"]) => Partial<DevRepository["state"]>): FakeRepository {
+  const orders = ordersApi();
+  return fakeRepository({ ...orders, state: { ...orders.state, ...change(orders.state) } });
+}
+
+const upstreamOf = (remote: string, branch: string) => {
+  const ref = `refs/remotes/${remote}/${branch}`;
+  return { remote, branch, ref, gone: false, ahead: 0, behind: 0 };
+};
+
+test("an upstream with another name is not offered, and is said to stay", async () => {
+  const { answers } = await open(
+    ordersWith(({ branches }) => ({
+      branches: branches.map((each) =>
+        each.name === "hotfix/mask-tokens" ? { ...each, upstream: upstreamOf("origin", "develop") } : each,
+      ),
+    })),
+  );
+  const inputs = failOnce(answers, "ref.delete", null);
+  await choose(labelOf("hotfix/mask-tokens"), "Delete…");
+  expect(screen.queryByRole("radio")).toBeNull();
+  expect(within(dialog()).getByText("Only the branch on this machine is deleted. origin/develop stays.")).toBeTruthy();
+  await click(button("Delete…"));
+  await click(button("Delete branch and commit"));
+  expect(inputs).toEqual([expect.objectContaining({ remote: null })]);
+});
+
+test("the remote branch of the same name is looked for on the remote of the upstream, else on the default one", async () => {
+  const commit = full("e64f7d8");
+  await open(
+    ordersWith(({ branches, remoteBranches }) => ({
+      remotes: ["origin", "fork"],
+      branches: branches.map((each) =>
+        each.name === "develop"
+          ? { ...each, upstream: upstreamOf("fork", "main") }
+          : each.name === "main"
+            ? { ...each, upstream: undefined }
+            : { ...each, upstream: upstreamOf("fork", "main") },
+      ),
+      remoteBranches: [
+        ...remoteBranches,
+        { remote: "fork", branch: "develop", commit },
+        { remote: "fork", branch: "main", commit },
+      ],
+    })),
+  );
+  // The current branch makes `fork` the default remote.
+  for (const name of ["develop", "main"]) {
+    await choose(labelOf(name), "Delete…");
+    expect(screen.getByRole("radio", { name: /^fork only/ })).toBeTruthy();
+    await click(button("Cancel"));
+  }
+  await choose(labelOf("hotfix/mask-tokens"), "Delete…");
+  expect(screen.queryByRole("radio")).toBeNull();
+});
+
+test("a remote branch that did not fit in the list is not said to be missing", async () => {
+  await open(
+    ordersWith(({ branches }) => ({
+      remoteBranches: [],
+      remoteBranchesTruncated: true,
+      branches: branches.map((each) => (each.name === "main" ? { ...each, upstream: undefined } : each)),
+    })),
+  );
+  await choose(labelOf("main"), "Delete…");
+  expect(within(dialog()).getByText(/it is not known whether one has this name\.$/)).toBeTruthy();
+  await click(button("Cancel"));
+  await choose(labelOf("develop"), "Delete…");
+  expect(within(dialog()).getByText("Only the branch on this machine is deleted. origin/develop stays.")).toBeTruthy();
+});
+
+test("commits that only the remote branch has are listed before it is deleted, from either menu", async () => {
+  // Nobody has fetched `hotfix/mask-tokens` into a local branch.
+  const repository = ordersWith(({ branches, remoteBranches }) => ({
+    branches: branches
+      .filter(({ name }) => name !== "hotfix/mask-tokens")
+      .map((each) => (each.name === "develop" ? { ...each, commit: full("e64f7d8") } : each)),
+    remoteBranches: remoteBranches.map((each) =>
+      each.branch === "develop" ? { ...each, commit: full("3bb7d29") } : each,
+    ),
+  }));
+  const { answers } = await open(repository);
+  const inputs = failOnce(answers, "ref.delete", null);
+  const asked: unknown[] = [];
+  const lost = answers["branch.lost"];
+  answers["branch.lost"] = (input) => {
+    asked.push(input);
+    return lost(input);
+  };
+  const isListed = () => {
+    const list = within(dialog()).queryByRole("list");
+    return list !== null && within(list).queryByText("Mask tokens in request logs") !== null;
+  };
+  const remoteBranch = { remote: "origin", branch: "develop", commit: full("3bb7d29") };
+
+  await choose(labelOf("origin/develop"), "Delete from origin…");
+  expect(isListed()).toBe(false);
+  await click(button("Delete from origin"));
+  expect(asked).toEqual([{ workspaceId: "a", local: null, remoteBranch: expect.objectContaining(remoteBranch) }]);
+  expect(within(dialog()).getByText("Only on origin/develop")).toBeTruthy();
+  expect(isListed()).toBe(true);
+  expect(document.activeElement).toBe(button("Cancel"));
+  await click(button("Cancel"));
+
+  for (const scope of [/^origin only/, /^Both/]) {
+    await choose(labelOf("develop"), "Delete…");
+    await click(screen.getByRole("radio", { name: scope }));
+    await click(button("Delete…"));
+    expect(isListed()).toBe(true);
+    if (scope.source === "^Both") break;
+    await click(button("Cancel"));
+  }
+  expect(inputs).toEqual([]);
+  await click(button("Delete from origin and here"));
+  expect(inputs).toHaveLength(1);
+});
+
+test("the label of a tag follows what a dialog has read or deleted on the remote", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const noteOf = (name: string) => labelOf(name).textContent;
+  expect(noteOf("v2.3.0")).toContain("?");
+  await choose(labelOf("v2.3.0"), "Delete…");
+  await click(screen.getByRole("radio", { name: /^Both/ }));
+  await click(button("Delete tag"));
+  await click(button("Cancel"));
+  expect(noteOf("v2.3.0")).toContain("differs");
+  // The other tags are still not known.
+  expect(noteOf("v2.3.1")).toContain("?");
+  await choose(labelOf("v2.3.0"), "Delete…");
+  expect(screen.getByRole("alert").textContent).toContain("62cc0e4");
+  await click(button("Cancel"));
+
+  await click(button("Fetch all remotes"));
+  answers["ref.delete"] = async () => ({ ok: true, value: { kind: "deleted" } });
+  await choose(labelOf("v2.3.1"), "Delete…");
+  await click(screen.getByRole("radio", { name: /^origin only/ }));
+  await click(button("Delete tag"));
+  expect(noteOf("v2.3.1")).toContain("local");
+  await choose(labelOf("v2.3.1"), "Delete…");
+  expect(within(dialog()).getByText(/^v2\.3\.1 is not on origin/)).toBeTruthy();
+});
+
+test("a change that left something behind is a success with a warning that stays", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const warning: AppError = { code: "repo_locked", message: "Its settings are still there.", detail: "config.lock" };
+  answers["ref.delete"] = async () => ({ ok: true, value: { kind: "deleted", warning } });
+  answers["branch.rename"] = async () => ({ ok: true, value: { warning } });
+  await choose(labelOf("main"), "Delete…");
+  await click(button("Delete…"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await wait(10_000);
+  const toast = () => screen.getByText("Its settings are still there.").closest("[role=status]")!.textContent;
+  expect(toast()).toContain("Deleted main");
+  expect(toast()).toContain("config.lock");
+
+  await choose(labelOf("main"), "Rename…");
+  type("New name", "trunk");
+  await click(within(dialog()).getByRole("button", { name: "Rename" }));
+  expect(toast()).toContain("Renamed main to trunk");
 });

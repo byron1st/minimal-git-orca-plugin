@@ -15,7 +15,7 @@ export type Repo = {
 };
 
 /** For every command. Git, ssh and the credential helpers fail instead of asking. */
-const BASE_ENV = {
+export const BASE_ENV = {
   LC_ALL: "C",
   GIT_TERMINAL_PROMPT: "0",
   // Empty and not unset: that also switches off `core.askPass`.
@@ -52,7 +52,8 @@ export async function runRemoteGit(
   return runGit(runner, argv, { ...options, env: BASE_ENV, cwd }, isSuccess);
 }
 
-async function runGit(
+/** For `readGit`, `runRemoteGit` and `writeGit`, which choose the environment. */
+export async function runGit(
   runner: Runner,
   argv: string[],
   options: RunOptions,
@@ -61,10 +62,18 @@ async function runGit(
   const start = performance.now();
   const result = await runner.run(argv, options);
   if (result.exitCode === 0 || isSuccess(result)) return result.stdout;
-  const elapsed = Math.round(performance.now() - start);
-  throw new AppFailure(
-    classifyGitFailure(result.stderr),
-    `git ${commandName(argv)} exited with ${result.exitCode} after ${elapsed} ms`,
+  throw gitFailure(argv, result, performance.now() - start);
+}
+
+/** Describes a Git command that ended without success. */
+export function gitFailure(argv: string[], { exitCode, stderr }: RunResult, elapsedMs: number): AppFailure {
+  // 128 and the number of a signal. Git itself ends with 129 when it does not know an option.
+  const isKilled = exitCode > 128 && exitCode <= 143 && !/^usage: git/m.test(stderr);
+  const error = classifyGitFailure(stderr);
+  return new AppFailure(
+    isKilled ? { ...error, code: "git_failed", message: "Git was stopped before it was done." } : error,
+    `git ${commandName(argv)} exited with ${exitCode} after ${Math.round(elapsedMs)} ms`,
+    isKilled,
   );
 }
 

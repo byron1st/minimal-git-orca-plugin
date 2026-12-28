@@ -1,3 +1,4 @@
+import type { MouseEvent } from "react";
 import type { Label, LabelKind, TagStatus } from "../state/labels";
 import Icon, { type IconName } from "./Icon";
 
@@ -22,11 +23,13 @@ export function kindOf({ kind, status }: Label): string {
   return status ? TAG_TITLES[status] : LOOKS[kind].title;
 }
 
-export default function RefLabel({ label }: { label: Label }) {
+type Props = { label: Label; onContextMenu?(event: MouseEvent): void };
+
+export default function RefLabel({ label, onContextMenu }: Props) {
   const { kind, name, note, status } = label;
   const title = kindOf(label);
   return (
-    <span className={`label label-${kind}`} title={`${title}: ${name}`}>
+    <span className={`label label-${kind}`} title={`${title}: ${name}`} onContextMenu={onContextMenu}>
       <Icon name={LOOKS[kind].icon} size={11} />
       <span className="visually-hidden">{title}: </span>
       <span className="ellipsis">{name}</span>

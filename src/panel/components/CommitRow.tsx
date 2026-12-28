@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import type { Commit } from "../../protocol";
 import { fittingLabels, type Label } from "../state/labels";
 import RefLabel from "./RefLabel";
@@ -15,9 +15,10 @@ type Props = {
   width: number;
   /** Unix seconds. */
   now: number;
+  onLabelMenu(event: MouseEvent, label: Label): void;
 };
 
-export default function CommitRow({ commit, labels, query, current, width, now }: Props) {
+export default function CommitRow({ commit, labels, query, current, width, now, onLabelMenu }: Props) {
   const shown = fittingLabels(labels, width);
   const hidden = labels.slice(shown.length);
   const committed = new Date(commit.committedAt * 1000);
@@ -34,7 +35,7 @@ export default function CommitRow({ commit, labels, query, current, width, now }
       <span className="row-details">
         {shown.map((label, index) => (
           // Two detached worktrees can have the same name.
-          <RefLabel key={index} label={label} />
+          <RefLabel key={index} label={label} onContextMenu={(event) => onLabelMenu(event, label)} />
         ))}
         {hidden.length > 0 && (
           <span className="label label-more" title={hidden.map(({ name }) => name).join("\n")}>

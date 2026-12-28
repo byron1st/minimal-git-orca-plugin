@@ -127,6 +127,11 @@ test("a connection that breaks under Git, and a server that runs no commands, ar
   });
 });
 
+test("an ssh that is killed before Git answers leaves open what the host did", async () => {
+  fakeSsh('[ "$command" = true ] || kill -9 $$');
+  await expect(run(["version"])).rejects.toMatchObject({ error: { code: "host_unreachable" }, interrupted: true });
+});
+
 test("reports a host without git, and a machine without ssh", async () => {
   fakeSsh('PATH=/nowhere exec /bin/sh -c "$(echo "$command" | sed "s:\'env\':/usr/bin/env:")"');
   await expect(run(["version"])).rejects.toMatchObject({ error: { code: "git_missing" } });
@@ -189,7 +194,10 @@ test("a timeout of Git spares the connection, and is no failure of the host", as
   const alive = newPath("alive");
   fakeSsh(`if [ "$command" = true ]; then (exec >&- 2>&- </dev/null; sleep 0.8; echo > ${alive}) &
 elif [ -z "$control" ]; then sh -c "$(printf %s "$command" | sed "s/; .*//")"; sleep 3; fi`);
-  await expect(run(["log"], { timeoutMs: 300 })).rejects.toMatchObject({ error: { code: "timeout" } });
+  await expect(run(["log"], { timeoutMs: 300 })).rejects.toMatchObject({
+    error: { code: "timeout" },
+    interrupted: true,
+  });
   await vi.waitFor(() => expect(existsSync(alive)).toBe(true), { timeout: 3_000 });
 });
 
