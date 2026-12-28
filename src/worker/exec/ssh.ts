@@ -86,7 +86,7 @@ async function connect(host: string, signal?: AbortSignal): Promise<void> {
 }
 
 async function open(host: string, name: string): Promise<void> {
-  const outcome = await ssh([], host, ["true"], { name, timeoutMs: OPEN_TIMEOUT_MS });
+  const outcome = await ssh(["-o", "ControlMaster=auto"], host, ["true"], { name, timeoutMs: OPEN_TIMEOUT_MS });
   // Any other exit code is the server's, and the next command finds out what is wrong.
   if (outcome.kind !== "exited" || outcome.exitCode === 255) throw connectionFailure(host, outcome, name);
 }
@@ -114,6 +114,7 @@ export function quote(word: string): string {
   return `'${word.replace(/['\\]/g, (character) => `'\\${character}'`)}'`;
 }
 
+/** Of an option that is given twice, ssh takes the first, so `flags` win. */
 async function ssh(flags: string[], host: string, command: string[], options: Omit<ProcessOptions, "env">) {
   // `ssh` would take it for an option in some versions, even after `--`.
   if (host === "" || host.startsWith("-")) {
@@ -125,7 +126,8 @@ async function ssh(flags: string[], host: string, command: string[], options: Om
   const settings = {
     BatchMode: "yes",
     ConnectTimeout: "15",
-    ControlMaster: "auto",
+    // Uses an open connection. Only `open` makes one that others can use.
+    ControlMaster: "no",
     ControlPersist: "300",
     // What the SSH config can set up for a terminal. The ports would be taken from the user's own connection.
     ClearAllForwardings: "yes",
@@ -136,7 +138,7 @@ async function ssh(flags: string[], host: string, command: string[], options: Om
   const args = Object.entries(settings).flatMap(([name, value]) => ["-o", `${name}=${value}`]);
   // BatchMode does not reach the ssh that a ProxyJump starts; this does.
   const env = { ...process.env, SSH_ASKPASS_REQUIRE: "never" };
-  return runProcess("ssh", [...args, ...flags, "--", host, ...command], { ...options, env });
+  return runProcess("ssh", [...flags, ...args, "--", host, ...command], { ...options, env });
 }
 
 /**

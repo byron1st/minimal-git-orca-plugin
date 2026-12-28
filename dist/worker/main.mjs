@@ -750,12 +750,12 @@ async function readGraphPage(repo, { skip, limit }, signal) {
 }
 async function searchGraph(repo, input, signal) {
 	const { query, skip, limit } = input;
-	const { refs, tips } = await readTips(repo, signal);
+	const [{ refs, tips }, remotes] = await Promise.all([readTips(repo, signal), listRemotes(repo, signal)]);
 	return {
 		...await searchLog(repo, {
 			tips,
 			query,
-			named: commitsOfRefs(refs, query, await listRemotes(repo, signal)),
+			named: commitsOfRefs(refs, query, remotes),
 			skip,
 			limit
 		}, signal),
@@ -1035,7 +1035,7 @@ async function connect(host, signal) {
 	if (signal?.aborted) throw hostError("cancelled", `${name} was cancelled`);
 }
 async function open(host, name) {
-	const outcome = await ssh([], host, ["true"], {
+	const outcome = await ssh(["-o", "ControlMaster=auto"], host, ["true"], {
 		name,
 		timeoutMs: OPEN_TIMEOUT_MS
 	});
@@ -1056,6 +1056,7 @@ function connectionFailure(host, outcome, name) {
 function quote(word) {
 	return `'${word.replace(/['\\]/g, (character) => `'\\${character}'`)}'`;
 }
+/** Of an option that is given twice, ssh takes the first, so `flags` win. */
 async function ssh(flags, host, command, options) {
 	if (host === "" || host.startsWith("-")) throw new AppFailure({
 		code: "host_unsupported",
@@ -1064,7 +1065,7 @@ async function ssh(flags, host, command, options) {
 	const settings = {
 		BatchMode: "yes",
 		ConnectTimeout: "15",
-		ControlMaster: "auto",
+		ControlMaster: "no",
 		ControlPersist: "300",
 		ClearAllForwardings: "yes",
 		RemoteCommand: "none",
@@ -1077,8 +1078,8 @@ async function ssh(flags, host, command, options) {
 		SSH_ASKPASS_REQUIRE: "never"
 	};
 	return runProcess("ssh", [
-		...args,
 		...flags,
+		...args,
 		"--",
 		host,
 		...command

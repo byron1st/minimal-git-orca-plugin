@@ -53,7 +53,7 @@ test("asks ssh for one lasting connection without questions, and gives Git its e
   expect(host).toBe("build-01");
   const [, folder] = /ControlPath=(\S+)\/%C/.exec(flags)!;
   expect(flags.trim().split(" -o ").join(" ").replace(/^-o /, "")).toBe(
-    `BatchMode=yes ConnectTimeout=15 ControlMaster=auto ControlPersist=300 ClearAllForwardings=yes RemoteCommand=none RequestTTY=no ControlPath=${folder}/%C`,
+    `BatchMode=yes ConnectTimeout=15 ControlMaster=no ControlPersist=300 ClearAllForwardings=yes RemoteCommand=none RequestTTY=no ControlPath=${folder}/%C`,
   );
   // 40 characters of hash, and 17 that ssh adds. macOS takes 103.
   expect(folder.length + 1 + 40 + 17).toBeLessThanOrEqual(103);
@@ -152,6 +152,9 @@ test("commands that start at the same time open one connection, and share its fa
   await expect(waiting).rejects.toMatchObject({ code: "cancelled" });
   for (const { exitCode } of await Promise.all(others)) expect(exitCode).toBe(0);
   expect(calls().map((call) => call.endsWith("|true"))).toEqual([true, false, false]);
+  // A command that opened it would take the connection along when it is stopped.
+  const firstMaster = calls().map((call) => /ControlMaster=(\w+)/.exec(call)![1]);
+  expect(firstMaster).toEqual(["auto", "no", "no"]);
 
   const refused = fakeSsh("sleep 0.2; echo Connection refused >&2; exit 255");
   for (const { status } of await Promise.allSettled([run(["version"]), run(["status"])]))

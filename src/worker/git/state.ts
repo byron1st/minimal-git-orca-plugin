@@ -61,8 +61,8 @@ export async function searchGraph(
   signal?: AbortSignal,
 ): Promise<SearchPart> {
   const { query, skip, limit } = input;
-  const { refs, tips } = await readTips(repo, signal);
-  const named = commitsOfRefs(refs, query, await listRemotes(repo, signal));
+  const [{ refs, tips }, remotes] = await Promise.all([readTips(repo, signal), listRemotes(repo, signal)]);
+  const named = commitsOfRefs(refs, query, remotes);
   return { ...(await searchLog(repo, { tips, query, named, skip, limit }, signal)), tips: digest(tips) };
 }
 
