@@ -41,9 +41,9 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
   const matches = result?.matches ?? [];
   const matchIndex = Math.max(
     0,
-    matches.findIndex(({ hash }) => hash === steppedTo),
+    matches.findIndex((hash) => hash === steppedTo),
   );
-  const match = matches[matchIndex]?.hash ?? null;
+  const match = matches[matchIndex] ?? null;
 
   const refreshState = refresh.stateOf(repo.key);
   const remote = defaultRemote(state);
@@ -55,7 +55,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
   function select(hash: string): void {
     setSelected(hash);
     setTarget({ kind: "commit", hash });
-    if (matches.some((each) => each.hash === hash)) setSteppedTo(hash);
+    if (matches.includes(hash)) setSteppedTo(hash);
   }
 
   function search(text: string | null): void {
@@ -67,7 +67,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
 
   function step(by: 1 | -1): void {
     if (matches.length === 0) return;
-    const { hash } = matches[(matchIndex + by + matches.length) % matches.length];
+    const hash = matches[(matchIndex + by + matches.length) % matches.length];
     setSteppedTo(hash);
     setTarget({ kind: "commit", hash });
     if (selected !== null) setSelected(hash);
@@ -108,7 +108,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           className={refreshState.running ? "icon-button spinning" : "icon-button"}
           aria-label="Fetch all remotes"
           aria-disabled={refreshState.running}
-          onClick={() => refresh.start({ workspaceId, repoKey: repo.key, remotes: state.remotes })}
+          onClick={() => refresh.start({ workspaceId, repo, remotes: state.remotes })}
         >
           <Icon name="refresh" />
         </button>

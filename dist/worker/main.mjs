@@ -1,6 +1,9 @@
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { createHash } from "node:crypto";
-import { basename, dirname, isAbsolute } from "node:path";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { accessSync, constants, lstatSync, mkdirSync, statSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
 // src/protocol.ts
 /** The oldest Git that works: `git worktree list --porcelain -z` needs it. */
 var MIN_GIT = {
@@ -52,7 +55,7 @@ var GIT_FAILURES = [
 	{
 		pattern: /Authentication failed|could not read (Username|Password)|Permission denied \(/,
 		code: "auth_failed",
-		message: "The remote did not accept the Git login of this machine."
+		message: "The remote did not accept the Git login of the machine with this repository."
 	},
 	{
 		pattern: /Could not resolve host|Failed to connect|Connection (refused|timed out)|Operation timed out|Network is unreachable|No route to host/,
@@ -68,6 +71,11 @@ function classifyGitFailure(stderr) {
 		message: known?.message ?? "Git could not complete the request.",
 		detail: toDetail(stderr)
 	};
+}
+// src/worker/field.ts
+/** Reads a property of a value from outside. Undefined when there is none. */
+function field(value, name) {
+	return typeof value === "object" && value !== null ? Reflect.get(value, name) : void 0;
 }
 // src/worker/git/budget.ts
 /** Orca refuses responses over 1 MiB. The rest is room for the fields around the long lists. */
@@ -85,6 +93,12 @@ function fitting(items, budget) {
 /** The name of the Git command in `argv`, for error messages: `status` in `-c key=value status`. */
 function commandName(argv) {
 	return argv[0] === "-c" ? commandName(argv.slice(2)) : argv[0];
+}
+function timeoutFailure(argv, timeoutMs) {
+	return new AppFailure({
+		code: "timeout",
+		message: `Git did not finish within ${Math.ceil(timeoutMs / 1e3)} seconds.`
+	}, `git ${commandName(argv)} timed out after ${timeoutMs} ms`);
 }
 // src/worker/git/repo.ts
 /** For every command. Git, ssh and the credential helpers fail instead of asking. */
@@ -126,6 +140,66 @@ async function runGit(runner, argv, options, isSuccess = () => false) {
 	if (result.exitCode === 0 || isSuccess(result)) return result.stdout;
 	const elapsed = Math.round(performance.now() - start);
 	throw new AppFailure(classifyGitFailure(result.stderr), `git ${commandName(argv)} exited with ${result.exitCode} after ${elapsed} ms`);
+}
+/** Finds the repository that holds the folder `path`. `hostKey` stands for the machine of `runner`. */
+async function openRepo(runner, hostKey, path, signal) {
+	if (!isAbsolute(path)) throw new AppFailure({
+		code: "not_a_repo",
+		message: "This workspace has no folder."
+	}, "the workspace has no path");
+	const revParse = async (...options) => {
+		return (await readGit({
+			runner,
+			cwd: path
+		}, [
+			"rev-parse",
+			"--path-format=absolute",
+			...options
+		], { signal })).replace(/\n$/, "");
+	};
+	const options = [
+		"--show-toplevel",
+		"--git-dir",
+		"--git-common-dir"
+	];
+	let paths = (await revParse(...options)).split("\n");
+	if (paths.length !== options.length) paths = await Promise.all(options.map((option) => revParse(option)));
+	const [cwd, gitDir, commonDir] = paths;
+	return {
+		runner,
+		cwd,
+		gitDir,
+		commonDir,
+		key: `${hostKey}:${commonDir}`
+	};
+}
+/** Rejects when the machine of `runner` has no Git that MinimalGit can use. */
+async function requireGit(runner, signal) {
+	const required = `MinimalGit needs Git ${MIN_GIT.major}.${MIN_GIT.minor} or later`;
+	const { exitCode, stdout, stderr } = await runner.run(["version"], {
+		...READ_OPTIONS,
+		cwd: "/",
+		signal
+	}).catch((cause) => {
+		if (!(cause instanceof AppFailure) || cause.error.code !== "git_missing") throw cause;
+		throw new AppFailure({
+			...cause.error,
+			message: `${required}, but it is not installed here.`
+		}, cause.message);
+	});
+	const version = /^git version ((\d+)\.(\d+)\S*)/.exec(stdout);
+	if (exitCode !== 0 || !version) throw new AppFailure({
+		code: "git_missing",
+		message: `${required}, but it does not run here.`,
+		detail: toDetail(stderr || stdout)
+	}, `git version exited with ${exitCode}`);
+	const [, found, major, minor] = version;
+	if (Number(major) < MIN_GIT.major || Number(major) === MIN_GIT.major && Number(minor) < MIN_GIT.minor) throw new AppFailure({
+		code: "git_missing",
+		message: `${required}, but found ${found}.`,
+		detail: toDetail(stdout),
+		gitVersion: found
+	}, `git version is ${found}`);
 }
 // src/worker/git/commit.ts
 var FORMAT = [
@@ -319,16 +393,19 @@ async function listRemotes(repo, signal) {
 	return [...new Set(names)];
 }
 var REMOTE_TIMEOUT_MS = 11e4;
-/** Fetches from a remote and then reads its tags. Git keeps no record of the tags of a remote. */
-async function fetchRemote(repo, remote, signal) {
-	const deadline = performance.now() + REMOTE_TIMEOUT_MS;
-	const timeLeft = () => Math.max(1e3, deadline - performance.now());
+/** When one request to a remote has to be over, on the clock of `performance.now()`. */
+var remoteDeadline = () => performance.now() + REMOTE_TIMEOUT_MS;
+var timeLeft = (deadline) => Math.max(1e3, deadline - performance.now());
+async function fetchRemote(repo, remote, deadline, signal) {
 	await withWriteLock(repo.key, {
 		signal,
 		timeoutMs: REMOTE_TIMEOUT_MS
 	}, async () => {
-		for (const argv of await fetchCommands(repo, remote, signal)) await runRemoteGit(repo, argv, { timeoutMs: timeLeft() }, isOnlyTagClash);
+		for (const argv of await fetchCommands(repo, remote, signal)) await runRemoteGit(repo, argv, { timeoutMs: timeLeft(deadline) }, isOnlyTagClash);
 	});
+}
+/** Asks a remote for its tags. Git keeps no record of them. */
+async function readRemoteTags(repo, remote, deadline, signal) {
 	const tags = (await runRemoteGit(repo, [
 		"ls-remote",
 		"--tags",
@@ -336,7 +413,7 @@ async function fetchRemote(repo, remote, signal) {
 		"--",
 		remote
 	], {
-		timeoutMs: timeLeft(),
+		timeoutMs: timeLeft(deadline),
 		signal
 	})).split("\n").filter(Boolean).map((line) => {
 		const [objectId, ref] = line.split("	");
@@ -438,18 +515,14 @@ async function readLog(repo, range, signal) {
 		done: commits.length === found.length
 	};
 }
-/** Looks for `query` in the messages and hashes of a part of the graph. */
-async function searchLog(repo, { query, include, ...range }, signal) {
+/** Looks for `query` in the messages and hashes of a part of the graph. The commits in `named` match anyway. */
+async function searchLog(repo, { query, named, ...range }, signal) {
 	const [found, total] = await Promise.all([readFields(repo, ["%H", "%B"], range, signal), range.skip === 0 ? countCommits(repo, range.tips, signal) : null]);
 	const text = query.toLowerCase();
 	const isHash = /^[0-9a-f]{4,}$/.test(text);
-	const included = new Set(include);
 	const scanned = found.slice(0, range.limit);
 	return {
-		matches: scanned.flatMap(([hash, message], index) => message.toLowerCase().includes(text) || isHash && hash.startsWith(text) || included.has(hash) ? {
-			hash,
-			position: range.skip + index
-		} : []),
+		matches: scanned.flatMap(([hash, message]) => message.toLowerCase().includes(text) || isHash && hash.startsWith(text) || named.has(hash) ? hash : []),
 		scanned: scanned.length,
 		total,
 		done: scanned.length === found.length
@@ -635,7 +708,7 @@ async function readState(repo, signal) {
 	const remoteBranches = refs.remoteBranches.map(({ path, commit }) => ({
 		...splitRemotePath(path, remotes),
 		commit
-	})).filter(({ branch }) => branch !== "" && branch !== "HEAD");
+	})).filter(isBranch);
 	let budget = RESPONSE_BUDGET - jsonBytes([
 		worktrees,
 		remotes,
@@ -665,7 +738,7 @@ async function readFingerprint(repo, signal) {
 	return fingerprintOf(await readSnapshot(repo, { track: false }, signal));
 }
 async function readGraphPage(repo, { skip, limit }, signal) {
-	const tips = await readTips(repo, signal);
+	const { tips } = await readTips(repo, signal);
 	return {
 		...await readLog(repo, {
 			tips,
@@ -676,22 +749,40 @@ async function readGraphPage(repo, { skip, limit }, signal) {
 	};
 }
 async function searchGraph(repo, input, signal) {
-	const { query, include, skip, limit } = input;
-	const tips = await readTips(repo, signal);
+	const { query, skip, limit } = input;
+	const { refs, tips } = await readTips(repo, signal);
 	return {
 		...await searchLog(repo, {
 			tips,
 			query,
-			include,
+			named: commitsOfRefs(refs, query, await listRemotes(repo, signal)),
 			skip,
 			limit
 		}, signal),
 		tips: digest(tips)
 	};
 }
+/** `git svn` keeps refs such as `refs/remotes/trunk`, and `HEAD` only names the default branch. */
+var isBranch = ({ branch }) => branch !== "" && branch !== "HEAD";
+/** The commits with a branch or a tag whose name has `query` in it. */
+function commitsOfRefs({ branches, remoteBranches, tags }, query, remotes) {
+	const text = query.toLowerCase();
+	const refs = [
+		...branches,
+		...remoteBranches.flatMap(({ path, commit }) => isBranch(splitRemotePath(path, remotes)) ? {
+			name: path,
+			commit
+		} : []),
+		...tags
+	];
+	return new Set(refs.filter(({ name }) => name.toLowerCase().includes(text)).map(({ commit }) => commit));
+}
 async function readTips(repo, signal) {
 	const [refs, worktrees] = await Promise.all([readRefs(repo, { track: false }, signal), listWorktrees(repo, signal)]);
-	return tipCommits(refs, worktrees);
+	return {
+		refs,
+		tips: tipCommits(refs, worktrees)
+	};
 }
 async function readSnapshot(repo, options, signal) {
 	const [refs, worktrees, status] = await Promise.all([
@@ -736,6 +827,82 @@ function tipCommits({ branches, remoteBranches, tags }, worktrees) {
 function digest(value) {
 	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
+// src/worker/exec/process.ts
+/** How long to wait for the last errors of a program that has ended while something else keeps stderr open. */
+var STDERR_GRACE_MS = 100;
+/** Runs a program of this machine without a shell. Rejects only with the host error `cancelled`, when `signal` aborts. */
+function runProcess(command, args, options) {
+	const { name, env, timeoutMs, signal, stdin } = options;
+	return new Promise((resolve, reject) => {
+		const cancelled = () => hostError("cancelled", `${name} was cancelled`);
+		if (signal?.aborted) return reject(cancelled());
+		const child = spawn(command, args, {
+			env,
+			detached: true
+		});
+		const stdout = [];
+		const stderr = [];
+		let exit = null;
+		let grace;
+		const settle = (finish) => {
+			clearTimeout(timer);
+			clearTimeout(grace);
+			signal?.removeEventListener("abort", abort);
+			child.stdout.destroy();
+			child.stderr.destroy();
+			finish();
+		};
+		const stop = () => {
+			if (child.pid === void 0 || child.exitCode !== null) return;
+			try {
+				process.kill(-child.pid);
+			} catch (cause) {
+				if (!(cause instanceof Error && "code" in cause && cause.code === "ESRCH")) throw cause;
+			}
+		};
+		const abort = () => {
+			stop();
+			settle(() => reject(cancelled()));
+		};
+		const timer = setTimeout(() => {
+			stop();
+			settle(() => resolve({
+				kind: "timed out",
+				stdout: Buffer.concat(stdout)
+			}));
+		}, timeoutMs);
+		signal?.addEventListener("abort", abort);
+		const conclude = () => {
+			if (!exit || !child.stdout.readableEnded) return;
+			const { exitCode, killedBy } = exit;
+			const finish = () => settle(() => resolve({
+				kind: "exited",
+				exitCode: exitCode ?? 128,
+				stdout: Buffer.concat(stdout),
+				stderr: Buffer.concat(stderr).toString() || (killedBy ? `${command} was stopped by ${killedBy}` : "")
+			}));
+			if (child.stderr.readableEnded) finish();
+			else grace ??= setTimeout(finish, STDERR_GRACE_MS);
+		};
+		child.stdout.on("data", (chunk) => stdout.push(chunk));
+		child.stderr.on("data", (chunk) => stderr.push(chunk));
+		child.stdout.on("end", conclude);
+		child.stderr.on("end", conclude);
+		child.on("exit", (exitCode, killedBy) => {
+			exit = {
+				exitCode,
+				killedBy
+			};
+			conclude();
+		});
+		child.on("error", (cause) => settle(() => resolve({
+			kind: "not started",
+			cause
+		})));
+		child.stdin.on("error", () => void 0);
+		child.stdin.end(stdin);
+	});
+}
 // src/worker/exec/local.ts
 /** Set when Orca was started from a Git hook or alias. They would point every command at that other repository. */
 var REPOSITORY_VARIABLES = [
@@ -749,92 +916,469 @@ var REPOSITORY_VARIABLES = [
 	"GIT_PREFIX"
 ];
 /** Runs the `git` of this machine. */
-var localRunner = { run(argv, { cwd, env, timeoutMs, signal, stdin }) {
+var localRunner = { async run(argv, { cwd, env, ...options }) {
 	const inherited = { ...process.env };
 	for (const name of REPOSITORY_VARIABLES) delete inherited[name];
-	return new Promise((resolve, reject) => {
-		const cancelled = () => hostError("cancelled", `git ${commandName(argv)} was cancelled`);
-		if (signal?.aborted) return reject(cancelled());
-		const child = spawn("git", [
+	const name = `git ${commandName(argv)}`;
+	const outcome = await runProcess("git", [
+		"-C",
+		cwd,
+		...argv
+	], {
+		...options,
+		name,
+		env: {
+			...inherited,
+			...env
+		}
+	});
+	switch (outcome.kind) {
+		case "exited": return {
+			...outcome,
+			stdout: outcome.stdout.toString()
+		};
+		case "timed out": throw timeoutFailure(argv, options.timeoutMs);
+		case "not started":
+			if (outcome.cause.code === "ENOENT") throw new AppFailure({
+				code: "git_missing",
+				message: "Git is not installed."
+			}, "git was not found");
+			throw new AppFailure({
+				code: "git_failed",
+				message: "Git could not be started.",
+				detail: outcome.cause.message
+			}, `${name} did not start`);
+		default: return outcome;
+	}
+} };
+// src/worker/exec/ssh.ts
+/** Printed before Git starts. What comes earlier is noise from the startup files of the login shell. */
+var MARKER = "--minimal-git-output--";
+/** Longer than `ConnectTimeout`, which does not count the sign-in and the start of the login shell. */
+var OPEN_TIMEOUT_MS = 25e3;
+/** The connections that are being opened, by host. */
+var opening = /* @__PURE__ */ new Map();
+/** Runs the `git` of an SSH host. `host` is what `ssh` takes: a name from the SSH config, or `user@address`. */
+function sshRunner(host) {
+	return { async run(argv, { cwd, env, timeoutMs, signal, stdin }) {
+		const deadline = performance.now() + timeoutMs;
+		const variables = Object.entries(env).map(([name, value]) => `${name}=${value}`);
+		const command = `printf %s ${quote(MARKER)}; ${[
+			"env",
+			...variables,
+			"git",
 			"-C",
 			cwd,
 			...argv
-		], {
-			env: {
-				...inherited,
-				...env
-			},
-			detached: true
+		].map(quote).join(" ")}`;
+		const name = `git ${commandName(argv)} on ${host}`;
+		await connect(host, signal);
+		const timeLeft = Math.max(1, deadline - performance.now());
+		const outcome = await ssh([], host, [command], {
+			name,
+			timeoutMs: timeLeft,
+			signal,
+			stdin
 		});
-		const stop = () => {
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", abort);
-			if (child.pid === void 0 || child.exitCode !== null) return;
-			try {
-				process.kill(-child.pid);
-			} catch (cause) {
-				if (!(cause instanceof Error && "code" in cause && cause.code === "ESRCH")) throw cause;
+		switch (outcome.kind) {
+			case "exited": {
+				const { exitCode, stdout, stderr } = outcome;
+				const start = stdout.indexOf(MARKER);
+				if (exitCode === 255) throw connectionFailure(host, outcome, name);
+				if (start === -1) throw unreachable(host, "The server did not run the command.", name, `${stdout.toString()}\n${stderr}`);
+				if (exitCode === 127) throw new AppFailure({
+					code: "git_missing",
+					message: "Git is not installed.",
+					detail: toDetail(stderr)
+				}, `git was not found on ${host}`);
+				return {
+					exitCode,
+					stdout: stdout.subarray(start + 22).toString(),
+					stderr
+				};
 			}
-		};
-		const abort = () => {
-			stop();
-			reject(cancelled());
-		};
-		signal?.addEventListener("abort", abort);
-		const stdout = [];
-		const stderr = [];
-		child.stdout.on("data", (chunk) => stdout.push(chunk));
-		child.stderr.on("data", (chunk) => stderr.push(chunk));
-		const timer = setTimeout(() => {
-			stop();
-			reject(new AppFailure({
-				code: "timeout",
-				message: `Git did not finish within ${Math.ceil(timeoutMs / 1e3)} seconds.`
-			}, `git ${commandName(argv)} timed out after ${timeoutMs} ms`));
-		}, timeoutMs);
-		child.on("error", (cause) => {
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", abort);
-			if (cause.code === "ENOENT") reject(new AppFailure({
-				code: "git_missing",
-				message: "Git is not installed."
-			}, "git was not found"));
-			else reject(new AppFailure({
-				code: "git_failed",
-				message: "Git could not be started.",
-				detail: cause.message
-			}, `git ${commandName(argv)} did not start`));
-		});
-		child.on("close", (exitCode, killedBy) => {
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", abort);
-			resolve({
-				exitCode: exitCode ?? 128,
-				stdout: Buffer.concat(stdout).toString(),
-				stderr: Buffer.concat(stderr).toString() || (killedBy ? `git was stopped by ${killedBy}` : "")
-			});
-		});
-		child.stdin.on("error", () => void 0);
-		child.stdin.end(stdin);
+			case "timed out":
+				await leaveConnection(host);
+				if (outcome.stdout.includes(MARKER)) throw timeoutFailure(argv, timeoutMs);
+				throw connectionFailure(host, outcome, name);
+			case "not started": throw connectionFailure(host, outcome, name);
+			default: return outcome;
+		}
+	} };
+}
+/**
+* Makes sure that there is one connection to the host for all commands to use. Commands that start at the same time
+* without one would each sign in. It also keeps the connection out of the process group of a command, so stopping that
+* command never cuts the others off.
+*/
+async function connect(host, signal) {
+	const name = `connecting to ${host}`;
+	const check = await ssh(["-O", "check"], host, [], {
+		name,
+		timeoutMs: 2e3,
+		signal
 	});
-} };
-// src/worker/workspaces.ts
-/** Finds the repository of an Orca workspace. Keeps nothing in memory: the folder can change at any time. */
-async function findWorkspace(orca, id, signal) {
-	const { workspaces, truncated } = await orca.host.call("workspace.list");
-	const workspace = workspaces.find((candidate) => candidate.id === id);
-	if (!workspace) throw new AppFailure({
-		code: "not_a_repo",
-		message: "Orca does not list this workspace."
-	}, `workspace ${id} is not among the ${workspaces.length} of workspace.list${truncated ? " (truncated)" : ""}`);
-	if (workspace.hostId !== null && workspace.hostId !== "local") throw new AppFailure({
+	if (check.kind === "exited" && check.exitCode === 0) return;
+	let connection = opening.get(host);
+	if (!connection) {
+		connection = open(host, name).finally(() => opening.delete(host));
+		opening.set(host, connection);
+	}
+	const waiting = new AbortController();
+	const cancelled = signal && once(signal, "abort", { signal: waiting.signal });
+	try {
+		await Promise.race([connection, ...cancelled ? [cancelled] : []]);
+	} finally {
+		waiting.abort();
+		cancelled?.catch(() => void 0);
+	}
+	if (signal?.aborted) throw hostError("cancelled", `${name} was cancelled`);
+}
+async function open(host, name) {
+	const outcome = await ssh([], host, ["true"], {
+		name,
+		timeoutMs: OPEN_TIMEOUT_MS
+	});
+	if (outcome.kind !== "exited" || outcome.exitCode === 255) throw connectionFailure(host, outcome, name);
+}
+function connectionFailure(host, outcome, name) {
+	switch (outcome.kind) {
+		case "exited": return unreachable(host, explain(outcome.stderr, outcome.stdout.includes(MARKER)), name, outcome.stderr);
+		case "timed out": return unreachable(host, "The server did not answer in time.", `${name} timed out`);
+		case "not started": return unreachable(host, "The ssh program could not be started.", name, outcome.cause.message);
+		default: return outcome;
+	}
+}
+/**
+* Makes a word of the remote command that every login shell passes on unchanged. Between single quotes a backslash means
+* itself for sh, bash and zsh but not for fish, so it goes outside of them, as the single quote does.
+*/
+function quote(word) {
+	return `'${word.replace(/['\\]/g, (character) => `'\\${character}'`)}'`;
+}
+async function ssh(flags, host, command, options) {
+	if (host === "" || host.startsWith("-")) throw new AppFailure({
 		code: "host_unsupported",
-		message: "MinimalGit cannot open repositories on other hosts yet."
-	}, `workspace ${id} is on ${workspace.hostId}`);
-	return {
-		repo: await openRepo(localRunner, "local", workspace.path, signal),
-		host: null
+		message: "The name of this SSH host cannot be used with ssh."
+	}, "the name of the SSH host is empty or starts with a dash");
+	const settings = {
+		BatchMode: "yes",
+		ConnectTimeout: "15",
+		ControlMaster: "auto",
+		ControlPersist: "300",
+		ClearAllForwardings: "yes",
+		RemoteCommand: "none",
+		RequestTTY: "no",
+		ControlPath: `${privateFolder(`/tmp/minimal-git-${userInfo().uid}`)}/%C`
 	};
+	const args = Object.entries(settings).flatMap(([name, value]) => ["-o", `${name}=${value}`]);
+	const env = {
+		...process.env,
+		SSH_ASKPASS_REQUIRE: "never"
+	};
+	return runProcess("ssh", [
+		...args,
+		...flags,
+		"--",
+		host,
+		...command
+	], {
+		...options,
+		env
+	});
+}
+/**
+* Makes the folder for the sockets of the connections. Whoever can open one of those has our access to the host. The
+* folder is not in `os.tmpdir()`, because that path is so long on macOS that a socket in it goes over the limit of 104
+* bytes: `%C` has 40 characters, and ssh adds 17 while it makes the socket.
+*/
+function privateFolder(path) {
+	try {
+		mkdirSync(path, { mode: 448 });
+	} catch (cause) {
+		if (!(cause instanceof Error && "code" in cause && cause.code === "EEXIST")) throw cause;
+	}
+	const found = lstatSync(path);
+	if (!found.isDirectory() || found.uid !== userInfo().uid || (found.mode & 63) !== 0) throw new AppFailure({
+		code: "git_failed",
+		message: `${path} must be a folder that only you can open. Remove it, then try again.`
+	}, `${path} is not a private folder`);
+	return path;
+}
+/** Makes the next command open a new connection. Commands that still run in this one go on. */
+async function leaveConnection(host) {
+	await ssh(["-O", "stop"], host, [], {
+		name: `leaving the connection to ${host}`,
+		timeoutMs: 2e3
+	});
+}
+function unreachable(host, message, context, output = "") {
+	const command = `ssh -o BatchMode=yes ${/^[\w.@:-]+$/.test(host) ? host : quote(host)} true`;
+	return new AppFailure({
+		code: "host_unreachable",
+		message,
+		detail: toDetail(output) || void 0,
+		command
+	}, `${context}: no connection to ${host}`);
+}
+/** The words of OpenSSH, which it does not translate. */
+var CAUSES = [
+	{
+		pattern: /Permission denied \([^)]*(password|keyboard-interactive)/,
+		message: "SSH asked for a password, and MinimalGit only signs in with keys."
+	},
+	{
+		pattern: /Permission denied|Too many authentication failures/,
+		message: "The server did not accept an SSH key of this machine."
+	},
+	{
+		pattern: /REMOTE HOST IDENTIFICATION HAS CHANGED/,
+		message: "The host key of the server is not the one that SSH knows."
+	},
+	{
+		pattern: /Host key verification failed/,
+		message: "SSH does not know the host key of the server yet."
+	},
+	{
+		pattern: /Could not resolve hostname/,
+		message: "SSH cannot find a server with this name."
+	},
+	{
+		pattern: /Connection refused/,
+		message: "The server refused the connection."
+	},
+	{
+		pattern: /timed out/,
+		message: "The server did not answer in time."
+	},
+	{
+		pattern: /No route to host|Network is unreachable/,
+		message: "There is no network connection to the server."
+	}
+];
+function explain(stderr, hasStarted) {
+	if (hasStarted) return "The SSH connection was lost.";
+	return CAUSES.find(({ pattern }) => pattern.test(stderr))?.message ?? "The SSH connection failed.";
+}
+// src/worker/orcaCli.ts
+var TIMEOUT_MS = 15e3;
+/** The name of an SSH host of Orca, which is also what `ssh` takes. */
+async function readHostName(targetId, signal) {
+	const row = (await readRows(["host", "list"], "hosts", signal)).find((candidate) => [targetId, `ssh:${targetId}`].includes(textOf(candidate, "id") ?? ""));
+	if (row === void 0) throw unsupported("Orca does not list the SSH host of this workspace anymore.", `no SSH host ${targetId}`);
+	const name = textOf(row, "name");
+	if (!name) throw unsupported("Orca does not say the name of this SSH host.", `SSH host ${targetId} has no name`);
+	return name;
+}
+/** Takes only these fields: the rest of the output is pairing data. */
+async function listEnvironments(signal) {
+	return (await readRows(["environment", "list"], "environments", signal)).map((row) => {
+		const id = textOf(row, "id");
+		if (!id) throw unsupported("Orca lists a paired server without an id.", "an environment has no id");
+		return {
+			id,
+			name: textOf(row, "name") || id,
+			sshTargetId: textOf(field(row, "orcadDeployment"), "sshTargetId") || null
+		};
+	});
+}
+/** The folder of a workspace on a paired server, or null when the server does not have that workspace. */
+async function findRemotePath({ id }, workspaceId, signal) {
+	const row = (await readRows([
+		"worktree",
+		"list",
+		"--environment",
+		id
+	], "worktrees", signal)).find((candidate) => textOf(candidate, "id") === workspaceId);
+	if (row === void 0) return null;
+	const path = textOf(row, "path");
+	if (!path) throw unsupported("Orca does not say in which folder this workspace is.", "a worktree has no path");
+	return path;
+}
+/**
+* Runs `orca … --json` and returns the list called `key`, which can be in a `result`. What the command prints never goes
+* into an error, because it can be pairing data.
+*/
+async function readRows(argv, key, signal, folders = searchFolders()) {
+	const orca = findProgram("orca", folders);
+	if (!orca) throw unsupported("The orca command, which knows the other hosts, was not found.", "orca is in no known folder");
+	const name = `orca ${argv.slice(0, 2).join(" ")}`;
+	const outcome = await runProcess(orca, [...argv, "--json"], {
+		name,
+		env: process.env,
+		timeoutMs: TIMEOUT_MS,
+		signal
+	});
+	if (outcome.kind !== "exited" || outcome.exitCode !== 0) {
+		const reason = outcome.kind === "exited" ? `exited with ${outcome.exitCode}` : outcome.kind;
+		throw unsupported(`The command "${name}" failed.`, `${name}: ${reason}`);
+	}
+	const output = parseJson(outcome.stdout.toString());
+	const result = field(output, "result") ?? output;
+	const rows = Array.isArray(result) ? result : field(result, key);
+	if (!Array.isArray(rows)) throw unsupported(`MinimalGit does not understand the answer of "${name}".`, `${name} printed no ${key}`);
+	return rows;
+}
+/** Orca can have been started without the PATH of a terminal, so this also looks where Orca puts its command. */
+function searchFolders() {
+	return [
+		...(process.env.PATH ?? "").split(delimiter),
+		"/usr/local/bin",
+		join(homedir(), ".local/bin"),
+		"/Applications/Orca.app/Contents/Resources/bin",
+		join(homedir(), "Applications/Orca.app/Contents/Resources/bin")
+	];
+}
+function findProgram(name, folders) {
+	return folders.filter(isAbsolute).map((folder) => join(folder, name)).find((path) => {
+		try {
+			accessSync(path, constants.X_OK);
+			return statSync(path).isFile();
+		} catch {
+			return false;
+		}
+	});
+}
+/** Returns undefined for what is not JSON. The error of `JSON.parse` would quote the text. */
+function parseJson(text) {
+	try {
+		return JSON.parse(text);
+	} catch {
+		return;
+	}
+}
+function textOf(value, name) {
+	const text = field(value, name);
+	return typeof text === "string" ? text : void 0;
+}
+function unsupported(message, context) {
+	return new AppFailure({
+		code: "host_unsupported",
+		message
+	}, context);
+}
+// src/worker/workspaces.ts
+var THIS_MACHINE = {
+	runner: localRunner,
+	key: "local",
+	host: null
+};
+function createWorkspaces(orca) {
+	/**
+	* Workspaces on other hosts, where looking them up takes `orca` commands and a round trip. Those of this machine are
+	* looked up every time: the folder can change at any time.
+	*/
+	const remembered = /* @__PURE__ */ new Map();
+	async function locate(id, signal) {
+		const { workspaces, truncated } = await orca.host.call("workspace.list");
+		const workspace = workspaces.find((candidate) => candidate.id === id);
+		if (!workspace) return locateOnServers(id, `workspace ${id} is not among the ${workspaces.length} of workspace.list${truncated ? " (truncated)" : ""}`, signal);
+		const { path, hostId } = workspace;
+		if (hostId === null || hostId === "local") return {
+			path,
+			machine: THIS_MACHINE
+		};
+		if (hostId.startsWith("ssh:")) return {
+			path,
+			machine: await sshMachine(hostId.slice(4), signal)
+		};
+		const environment = (await listEnvironments(signal)).find((each) => hostId === `runtime:${each.id}`);
+		if (environment) return {
+			path,
+			machine: await serverMachine(environment, signal)
+		};
+		throw new AppFailure({
+			code: "host_unsupported",
+			message: "MinimalGit does not know the host of this workspace."
+		}, `workspace ${id} is on ${hostId}`);
+	}
+	async function load(id, checksGit, signal) {
+		const { path, machine } = await locate(id, signal);
+		const { runner, key, host } = machine;
+		const workspace = await withHost(host, async () => {
+			if (checksGit) await requireGit(runner, signal);
+			return {
+				repo: await openRepo(runner, key, path, signal),
+				host
+			};
+		});
+		if (host !== null) remembered.set(id, workspace);
+		else remembered.delete(id);
+		return workspace;
+	}
+	return {
+		open: (id, signal) => load(id, true, signal),
+		find: async (id, signal) => remembered.get(id) ?? load(id, false, signal),
+		forget: (id) => void remembered.delete(id)
+	};
+}
+/** `workspace.list` leaves out the workspaces of paired Orca servers. */
+async function locateOnServers(id, context, signal) {
+	const environments = await listEnvironments(signal);
+	const search = new AbortController();
+	const stop = signal ? AbortSignal.any([signal, search.signal]) : search.signal;
+	const failures = [];
+	const found = await Promise.any(environments.map(async (environment) => {
+		const path = await findRemotePath(environment, id, stop).catch((cause) => {
+			failures.push({
+				name: environment.name,
+				reason: String(cause)
+			});
+			return null;
+		});
+		if (path === null) throw new Error(`${environment.name} does not have the workspace`);
+		return {
+			path,
+			environment
+		};
+	})).catch(() => null);
+	search.abort();
+	if (signal?.aborted) throw hostError("cancelled", "The search for a workspace was cancelled");
+	if (found) return {
+		path: found.path,
+		machine: await serverMachine(found.environment, signal)
+	};
+	if (failures.length > 0) {
+		const [{ name }] = failures;
+		const reasons = failures.map((failure) => `${failure.name}: ${failure.reason}`).join("; ");
+		throw new AppFailure({
+			code: "host_unreachable",
+			message: "Orca could not read the workspaces of this paired server.",
+			host: name
+		}, `${context}, and not every paired server listed its own (${reasons})`);
+	}
+	throw new AppFailure({
+		code: "git_failed",
+		message: "Orca does not list this workspace."
+	}, context);
+}
+async function serverMachine({ name, sshTargetId }, signal) {
+	if (sshTargetId !== null) return sshMachine(sshTargetId, signal);
+	throw new AppFailure({
+		code: "host_unsupported",
+		message: `MinimalGit reaches a paired Orca server over SSH, and Orca has no SSH host for ${name}.`,
+		host: name
+	}, `the paired server ${name} has no sshTargetId`);
+}
+async function sshMachine(targetId, signal) {
+	const host = await readHostName(targetId, signal);
+	return {
+		runner: sshRunner(host),
+		key: `ssh:${targetId}`,
+		host
+	};
+}
+/** Adds to a failure which host it happened on. */
+async function withHost(host, run) {
+	try {
+		return await run();
+	} catch (cause) {
+		if (host === null || !(cause instanceof AppFailure)) throw cause;
+		throw new AppFailure({
+			...cause.error,
+			host
+		}, cause.message);
+	}
 }
 function describeWorkspace({ repo, host }) {
 	const folder = basename(repo.commonDir);
@@ -845,94 +1389,52 @@ function describeWorkspace({ repo, host }) {
 		worktreePath: repo.cwd
 	};
 }
-async function openRepo(runner, hostKey, path, signal) {
-	if (!isAbsolute(path)) throw new AppFailure({
-		code: "not_a_repo",
-		message: "This workspace has no folder."
-	}, "the workspace has no path");
-	await requireGit(runner, signal);
-	const revParse = async (option) => (await readGit({
-		runner,
-		cwd: path
-	}, [
-		"rev-parse",
-		"--path-format=absolute",
-		option
-	], { signal })).replace(/\n$/, "");
-	const [cwd, gitDir, commonDir] = await Promise.all([
-		revParse("--show-toplevel"),
-		revParse("--git-dir"),
-		revParse("--git-common-dir")
-	]);
-	return {
-		runner,
-		cwd,
-		gitDir,
-		commonDir,
-		key: `${hostKey}:${commonDir}`
-	};
-}
-async function requireGit(runner, signal) {
-	const required = `MinimalGit needs Git ${MIN_GIT.major}.${MIN_GIT.minor} or later`;
-	const { exitCode, stdout, stderr } = await runner.run(["version"], {
-		...READ_OPTIONS,
-		cwd: "/",
-		signal
-	}).catch((cause) => {
-		if (!(cause instanceof AppFailure) || cause.error.code !== "git_missing") throw cause;
-		throw new AppFailure({
-			...cause.error,
-			message: `${required}, but it is not installed here.`
-		}, cause.message);
-	});
-	const version = /^git version ((\d+)\.(\d+)\S*)/.exec(stdout);
-	if (exitCode !== 0 || !version) throw new AppFailure({
-		code: "git_missing",
-		message: `${required}, but it does not run here.`,
-		detail: toDetail(stderr || stdout)
-	}, `git version exited with ${exitCode}`);
-	const [, found, major, minor] = version;
-	if (Number(major) < MIN_GIT.major || Number(major) === MIN_GIT.major && Number(minor) < MIN_GIT.minor) throw new AppFailure({
-		code: "git_missing",
-		message: `${required}, but found ${found}.`,
-		detail: toDetail(stdout)
-	}, `git version is ${found}`);
-}
 // src/worker/main.ts
 /** Git reads `--skip` as a 32-bit number. */
 var MAX_SKIP = 2 ** 31 - 1;
 /** Registers the request handlers of `src/protocol.ts`. Orca calls it once each time the worker starts. */
 function activate(orca) {
-	/** Checks the input, finds the workspace, and turns expected failures into a `Result`. */
-	function answer(name, parse, run) {
+	const workspaces = createWorkspaces(orca);
+	/** Turns an expected failure of `run` into a `Result`, and logs every failure. */
+	async function settle(name, signal, run) {
+		try {
+			return {
+				ok: true,
+				value: await run()
+			};
+		} catch (cause) {
+			if (cause instanceof AppFailure) {
+				const { code, detail = "" } = cause.error;
+				orca.log(`${name}: ${code}: ${cause.message}${detail && `\n${detail}`}`);
+				return {
+					ok: false,
+					error: cause.error
+				};
+			}
+			if (!signal.aborted) orca.log(`${name}: ${maskCredentials(String(cause))}`);
+			throw cause;
+		}
+	}
+	/** Checks the input, finds the workspace, and answers with what `run` makes of them. */
+	function answer(name, parse, run, find = workspaces.find) {
 		return async (rawInput, { signal }) => {
 			const input = parse(rawInput);
-			try {
-				return {
-					ok: true,
-					value: await run(await findWorkspace(orca, input.workspaceId, signal), input, signal)
-				};
-			} catch (cause) {
-				if (cause instanceof AppFailure) {
-					const { code, detail = "" } = cause.error;
-					orca.log(`${name}: ${code}: ${cause.message}${detail && `\n${detail}`}`);
-					return {
-						ok: false,
-						error: cause.error
-					};
-				}
-				if (!signal.aborted) orca.log(`${name}: ${maskCredentials(String(cause))}`);
-				throw cause;
-			}
+			const result = await settle(name, signal, async () => run(await find(input.workspaceId, signal), input, signal));
+			if (!result.ok) workspaces.forget(input.workspaceId);
+			return result;
 		};
 	}
-	orca.panels.handle("repo.open", answer("repo.open", parseWorkspace, describeWorkspace));
+	orca.panels.handle("repo.open", answer("repo.open", parseWorkspace, describeWorkspace, workspaces.open));
 	orca.panels.handle("repo.state", answer("repo.state", parseWorkspace, ({ repo }, _input, signal) => readState(repo, signal)));
 	orca.panels.handle("repo.check", answer("repo.check", parseCheck, async ({ repo }, { fingerprint }, signal) => ({ changed: await readFingerprint(repo, signal) !== fingerprint })));
 	orca.panels.handle("graph.page", answer("graph.page", (input) => parsePage(input), ({ repo }, input, signal) => readGraphPage(repo, input, signal)));
 	orca.panels.handle("graph.search", answer("graph.search", parseSearch, ({ repo }, input, signal) => searchGraph(repo, input, signal)));
 	orca.panels.handle("commit.details", answer("commit.details", parseCommit, ({ repo }, { hash }, signal) => readCommit(repo, hash, signal)));
-	orca.panels.handle("remote.fetch", answer("remote.fetch", parseRemote, ({ repo }, { remote }, signal) => fetchRemote(repo, remote, signal)));
+	orca.panels.handle("remote.fetch", answer("remote.fetch", parseRemote, async ({ repo }, { remote, deadline }, signal) => {
+		await fetchRemote(repo, remote, deadline, signal);
+		const readTags = () => readRemoteTags(repo, remote, deadline, signal);
+		return { remoteTags: await settle("remote.fetch, tags", signal, readTags) };
+	}));
 }
 function parseWorkspace(input) {
 	const workspaceId = field(input, "workspaceId");
@@ -960,13 +1462,10 @@ function parsePage(input, maxLimit = MAX_PAGE_COMMITS) {
 }
 function parseSearch(input) {
 	const query = field(input, "query");
-	const include = field(input, "include");
 	if (typeof query !== "string" || query === "" || query.length > 1e3) throw invalid("query");
-	if (!Array.isArray(include) || !include.every(isHash)) throw invalid("include");
 	return {
 		...parsePage(input, MAX_SEARCH_COMMITS),
-		query,
-		include
+		query
 	};
 }
 function parseCommit(input) {
@@ -977,20 +1476,19 @@ function parseCommit(input) {
 		hash
 	};
 }
+/** `deadline` counts from here, because finding the workspace takes a part of the time that Orca gives a request. */
 function parseRemote(input) {
 	const remote = field(input, "remote");
 	if (typeof remote !== "string" || remote === "") throw invalid("remote");
 	return {
 		...parseWorkspace(input),
-		remote
+		remote,
+		deadline: remoteDeadline()
 	};
 }
 /** A full SHA-1 or SHA-256 hash. */
 function isHash(value) {
 	return typeof value === "string" && /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
-}
-function field(input, name) {
-	return typeof input === "object" && input !== null ? Reflect.get(input, name) : void 0;
 }
 function isIntegerBetween(value, min, max) {
 	return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;

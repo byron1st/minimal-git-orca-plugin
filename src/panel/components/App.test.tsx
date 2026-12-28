@@ -52,7 +52,7 @@ function fakeHost(repositories: Record<string, FakeRepository>) {
       return ok({ ...searchCommits(repository, input), tips: repository.tips });
     },
     "commit.details": async ({ workspaceId, hash }) => ok(detailsOf(repositories[workspaceId], hash)),
-    "remote.fetch": async () => ok(originTags()),
+    "remote.fetch": async () => ok({ remoteTags: ok(originTags()) }),
   };
   const requests: { name: RequestName; input: unknown }[] = [];
   const settings: ViewSettings = { showRemoteBranches: true, showTags: true };
@@ -463,6 +463,24 @@ test("the strip names a remote host that does not answer", async () => {
   expect(screen.getByRole("status").textContent).toContain("build-01 is not answering.");
 });
 
+test("a host that cannot be reached is tried less and less often, until it answers", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.repo.host = "build-01";
+  const { answers, takeRequests } = await open(repository);
+  const check = answers["repo.check"];
+  answers["repo.check"] = async () => ({ ok: false, error: { code: "host_unreachable", message: "x" } });
+  takeRequests();
+  await wait(150_000);
+  // After 10, 30, 70 and 150 seconds.
+  expect(takeRequests()).toEqual(Array(4).fill("repo.check"));
+  answers["repo.check"] = check;
+  await wait(160_000);
+  expect(screen.queryByRole("status")).toBeNull();
+  takeRequests();
+  await wait(10_000);
+  expect(takeRequests()).toEqual(["repo.check"]);
+});
+
 test("a worker that does not answer is a failure like any other", async () => {
   const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
   const { answers } = await open(fakeRepository(ordersApi()));
@@ -610,20 +628,107 @@ test("a folder without Git shows its own screen, and is looked at again on the n
 });
 
 test("a workspace that Orca does not list is not called a folder without Git", async () => {
-  await openFailing({ code: "not_a_repo", message: "Orca does not list this workspace." });
+  await openFailing({ code: "git_failed", message: "Orca does not list this workspace." });
   expect(title()).toBe("workspace a");
   expect(screen.getByText("Orca does not list this workspace.")).toBeTruthy();
   expect(screen.queryByText("This workspace is not a Git repository")).toBeNull();
 });
 
 test("an old Git shows both versions and can be tried again", async () => {
-  const { recover } = await openFailing({ code: "git_missing", message: "x", detail: "git version 2.25.1" });
+  const { recover } = await openFailing({ code: "git_missing", message: "x", gitVersion: "2.25.1" });
   expect(screen.getByText("Git 2.36 or later is needed on this machine")).toBeTruthy();
   expect(screen.getByText("It has Git 2.25.1. Update Git there, then try again.")).toBeTruthy();
   recover();
   fireEvent.click(screen.getByRole("button", { name: "Try again" }));
   await settle();
   expect(rowOf("Release 2.3.1")).toBeTruthy();
+});
+
+test("a host that cannot be reached shows its name, the cause and a command to copy, and can be tried again", async () => {
+  const command = "ssh -o BatchMode=yes build-01 true";
+  const { recover } = await openFailing({
+    code: "host_unreachable",
+    message: "The server refused the connection.",
+    host: "build-01",
+    detail: "port 22: Connection refused",
+    command,
+  });
+  expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+  expect(screen.getByRole("banner").textContent).toBe("workspace abuild-01");
+  expect(
+    screen.getByText("The server refused the connection. Check that this command works in a terminal:"),
+  ).toBeTruthy();
+  expect(screen.getByText("port 22: Connection refused")).toBeTruthy();
+  const writeText = vi.fn(async () => undefined);
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  await click(button("Copy command"));
+  expect(writeText).toHaveBeenCalledWith(command);
+  Reflect.deleteProperty(navigator, "clipboard");
+  recover();
+  await click(button("Try again"));
+  expect(rowOf("Release 2.3.1")).toBeTruthy();
+});
+
+test("a host that is lost after the repository was opened shows the same screen", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  const open = fake.answers["repo.open"];
+  fake.answers["repo.open"] = async (input) => {
+    const opened = await open(input);
+    return opened.ok ? { ok: true, value: { ...opened.value, host: "build-01" } } : opened;
+  };
+  fake.answers["repo.state"] = async () => ({ ok: false, error: { code: "host_unreachable", message: "Lost." } });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+  expect(screen.getByText("Lost.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
+});
+
+test("trying an unreachable host again can fail again, and then shows the new cause", async () => {
+  const { answers, recover, takeRequests } = await openFailing({
+    ...{ code: "host_unreachable", message: "The server refused the connection.", host: "build-01" },
+  });
+  takeRequests();
+  const answer = deferred<Result<RepoInfo>>();
+  answers["repo.open"] = () => answer.promise;
+  await click(button("Try again"));
+  expect(screen.queryByText("Could not reach build-01")).toBeNull();
+  const error: AppError = { code: "host_unreachable", message: "The server did not answer in time.", host: "build-01" };
+  answer.resolve({ ok: false, error });
+  await settle();
+  expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+  expect(screen.getByText("The server did not answer in time.")).toBeTruthy();
+  await wait(60_000);
+  expect(takeRequests()).toEqual(["repo.open"]);
+  recover();
+  await click(button("Try again"));
+  expect(rowOf("Release 2.3.1")).toBeTruthy();
+});
+
+test("a switch between this machine and a host changes the name in the header and the time between checks", async () => {
+  const [a, b] = [fakeRepository(ordersApi()), fakeRepository(ordersApi())];
+  Object.assign(b.repo, { host: "build-01", key: "ssh:t1:orders-api" });
+  const { host, focus, takeRequests } = fakeHost({ a, b });
+  render(<App host={host} />);
+  for (const [id, name, interval] of [
+    ["a", null, 3_000],
+    ["b", "build-01", 10_000],
+    ["a", null, 3_000],
+  ] as const) {
+    await focus(id);
+    expect(screen.queryByText("build-01")?.textContent ?? null).toBe(name);
+    takeRequests();
+    await wait(interval - 1);
+    expect(takeRequests()).toEqual([]);
+    await wait(1);
+    expect(takeRequests()).toEqual(["repo.check"]);
+  }
+});
+
+test("a missing Git on a host points to the PATH there", async () => {
+  await openFailing({ code: "git_missing", message: "x", host: "build-01", detail: "env: git: No such file" });
+  expect(screen.getByText("Git 2.36 or later is needed on build-01")).toBeTruthy();
+  expect(screen.getByText(/add its folder to the PATH/)).toBeTruthy();
 });
 
 test("any other failure shows the message and what Git printed", async () => {
@@ -1116,7 +1221,9 @@ test("tags are compared with the remote that the current branch follows now", as
   const { answers } = await open(repository);
   const fetchNow = answers["remote.fetch"];
   answers["remote.fetch"] = async (input) =>
-    input.remote === "team" ? { ok: true, value: { tags: [], truncated: false } } : fetchNow(input);
+    input.remote === "team"
+      ? { ok: true, value: { remoteTags: { ok: true, value: { tags: [], truncated: false } } } }
+      : fetchNow(input);
   await click(button("Fetch all remotes"));
   expect(tagTexts()).toContain("Tag, same on the remote: v2.3.1");
 
@@ -1145,6 +1252,58 @@ test("a refresh that fails for every remote says why and keeps the tags of the o
   expect(toast.textContent).toContain(`mirror did not answer in time. origin: ${offline.message}`);
   expect(toast.textContent).not.toContain("up to date");
   expect(tagTexts()).toContain("Tag, same on the remote: v2.3.1");
+});
+
+test("a refresh that only fails to read the tags does not say that the fetch failed", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  const unread = { ok: true as const, value: { remoteTags: { ok: false as const, error: offline } } };
+  answers["remote.fetch"] = async () => unread;
+  await click(button("Fetch all remotes"));
+  const toast = screen.getByText("Could not read the tags of origin").closest("[role=status]")!;
+  expect(toast.textContent).toContain(`origin is up to date. ${offline.message}`);
+
+  repository.state.remotes = ["mirror", "origin"];
+  repository.fingerprint = "f2";
+  await wait(3_000);
+  answers["remote.fetch"] = async ({ remote }) => (remote === "mirror" ? { ok: false, error: offline } : unread);
+  await click(button("Fetch all remotes"));
+  const both = screen.getByText("Could not fetch mirror").closest("[role=status]")!;
+  expect(both.textContent).toContain(`mirror: ${offline.message} The tags of origin: ${offline.message}`);
+});
+
+test("a refresh on a host names that host", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.repo.host = "build-01";
+  const { answers } = await open(repository);
+  answers["remote.fetch"] = async () => ({ ok: false, error: { ...offline, code: "auth_failed" } });
+  await click(button("Fetch all remotes"));
+  expect(screen.getByText("origin refused the sign-in on build-01.")).toBeTruthy();
+});
+
+test("a refresh that loses the host says so once and does not try the other remotes", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.repo.host = "build-01";
+  repository.state.remotes = ["mirror", "origin"];
+  const { answers, takeRequests } = await open(repository);
+  answers["remote.fetch"] = async () => ({ ok: false, error: { ...offline, code: "host_unreachable" } });
+  takeRequests();
+  await click(button("Fetch all remotes"));
+  expect(takeRequests().filter((name) => name === "remote.fetch")).toHaveLength(1);
+  const toast = screen.getByText("Could not fetch mirror and origin").closest("[role=status]")!;
+  expect(toast.textContent!.split("build-01 could not be reached.")).toHaveLength(2);
+});
+
+test("search starts again when a branch gets another name", async () => {
+  const repository = fakeRepository(ordersApi());
+  await open(repository);
+  await searchFor("spike");
+  expect(screen.getByText("1 of 1")).toBeTruthy();
+  const branches = repository.state.branches.map((each) => ({ ...each, name: each.name.replace("spike", "trial") }));
+  Object.assign(repository, { state: { ...repository.state, branches }, fingerprint: "f2" });
+  await wait(3_000);
+  await wait(200);
+  expect(screen.getByText("No matches")).toBeTruthy();
 });
 
 test("a refresh without a remote says so and still looks for changes", async () => {

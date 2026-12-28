@@ -21,7 +21,7 @@ export type SearchResult = {
 };
 
 /**
- * Searches the whole graph, part by part, and starts again when the graph or a matching ref changes. Returns null
+ * Searches the whole graph, part by part, and starts again when the graph or a ref changes. Returns null
  * without a query and until the first part has arrived.
  */
 export function useSearch(
@@ -31,8 +31,8 @@ export function useSearch(
   const [latest, setLatest] = useState<SearchResult | null>(null);
   const [attempt, setAttempt] = useState(0);
   const { tips } = state;
-  // As text, because an equal list must not start the search again.
-  const include = useMemo(() => commitsOfRefs(state, query).join(" "), [state, query]);
+  // The worker also looks at the names. As text, because an equal list must not start the search again.
+  const refs = useMemo(() => JSON.stringify([state.branches, state.remoteBranches, state.tags]), [state]);
 
   useEffect(() => {
     if (query === "") return;
@@ -45,7 +45,6 @@ export function useSearch(
           host.request("graph.search", {
             workspaceId,
             query,
-            include: include.split(" ").filter(Boolean),
             skip: result.scanned,
             limit: MAX_SEARCH_COMMITS,
           }),
@@ -77,7 +76,7 @@ export function useSearch(
       isCurrent = false;
       clearTimeout(timer);
     };
-  }, [host, workspaceId, query, include, tips, onOutdated, attempt]);
+  }, [host, workspaceId, query, refs, tips, onOutdated, attempt]);
 
   return {
     result: query !== "" && latest?.query === query ? latest : null,
@@ -92,16 +91,3 @@ type SearchTarget = {
   /** The repository has changed since `state` was read. */
   onOutdated(): void;
 };
-
-/** The commits with a branch or a tag whose name has `query` in it. */
-function commitsOfRefs({ branches, remoteBranches, tags }: RepoState, query: string): string[] {
-  if (query === "") return [];
-  const text = query.toLowerCase();
-  const refs = [
-    ...branches,
-    ...remoteBranches.map(({ remote, branch, commit }) => ({ name: `${remote}/${branch}`, commit })),
-    ...tags,
-  ];
-  const commits = refs.flatMap(({ name, commit }) => (commit && name.toLowerCase().includes(text) ? commit : []));
-  return [...new Set(commits)].sort();
-}

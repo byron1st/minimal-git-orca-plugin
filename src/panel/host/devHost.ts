@@ -26,14 +26,22 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
     "repo.open": fail({ code: "not_a_repo", message: "Not a Git repository.", detail: "fatal: not a git repository" }),
   }),
   "git-old": () => ({
-    "repo.open": fail({ code: "git_missing", message: "Git is too old.", detail: "git version 2.25.1" }),
+    "repo.open": fail({ code: "git_missing", message: "Git is too old.", gitVersion: "2.25.1", host: "build-01" }),
+  }),
+  unreachable: () => ({
+    "repo.open": fail({
+      code: "host_unreachable",
+      message: "SSH asked for a password, and MinimalGit only signs in with keys.",
+      host: "build-01",
+      command: "ssh -o BatchMode=yes build-01 true",
+    }),
   }),
   "fetch-partial": () => {
     const orders = ordersApi();
     const handlers = serve({ ...orders, state: { ...orders.state, remotes: ["origin", "mirror"] } });
     const refuse = fail({
       code: "auth_failed",
-      message: "The remote did not accept the Git login of this machine.",
+      message: "The remote did not accept the Git login of the machine with this repository.",
       detail: "git@mirror.example.com: Permission denied (publickey).",
     });
     return {
@@ -100,7 +108,8 @@ function serve(repository: DevRepository): Handlers {
       ok({ commits: commits.slice(skip, skip + limit), done: skip + limit >= commits.length, tips: version.tips }),
     "graph.search": async (input) => ok({ ...searchCommits(repository, input), tips: version.tips }),
     "commit.details": async ({ hash }) => ok(detailsOf(repository, hash)),
-    "remote.fetch": async ({ remote }) => ok(remote === "origin" ? originTags() : { tags: [], truncated: false }),
+    "remote.fetch": async ({ remote }) =>
+      ok({ remoteTags: ok(remote === "origin" ? originTags() : { tags: [], truncated: false }) }),
   };
 }
 

@@ -149,3 +149,19 @@ test("a refresh shows how the tags compare, and which remote failed", async ({ p
   await button(page, "Dismiss").click();
   await expect(toast).toBeHidden();
 });
+
+test("an unreachable host shows a command to copy and a button to try again", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/?scenario=unreachable");
+  const heading = page.getByRole("heading", { name: "Could not reach build-01" });
+  await expect(heading).toBeVisible();
+  await expect(page.getByRole("banner")).toContainText("build-01");
+  await expect(page.getByText("ssh -o BatchMode=yes build-01 true")).toBeInViewport({ ratio: 1 });
+  await button(page, "Copy command").click();
+  await expect(page.getByText("Copied")).toBeAttached();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("ssh -o BatchMode=yes build-01 true");
+  await button(page, "Try again").click();
+  await expect(heading).toBeVisible();
+  // The new screen, not the one before.
+  await expect(page.getByText("Copied")).toBeHidden();
+});

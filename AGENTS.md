@@ -2,7 +2,7 @@
 
 Orca sidebar plugin that shows a commit graph and runs the branch, tag, worktree and repository settings actions people use most, for local repositories and repositories on SSH hosts.
 Stack: TypeScript (strict), React 19, Vite 8 (panel and worker bundled separately), system `git` and `ssh`, pnpm 12.30.1, Node 26.
-Status: the panel shows the commit graph of the focused workspace, commit details, search, and a refresh that fetches every remote and compares tags, for local repositories. SSH hosts, branch and tag actions, checkout, push and the settings screen do not exist yet.
+Status: the panel shows the commit graph of the focused workspace, commit details, search, and a refresh that fetches every remote and compares tags, for repositories on this machine, on SSH hosts and on paired Orca servers. Branch and tag actions, checkout, push and the settings screen do not exist yet.
 
 ## Key Requirements
 
@@ -35,15 +35,15 @@ Status: the panel shows the commit graph of the focused workspace, commit detail
 - `orca-plugin.json`: Manifest: one HTML panel (`graph`), the worker `main`, two view settings, three capabilities.
 - `dist/`: Committed build output: `panel/` and `worker/main.mjs`.
 - `src/protocol.ts`: The only panel ↔ worker contract: request names, inputs and outputs.
-- `src/worker/`: Node side. `main.ts` registers request handlers and checks their input; `workspaces.ts` turns a workspace id into a `Repo`; `errors.ts` classifies failures and masks credentials.
-- `src/worker/exec/`: `Runner`, which runs `git` on the machine that holds the repository; `local.ts` spawns it here.
+- `src/worker/`: Node side. `main.ts` registers request handlers and checks their input; `workspaces.ts` turns a workspace id into a `Repo` and remembers those on other hosts; `orcaCli.ts` asks the `orca` command about hosts and paired servers; `errors.ts` classifies failures and masks credentials.
+- `src/worker/exec/`: `Runner`, which runs `git` on the machine that holds the repository: `local.ts` here, `ssh.ts` on a host over one lasting connection. Both spawn through `process.ts`.
 - `src/worker/git/`: Git commands and their parsers, one file per topic. Reads go through `readGit` in `repo.ts` and never contact a remote; commands that do go through `runRemoteGit`. Whatever changes the repository runs inside `withWriteLock` (`writeLock.ts`).
 - `src/graph/layout.ts`: Pure function from commits to lanes and lines. It continues an earlier layout, so rows that are already drawn never move.
 - `src/panel/`: React UI. `host/` is the only layer that touches `window.orca`: `types.ts` (`PanelHost`), `orcaHost.ts`, `devHost.ts` (dev server and E2E).
-- `src/panel/host/devData.ts`: The `orders-api` repository of the design screens. `?scenario=` opens a variant (`detached`, `large`, `fetch-partial`, `stale`, …; see `devHost.ts`).
+- `src/panel/host/devData.ts`: The `orders-api` repository of the design screens. `?scenario=` opens a variant (`detached`, `large`, `fetch-partial`, `stale`, `unreachable`, …; see `devHost.ts`).
 - `src/panel/state/`: `repository.ts` follows the workspace, reads pages and checks for changes; `search.ts`, `commit.ts` and `refresh.ts` run their own requests and drop late answers; `labels.ts` and `viewSettings.ts`. Requests go through `ask`.
 - `src/panel/styles/tokens.css`: The only file with colors of our own (lanes and warning).
-- `test/`: Vitest setup, the local stand-in for `orca/testing`, and `gitRepo.ts` for real repositories isolated from the user's Git config.
+- `test/`: Vitest setup, the local stand-in for `orca/testing`, `gitRepo.ts` for real repositories isolated from the user's Git config, and `fakePrograms.ts` for a fake `ssh` and `orca`.
 - `.orca-types/`: Orca typings, copied from what `orca plugin types <dir>` writes to `<dir>/.orca/types`. Refresh them when `engines.orca` goes up; never edit them.
 - Dependency direction: `panel → protocol, graph`; `worker → protocol`. `panel` and `worker` never import each other, `graph` imports nothing, and `worker/git` knows only the `Runner` interface, not whether it runs locally or over SSH.
 
@@ -63,6 +63,7 @@ Status: the panel shows the commit graph of the focused workspace, commit detail
 - Unit, component and worker: Vitest + Testing Library, `*.test.ts(x)` next to the source. Mock with Vitest `vi`; mount the worker with `mountWorker` from `orca/testing`.
 - `orca/testing` ships with the Orca CLI, not npm, so Vitest maps it to `test/orcaTesting.ts`. Extend that file when a test needs more of it.
 - Git behavior: test against real repositories and bare remotes in a temp folder, isolated from the user's global Git config.
+- SSH: test with `fakeSsh`, which runs the remote command in a local shell. No test may need a server.
 - E2E: Playwright specs in `e2e/`, against the dev server with `devHost`, with zero requests outside localhost.
 - Before commit: `pnpm check && pnpm test` (add `pnpm test-e2e` for UI workflow changes).
 

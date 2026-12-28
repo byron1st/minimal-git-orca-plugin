@@ -23,8 +23,7 @@ export default function App({ host }: { host: PanelHost }) {
         </>
       );
     case "failed":
-      // Git explains why a folder is no repository. Without that, the worker never got as far as asking Git.
-      if (view.error.code === "not_a_repo" && view.error.detail) return <NoRepository />;
+      if (view.error.code === "not_a_repo") return <NoRepository />;
       return (
         <>
           <div className="divided">

@@ -80,7 +80,7 @@ export default function GraphView(props: Props) {
     // `graph` is here because one more page can leave the end just as near.
   }, [canLoad, nearEnd, target, targetHash, targetIndex, graph, onLoadMore]);
 
-  const matching = useMemo(() => matches && new Set(matches.map(({ hash }) => hash)), [matches]);
+  const matching = useMemo(() => matches && new Set(matches), [matches]);
   const gutter = gutterWidth(layout.laneEnds.length);
   const head = state.head.kind === "unborn" ? null : state.head.commit;
 

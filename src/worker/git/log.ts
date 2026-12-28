@@ -64,10 +64,10 @@ export async function readLog(
   return { commits, done: commits.length === found.length };
 }
 
-/** Looks for `query` in the messages and hashes of a part of the graph. */
+/** Looks for `query` in the messages and hashes of a part of the graph. The commits in `named` match anyway. */
 export async function searchLog(
   repo: Repo,
-  { query, include, ...range }: Range & { query: string; include: string[] },
+  { query, named, ...range }: Range & { query: string; named: Set<string | null> },
   signal?: AbortSignal,
 ): Promise<Omit<SearchPart, "tips">> {
   const [found, total] = await Promise.all([
@@ -77,12 +77,9 @@ export async function searchLog(
   const text = query.toLowerCase();
   // Git takes no shorter abbreviations either, and `a` would find every sixteenth commit.
   const isHash = /^[0-9a-f]{4,}$/.test(text);
-  const included = new Set(include);
   const scanned = found.slice(0, range.limit);
-  const matches = scanned.flatMap(([hash, message], index) =>
-    message.toLowerCase().includes(text) || (isHash && hash.startsWith(text)) || included.has(hash)
-      ? { hash, position: range.skip + index }
-      : [],
+  const matches = scanned.flatMap(([hash, message]) =>
+    message.toLowerCase().includes(text) || (isHash && hash.startsWith(text)) || named.has(hash) ? hash : [],
   );
   return { matches, scanned: scanned.length, total, done: scanned.length === found.length };
 }

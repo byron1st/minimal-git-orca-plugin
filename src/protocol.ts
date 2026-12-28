@@ -12,9 +12,16 @@ export type AppError = {
   detail?: string;
   /** The files in the way; only for `dirty_conflict`. */
   files?: string[];
+  /** The other machine that `repo.open` failed on, once its name is known. */
+  host?: string;
+  /** What to try in a terminal; only for `host_unreachable`. */
+  command?: string;
+  /** The version that is too old; only for `git_missing`. */
+  gitVersion?: string;
 };
 
 export type ErrorCode =
+  /** A workspace without a repository or without a folder, but not one that Orca does not know. */
   | "not_a_repo"
   | "git_missing"
   | "host_unreachable"
@@ -166,18 +173,19 @@ export const MAX_SEARCH_COMMITS = 5000;
 export const MAX_QUERY_LENGTH = 1000;
 
 export type SearchInput = WorkspaceInput & {
-  /** Found as it is in messages, in upper or lower case. Four or more hex digits also find hashes that start so. */
+  /**
+   * Found as it is in messages and in the names of branches and tags, in upper or lower case. Four or more hex digits
+   * also find hashes that start so.
+   */
   query: string;
-  /** Hashes that match for another reason: a ref on them has a matching name. */
-  include: string[];
   skip: number;
   limit: number;
 };
 
 /** The matches among `limit` commits of the graph after the first `skip`. */
 export type SearchPart = {
-  /** `position` is the row of the commit in the pages of `graph.page` with the same `tips`. */
-  matches: { hash: string; position: number }[];
+  /** Hashes, in the order of the graph. */
+  matches: string[];
   /** The number of commits that this part looked at. */
   scanned: number;
   /** The number of commits in the graph. Only the first part, with `skip` 0, counts them. */
@@ -193,6 +201,9 @@ export type RemoteTags = {
   truncated: boolean;
 };
 
+/** What came of the second half of `remote.fetch`, when the fetch itself has worked. */
+export type FetchedRemote = { remoteTags: Result<RemoteTags> };
+
 declare module "orca" {
   interface PluginRequests {
     "repo.open": { input: WorkspaceInput; output: Result<RepoInfo> };
@@ -203,6 +214,6 @@ declare module "orca" {
     "graph.search": { input: SearchInput; output: Result<SearchPart> };
     "commit.details": { input: WorkspaceInput & { hash: string }; output: Result<CommitDetails> };
     /** Fetches from one remote, then reads its tags. The only request that contacts a remote. */
-    "remote.fetch": { input: WorkspaceInput & { remote: string }; output: Result<RemoteTags> };
+    "remote.fetch": { input: WorkspaceInput & { remote: string }; output: Result<FetchedRemote> };
   }
 }

@@ -1,4 +1,6 @@
-import { AppFailure, classifyGitFailure } from "../errors";
+import { isAbsolute } from "node:path";
+import { MIN_GIT } from "../../protocol";
+import { AppFailure, classifyGitFailure, toDetail } from "../errors";
 import { commandName, type Runner, type RunOptions, type RunResult } from "../exec/runner";
 
 export type Repo = {
@@ -64,4 +66,50 @@ async function runGit(
     classifyGitFailure(result.stderr),
     `git ${commandName(argv)} exited with ${result.exitCode} after ${elapsed} ms`,
   );
+}
+
+/** Finds the repository that holds the folder `path`. `hostKey` stands for the machine of `runner`. */
+export async function openRepo(runner: Runner, hostKey: string, path: string, signal?: AbortSignal): Promise<Repo> {
+  // Git ignores an empty `-C` and would read the folder the worker runs in.
+  if (!isAbsolute(path)) {
+    throw new AppFailure({ code: "not_a_repo", message: "This workspace has no folder." }, "the workspace has no path");
+  }
+  const revParse = async (...options: string[]) => {
+    const output = await readGit({ runner, cwd: path }, ["rev-parse", "--path-format=absolute", ...options], {
+      signal,
+    });
+    return output.replace(/\n$/, "");
+  };
+  const options = ["--show-toplevel", "--git-dir", "--git-common-dir"];
+  let paths = (await revParse(...options)).split("\n");
+  // A path can contain the newline that separates them. One command for each path then.
+  if (paths.length !== options.length) paths = await Promise.all(options.map((option) => revParse(option)));
+  const [cwd, gitDir, commonDir] = paths;
+  return { runner, cwd, gitDir, commonDir, key: `${hostKey}:${commonDir}` };
+}
+
+/** Rejects when the machine of `runner` has no Git that MinimalGit can use. */
+export async function requireGit(runner: Runner, signal?: AbortSignal): Promise<void> {
+  const required = `MinimalGit needs Git ${MIN_GIT.major}.${MIN_GIT.minor} or later`;
+  const { exitCode, stdout, stderr } = await runner
+    .run(["version"], { ...READ_OPTIONS, cwd: "/", signal })
+    .catch((cause: unknown) => {
+      if (!(cause instanceof AppFailure) || cause.error.code !== "git_missing") throw cause;
+      throw new AppFailure({ ...cause.error, message: `${required}, but it is not installed here.` }, cause.message);
+    });
+  // macOS has a `git` that only asks to install the developer tools; it exits with 1.
+  const version = /^git version ((\d+)\.(\d+)\S*)/.exec(stdout);
+  if (exitCode !== 0 || !version) {
+    throw new AppFailure(
+      { code: "git_missing", message: `${required}, but it does not run here.`, detail: toDetail(stderr || stdout) },
+      `git version exited with ${exitCode}`,
+    );
+  }
+  const [, found, major, minor] = version;
+  if (Number(major) < MIN_GIT.major || (Number(major) === MIN_GIT.major && Number(minor) < MIN_GIT.minor)) {
+    throw new AppFailure(
+      { code: "git_missing", message: `${required}, but found ${found}.`, detail: toDetail(stdout), gitVersion: found },
+      `git version is ${found}`,
+    );
+  }
 }
