@@ -4,7 +4,7 @@ import { defaultRemote, labelsByCommit, type Label } from "../state/labels";
 import type { Refresh } from "../state/refresh";
 import type { Repository, View } from "../state/repository";
 import { useSearch } from "../state/search";
-import { nameOf, targetOf, type Action, type RefTarget } from "../state/targets";
+import { isUnpushed, nameOf, targetOf, type Action, type RefTarget } from "../state/targets";
 import CommitDetail from "./CommitDetail";
 import GraphView from "./GraphView";
 import { BranchBar, RepoBar } from "./Header";
@@ -14,7 +14,7 @@ import { Notice } from "./Notice";
 import RefDialog from "./RefDialog";
 import SearchBar, { SearchProgress } from "./SearchBar";
 import StaleStrip, { PageErrorStrip } from "./StaleStrip";
-import Toast from "./Toast";
+import Toasts from "./Toast";
 import ViewOptions from "./ViewOptions";
 
 type Props = Pick<Repository, "loadMore" | "check"> & {
@@ -123,9 +123,23 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
       separated: target.kind !== "branch",
       onSelect: () => act(commit, { kind: "delete", target }),
     };
-    if (target.kind !== "branch") return [branch, remove];
+    if (target.kind === "remoteBranch") return [branch, remove];
+    const { remotes } = state;
+    const push: MenuItem = {
+      icon: "upload",
+      text: remotes.length === 1 ? `Push to ${remotes[0]}` : "Push…",
+      note: target.kind === "branch" ? "No checkout needed" : "Only this tag",
+      onSelect: () => act(commit, { kind: "push", target }),
+    };
+    if (target.kind === "tag") return [push, branch, remove];
+    branch.separated = true;
     const { name } = target;
-    return [branch, { icon: "pencil", text: "Rename…", onSelect: () => act(commit, { kind: "rename", name }) }, remove];
+    return [
+      push,
+      branch,
+      { icon: "pencil", text: "Rename…", onSelect: () => act(commit, { kind: "rename", name }) },
+      remove,
+    ];
   }
 
   if (graph.commits.length === 0) {
@@ -142,6 +156,18 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
         />
       </>
     );
+  }
+
+  /** The current branch as the bar shows it. */
+  function pushCurrent(): void {
+    if (state.head.kind !== "branch") return;
+    const { name, commit } = state.head;
+    act(commit, { kind: "push", target: { kind: "branch", name, commit } });
+  }
+
+  function pushLabel(commit: string, label: Label): void {
+    const target = targetOf(label, commit, state);
+    if (target && target.kind !== "remoteBranch") act(commit, { kind: "push", target });
   }
 
   const isSearching = searchText !== null;
@@ -178,7 +204,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           onClose={() => search(null)}
         />
       ) : (
-        <BranchBar state={state} />
+        <BranchBar state={state} onPush={pushCurrent} />
       )}
       {stale ? (
         <StaleStrip stale={stale} host={repo.host} onRetry={check} />
@@ -214,6 +240,8 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           onCreate={(kind) => act(selected, { kind, commit: selected })}
           hasMenu={(label) => targetOf(label, selected, state) !== null}
           onMenu={(at, label) => openMenu(at, selected, label)}
+          canPush={(label) => isUnpushed(label, state)}
+          onPush={(label) => pushLabel(selected, label)}
           onClose={() => {
             setSelected(null);
             graphElement.current?.focus();
@@ -243,7 +271,9 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           onClose={closeOverlay}
         />
       )}
-      {refreshState.toast && <Toast toast={refreshState.toast} onDismiss={() => refresh.dismiss(repo.key)} />}
+      {refreshState.toasts.length > 0 && (
+        <Toasts toasts={refreshState.toasts} onDismiss={(toast) => refresh.dismiss(repo.key, toast)} />
+      )}
     </>
   );
 }

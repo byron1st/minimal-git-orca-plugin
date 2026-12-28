@@ -4,6 +4,8 @@ import type {
   ChangedFile,
   Commit,
   CommitDetails,
+  LostCommits,
+  Pushed,
   RemoteTags,
   RepoInfo,
   RepoState,
@@ -207,7 +209,25 @@ export function originTags(): RemoteTags {
   };
 }
 
-type RefRequest = "remote.tag" | "branch.create" | "branch.rename" | "branch.lost" | "tag.create" | "ref.delete";
+/** Two commits of someone else on `origin/hotfix/mask-tokens`, as on the design screen of the force push. */
+const DIVERGED: LostCommits = {
+  commits: [
+    { hash: hash("d41c9a0"), subject: "Mask tokens in error logs", author: "Priya" },
+    { hash: hash("77e0b18"), subject: "Add a log redaction test", author: "Priya" },
+  ],
+  total: 2,
+};
+
+type RefRequest =
+  | "remote.tag"
+  | "branch.create"
+  | "branch.rename"
+  | "branch.lost"
+  | "branch.reviewForcePush"
+  | "branch.forcePush"
+  | "tag.create"
+  | "ref.push"
+  | "ref.delete";
 type RefAnswers = {
   [K in RefRequest]: (input: PluginRequestInput<K>) => Promise<PluginRequestOutput<K>>;
 };
@@ -252,6 +272,25 @@ export function refAnswers(repository: ServedRepository, remoteTags = originTags
       : null;
   }
 
+  function pushBranch({ name, objectId, remote }: Omit<PluginRequestInput<"ref.push">, "kind">): Result<Pushed> {
+    const { branches, remoteBranches } = repository.state;
+    if (branches.find((each) => each.name === name)?.commit !== objectId) return ok({ kind: "moved" });
+    const before = remoteBranches.find((each) => each.remote === remote && each.branch === name);
+    if (before?.commit === objectId) return ok({ kind: "upToDate" });
+    const upstream = { remote, branch: name, ref: `refs/remotes/${remote}/${name}`, gone: false, ahead: 0, behind: 0 };
+    change({
+      branches: branches.map((each) =>
+        each.name === name && (!before || each.upstream?.ref === upstream.ref) ? { ...each, upstream } : each,
+      ),
+      remoteBranches: [...remoteBranches.filter((each) => each !== before), { remote, branch: name, commit: objectId }],
+    });
+    const previous = branches.find((each) => each.name === name)?.upstream;
+    return ok({
+      kind: "pushed",
+      ...(!before && previous && previous.ref !== upstream.ref && { hasNewUpstream: true }),
+    });
+  }
+
   return {
     "remote.tag": async ({ name }) =>
       ok({ objectId: remoteTags.tags.find((tag) => tag.name === name)?.objectId ?? null }),
@@ -282,8 +321,22 @@ export function refAnswers(repository: ServedRepository, remoteTags = originTags
       const refused = refusal("tag", name);
       if (refused) return refused;
       change({ tags: [{ name, objectId: commit, commit }, ...repository.state.tags] });
-      return ok(null);
+      return ok({ objectId: commit });
     },
+    async "ref.push"({ kind, ...input }) {
+      if (kind === "branch") return pushBranch(input);
+      const { name, objectId, remote } = input;
+      if (!repository.state.tags.some((tag) => tag.name === name && tag.objectId === objectId)) {
+        return ok({ kind: "moved" });
+      }
+      const there = remoteTags.tags.find((tag) => tag.name === name);
+      if (there?.objectId === objectId) return ok({ kind: "upToDate" });
+      if (there) return refuse("tag_exists_remote", `${remote} already has a different ${name}.`);
+      remoteTags.tags = [...remoteTags.tags, { name, objectId }];
+      return ok({ kind: "pushed" });
+    },
+    "branch.forcePush": async (input) => pushBranch(input),
+    "branch.reviewForcePush": async () => ok({ kind: "read", commit: DIVERGED.commits[0].hash, lost: DIVERGED }),
     async "ref.delete"({ kind, local, remote }) {
       const { branches, remoteBranches, tags } = repository.state;
       if (kind === "tag") {

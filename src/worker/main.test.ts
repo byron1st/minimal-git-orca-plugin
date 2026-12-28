@@ -939,6 +939,113 @@ test("remote.fetch keeps a local branch that a refspec of a bare repository cove
   expect((await readState(worker)).branches.map(({ name }) => name)).toContain("mine");
 });
 
+test.each([
+  ["everything", "+refs/*:refs/*"],
+  ["all branches", "+refs/heads/*:refs/heads/*"],
+])("remote.fetch into local branches (%s) keeps their own commits and brings the rest", async (_, refspec) => {
+  const { bare, other } = sharedRepo();
+  const mirror = cloneRepo(bare, "--bare");
+  mirror.git("config", "remote.origin.fetch", refspec);
+  // With this, Git takes every update for a fast-forward unless it is told to look.
+  mirror.git("config", "fetch.showForcedUpdates", "false");
+  const path = newPath();
+  // Git refuses a fetch into a branch that is checked out.
+  mirror.git("worktree", "add", "--quiet", path, "old");
+  const first = bare.git("rev-parse", "main");
+  const [ours, ahead] = [openTestRepo(path).commit("ours"), openTestRepo(path).commit("ahead")];
+  mirror.git("update-ref", "refs/heads/split", ours);
+  mirror.git("update-ref", "refs/heads/ahead", ahead);
+  mirror.git("tag", "-f", "-a", "-m", "note", "moved", first);
+  const tag = mirror.git("rev-parse", "refs/tags/moved");
+  const theirs = other.commit("theirs");
+  other.git("push", "--quiet", "origin", "main", "main:split", "main:old", `${first}:refs/heads/ahead`);
+  const place = mirror.git("rev-parse", "old");
+
+  const worker = await mount(path);
+  // The second one has nothing new, and Git still refuses the same branches.
+  for (let count = 0; count < 2; count++) valueOf(await fetchFrom(worker));
+  const at = (...refs: string[]) => mirror.git("rev-parse", ...refs).split("\n");
+  expect(at("split", "ahead", "old", "refs/tags/moved")).toEqual([ours, ahead, place, tag]);
+  expect(at("main")).toEqual([theirs]);
+});
+
+test.each([["+refs/heads/main:refs/heads/copy"], ["+main:copy"]])(
+  "remote.fetch follows the other refspecs also when one is for a local branch (%s)",
+  async (refspec) => {
+    const { repo, other } = sharedRepo();
+    repo.git("config", "--add", "remote.origin.fetch", refspec);
+    const ours = repo.git("commit-tree", "-m", "ours", "HEAD^{tree}");
+    repo.git("update-ref", "refs/heads/copy", ours);
+    const theirs = other.commit("theirs");
+    other.git("tag", "new");
+    other.git("push", "--quiet", "origin", "main", "refs/tags/new");
+    const worker = await mount(repo.path);
+    valueOf(await fetchFrom(worker));
+    expect(repo.git("rev-parse", "refs/heads/copy", "refs/remotes/origin/main", "refs/tags/new")).toBe(
+      [ours, theirs, theirs].join("\n"),
+    );
+    // Only what the user has here is kept without a word: another refused ref is a failure.
+    repo.git("config", "--replace-all", "remote.origin.fetch", "refs/heads/main:refs/remotes/origin/main", "remotes");
+    repo.git("update-ref", "refs/remotes/origin/main", ours);
+    expect(await fetchFrom(worker)).toMatchObject({ ok: false, error: { code: "git_failed" } });
+  },
+);
+
+test("remote.fetch brings the remote branches also next to a refspec for everything", async () => {
+  const { repo, other } = sharedRepo();
+  repo.git("checkout", "--quiet", "--detach");
+  repo.git("config", "--add", "remote.origin.fetch", "+refs/*:refs/*");
+  const theirs = other.commit("theirs");
+  other.git("push", "--quiet", "origin", "main");
+  valueOf(await fetchFrom(await mount(repo.path)));
+  expect(repo.git("rev-parse", "refs/remotes/origin/main", "refs/heads/main")).toBe(`${theirs}\n${theirs}`);
+});
+
+test.each([
+  ["a checked-out branch", "refs/heads/main:refs/heads/main"],
+  ["a checked-out branch by its short name", "main:main"],
+  ["notes", "+refs/notes/*:refs/notes/*"],
+])("remote.fetch drops remote branches that are gone, also next to a refspec for %s", async (_, refspec) => {
+  const { repo, other } = sharedRepo();
+  other.git("push", "--quiet", "origin", "main:gone");
+  repo.git("config", "--add", "remote.origin.fetch", refspec);
+  const worker = await mount(repo.path);
+  valueOf(await fetchFrom(worker));
+  repo.git("update-ref", "refs/notes/ours", "HEAD");
+  const place = repo.git("rev-parse", "HEAD");
+  const theirs = other.commit("theirs");
+  other.git("tag", "new");
+  other.git("push", "--quiet", "origin", ":gone");
+  other.git("push", "--quiet", "origin", "main", "main:gone/deeper", "refs/tags/new");
+  valueOf(await fetchFrom(worker));
+  const refs = ["refs/remotes/origin/gone/deeper", "refs/tags/new", "refs/notes/ours", "HEAD"];
+  expect(repo.git("rev-parse", ...refs)).toBe([theirs, theirs, place, place].join("\n"));
+});
+
+test.each(["rebase", "bisect"])(
+  "remote.fetch into local branches leaves out one that is in a %s",
+  async (operation) => {
+    const { bare, other } = sharedRepo();
+    const mirror = cloneRepo(bare, "--bare");
+    mirror.git("config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*");
+    const path = newPath();
+    mirror.git("worktree", "add", "--quiet", path, "old");
+    const worktree = openTestRepo(path);
+    if (operation === "rebase") {
+      worktree.commit("ours");
+      worktree.git("-c", "sequence.editor=sed -i.bak s/^pick/edit/", "rebase", "--quiet", "-i", "HEAD~1");
+    } else {
+      worktree.git("bisect", "start");
+      worktree.git("checkout", "--quiet", "--detach");
+    }
+    const place = mirror.git("rev-parse", "old");
+    const theirs = other.commit("theirs");
+    other.git("push", "--quiet", "origin", "main", "main:old");
+    valueOf(await fetchFrom(await mount(path)));
+    expect(mirror.git("rev-parse", "main", "old")).toBe(`${theirs}\n${place}`);
+  },
+);
+
 test("commit.details refuses a hash that is not a commit", async () => {
   const repo = initRepo();
   repo.write("file", "text");

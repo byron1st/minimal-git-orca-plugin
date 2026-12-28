@@ -1,4 +1,4 @@
-import type { Commit, SearchPart } from "../../protocol";
+import { MAX_LOST_COMMITS, type Commit, type LostCommits, type SearchPart } from "../../protocol";
 import { fitting, RESPONSE_BUDGET } from "./budget";
 import { readGit, type Repo } from "./repo";
 
@@ -89,6 +89,32 @@ async function countCommits(repo: Repo, tips: string[], signal?: AbortSignal): P
   return Number(await readGit(repo, ["rev-list", "--count", "--stdin"], { signal, stdin: toLines(tips) }));
 }
 
-export function shorten(text: string): string {
+/** The first commits that these arguments of `git rev-list` select, and how many there are. */
+export async function readCommitList(repo: Repo, revisions: string[], signal?: AbortSignal): Promise<LostCommits> {
+  const range = [...revisions, "--"];
+  const format = ["%H", "%s", "%an"];
+  const [log, total, isShallow] = await Promise.all([
+    readGit(
+      repo,
+      [
+        ...["log", "-z", "--date-order", `--format=${format.join("%x00")}`, "--encoding=UTF-8", "--no-show-signature"],
+        `--max-count=${MAX_LOST_COMMITS}`,
+        ...range,
+      ],
+      { signal },
+    ),
+    readGit(repo, ["rev-list", "--count", ...range], { signal }),
+    readGit(repo, ["rev-parse", "--is-shallow-repository"], { signal }),
+  ]);
+  const fields = log.split("\0");
+  const commits: LostCommits["commits"] = [];
+  for (let index = 0; index + format.length <= fields.length; index += format.length) {
+    const [hash, subject, author] = fields.slice(index, index + format.length);
+    commits.push({ hash, subject: shorten(subject), author: shorten(author) });
+  }
+  return { commits, total: Number(total), ...(isShallow.trim() === "true" && { isPartial: true }) };
+}
+
+function shorten(text: string): string {
   return text.length > MAX_TEXT_LENGTH ? `${text.slice(0, MAX_TEXT_LENGTH)}…` : text;
 }

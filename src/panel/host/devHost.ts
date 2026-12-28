@@ -67,6 +67,54 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
       },
     };
   },
+  /** `origin/hotfix/mask-tokens` has two commits of someone else. */
+  "push-diverged": diverged,
+  /** The same, and someone pushes once more during the first review. */
+  "push-lease-stale": () => {
+    const handlers = diverged();
+    let isFirst = true;
+    return {
+      ...handlers,
+      "branch.forcePush"(input) {
+        if (!isFirst) return handlers["branch.forcePush"](input);
+        isFirst = false;
+        return fail({
+          code: "lease_stale",
+          message: `${input.name} has changed on ${input.remote} since you checked it.`,
+        })();
+      },
+    };
+  },
+  /** The remote has two more commits, and the local branch none of its own. */
+  "push-behind": () => ({
+    ...diverged(),
+    "branch.reviewForcePush": async () => ok({ kind: "behind", ahead: { total: 2 } }),
+  }),
+  /** A clone that has only the newest commits. */
+  "push-shallow": () => {
+    const handlers = diverged();
+    return {
+      ...handlers,
+      async "branch.reviewForcePush"(input) {
+        const review = await handlers["branch.reviewForcePush"](input);
+        if (!review.ok || review.value.kind !== "read") return review;
+        return ok({ ...review.value, lost: { ...review.value.lost, isPartial: true } });
+      },
+    };
+  },
+  "push-protected": () => ({
+    ...serve(ordersApi()),
+    "ref.push": fail({
+      code: "push_rejected_remote",
+      message: "origin did not accept the push.",
+      detail:
+        "remote: error: GH006: Protected branch update failed for refs/heads/main.\nremote: Changes must be made through a pull request.",
+    }),
+  }),
+  "two-remotes": () => {
+    const orders = ordersApi();
+    return serve({ ...orders, state: { ...orders.state, remotes: ["fork", "origin"] } });
+  },
   loading: () => ({ ...serve(remoteOrdersApi()), "repo.state": () => new Promise(() => undefined) }),
   remote: () => serve(remoteOrdersApi()),
   /** The search never gets past its first part. */
@@ -134,6 +182,21 @@ function serve(initial: DevRepository): Handlers {
     "remote.fetch": async ({ remote }) =>
       ok({ remoteTags: ok(remote === "origin" ? { ...remoteTags } : { tags: [], truncated: false }) }),
     ...refAnswers(repository, remoteTags),
+  };
+}
+
+function diverged(): Handlers {
+  const handlers = serve(ordersApi());
+  return {
+    ...handlers,
+    async "ref.push"(input) {
+      if (input.name !== "hotfix/mask-tokens") return handlers["ref.push"](input);
+      return fail({
+        code: "push_rejected_non_ff",
+        message: "origin has commits that hotfix/mask-tokens does not have.",
+        detail: "! refs/heads/hotfix/mask-tokens:refs/heads/hotfix/mask-tokens [rejected] (non-fast-forward)",
+      })();
+    },
   };
 }
 

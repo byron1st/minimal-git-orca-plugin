@@ -16,9 +16,14 @@ const TAG_NOTES: Record<TagStatus, string | undefined> = {
 };
 
 /** The remote that tags are compared with: the one of the current branch, else `origin`, else the first. */
-export function defaultRemote({ head, branches, remotes }: RepoState): string | null {
-  const current = head.kind === "branch" ? branches.find(({ name }) => name === head.name) : undefined;
-  const preferred = [current?.upstream?.remote, "origin"].find((name) => name !== undefined && remotes.includes(name));
+export function defaultRemote(state: RepoState): string | null {
+  return remoteOfBranch(state, state.head.kind === "branch" ? state.head.name : null);
+}
+
+/** The remote that a push of this branch goes to unless the user picks another: that of its upstream, else as above. */
+export function remoteOfBranch({ branches, remotes }: RepoState, branch: string | null): string | null {
+  const upstream = branches.find(({ name }) => name === branch)?.upstream;
+  const preferred = [upstream?.remote, "origin"].find((name) => name !== undefined && remotes.includes(name));
   return preferred ?? remotes[0] ?? null;
 }
 

@@ -23,11 +23,28 @@ type Props = {
   /** Whether the label stands for a branch or a tag, and not for a detached HEAD. */
   hasMenu(label: Label): boolean;
   onMenu(at: Point, label: Label): void;
+  /** Whether to offer a push next to the label. */
+  canPush(label: Label): boolean;
+  onPush(label: Label): void;
   onClose(): void;
 };
 
 export default function CommitDetail(props: Props) {
-  const { host, workspaceId, hash, commit, labels, remote, onSelect, onCreate, hasMenu, onMenu, onClose } = props;
+  const {
+    host,
+    workspaceId,
+    hash,
+    commit,
+    labels,
+    remote,
+    onSelect,
+    onCreate,
+    hasMenu,
+    onMenu,
+    canPush,
+    onPush,
+    onClose,
+  } = props;
   const { result, retry } = useCommit(host, workspaceId, hash);
   const section = useRef<HTMLElement>(null);
   const details = result?.ok ? result.value : null;
@@ -58,6 +75,17 @@ export default function CommitDetail(props: Props) {
               <li key={index}>
                 <RefLabel label={label.status ? { ...label, note: undefined } : label} />
                 <span className="ellipsis">{describeRef(label, remote)}</span>
+                {canPush(label) && (
+                  <button
+                    type="button"
+                    className="button button-outline"
+                    aria-label={`Push ${label.name}`}
+                    onClick={() => onPush(label)}
+                  >
+                    <Icon name="upload" size={14} />
+                    Push
+                  </button>
+                )}
                 {hasMenu(label) && (
                   <button
                     type="button"

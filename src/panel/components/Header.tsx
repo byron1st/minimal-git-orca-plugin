@@ -20,18 +20,26 @@ export function RepoBar({ repo, children }: { repo: Pick<RepoInfo, "name" | "hos
   );
 }
 
-/** Where HEAD is, and how that differs from the remote. */
-export function BranchBar({ state }: { state: RepoState }) {
+/** Where HEAD is, and how that differs from the remote. `onPush` is for the current branch. */
+export function BranchBar({ state, onPush }: { state: RepoState; onPush(): void }) {
   const { title, summary } = describeHead(state);
   return (
     <div className="branch-bar">
-      <div className="branch-name">
-        <Icon name="branch" size={14} />
-        <span className="ellipsis" title={title}>
-          {title}
-        </span>
+      <div className="branch-text">
+        <div className="branch-name">
+          <Icon name="branch" size={14} />
+          <span className="ellipsis" title={title}>
+            {title}
+          </span>
+        </div>
+        <div className="branch-summary ellipsis">{summary}</div>
       </div>
-      <div className="branch-summary ellipsis">{summary}</div>
+      {state.head.kind === "branch" && (
+        <button type="button" className="button button-primary" onClick={onPush}>
+          <Icon name="upload" size={14} />
+          Push
+        </button>
+      )}
     </div>
   );
 }

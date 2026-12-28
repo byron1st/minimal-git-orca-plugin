@@ -1,8 +1,8 @@
-import { MAX_LOST_COMMITS, type AppError, type Done, type LostCommits, type LostInput } from "../../protocol";
+import type { AppError, Done, LostCommits, LostInput } from "../../protocol";
 import { AppFailure } from "../errors";
 import { changeRepo, writeGit, type Limits } from "./change";
 import { requireDeletable } from "./deleteRef";
-import { shorten } from "./log";
+import { readCommitList } from "./log";
 import { orNameTaken, requireNewName, requireValidName } from "./refName";
 import { readGit, type Repo } from "./repo";
 
@@ -83,31 +83,9 @@ export async function readLostCommits(
     ...going.filter((ref) => ref.startsWith(prefix)).map((ref) => `--exclude=${ref.slice(prefix.length)}`),
     option,
   ]);
-  const range = [
-    ...(local ? [local.objectId] : []),
-    ...(remoteBranch ? [remoteBranch.commit] : []),
-    "--not",
-    ...staying,
-    "--",
-  ];
-  const format = ["%H", "%s", "%an"];
-  const [log, total] = await Promise.all([
-    readGit(
-      repo,
-      [
-        ...["log", "-z", "--date-order", `--format=${format.join("%x00")}`, "--encoding=UTF-8", "--no-show-signature"],
-        `--max-count=${MAX_LOST_COMMITS}`,
-        ...range,
-      ],
-      { signal },
-    ),
-    readGit(repo, ["rev-list", "--count", ...range], { signal }),
-  ]);
-  const fields = log.split("\0");
-  const commits: LostCommits["commits"] = [];
-  for (let index = 0; index + format.length <= fields.length; index += format.length) {
-    const [hash, subject, author] = fields.slice(index, index + format.length);
-    commits.push({ hash, subject: shorten(subject), author: shorten(author) });
-  }
-  return { commits, total: Number(total) };
+  return readCommitList(
+    repo,
+    [...(local ? [local.objectId] : []), ...(remoteBranch ? [remoteBranch.commit] : []), "--not", ...staying],
+    signal,
+  );
 }

@@ -1,5 +1,5 @@
 import type { RemoteBranch, RepoState, Tag, Upstream } from "../../protocol";
-import { defaultRemote, type Label } from "./labels";
+import { defaultRemote, remoteOfBranch, type Label } from "./labels";
 
 /** The branch or tag of a label, as it was when its menu was opened. */
 export type RefTarget =
@@ -7,10 +7,15 @@ export type RefTarget =
   | ({ kind: "remoteBranch" } & RemoteBranch)
   | ({ kind: "tag" } & Pick<Tag, "name" | "objectId">);
 
+/** What can be pushed. */
+export type PushTarget = Exclude<RefTarget, { kind: "remoteBranch" }>;
+
 /** What a dialog is about to do. */
 export type Action =
   | { kind: "createBranch" | "createTag"; commit: string }
   | { kind: "rename"; name: string }
+  /** `retry` is for a new tag that is not pushed yet although the user asked for that. */
+  | { kind: "push"; target: PushTarget; retry?: { remote: string } }
   | { kind: "delete"; target: RefTarget };
 
 /** null for the label of a detached HEAD, which stands for no ref. */
@@ -42,6 +47,24 @@ export function targetOf(label: Label, commit: string, state: RepoState): RefTar
 
 export function nameOf(target: RefTarget): string {
   return target.kind === "remoteBranch" ? `${target.remote}/${target.branch}` : target.name;
+}
+
+/** The remote that a push goes to unless the user picks another one; null when there is none. */
+export function pushRemoteOf(target: PushTarget, state: RepoState): string | null {
+  return target.kind === "branch" ? remoteOfBranch(state, target.name) : defaultRemote(state);
+}
+
+/** Whether the remote is known to lack something of what the label stands for. The menus offer a push in any case. */
+export function isUnpushed({ kind, name, status }: Label, state: RepoState): boolean {
+  if (kind === "tag") return status === "local";
+  if (kind === "remote" || kind === "missingWorktree" || state.remotes.length === 0) return false;
+  const branch = state.branches.find((each) => each.name === name);
+  if (!branch) return false;
+  const remote = remoteOfBranch(state, name);
+  const there = state.remoteBranches.find((each) => each.remote === remote && each.branch === name);
+  if (there?.commit === branch.commit) return false;
+  const { upstream } = branch;
+  return !upstream || upstream.gone || upstream.branch !== name || upstream.ahead > 0;
 }
 
 /** The same branch or tag as it is in `state`; null when that has none. */

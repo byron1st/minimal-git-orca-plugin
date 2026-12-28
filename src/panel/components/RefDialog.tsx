@@ -7,7 +7,8 @@ import { withTag, type ToastMessage } from "../state/refresh";
 import { findAgain, isListCut, liveUpstream, nameOf, remoteBranchOf, remoteOf, type Action } from "../state/targets";
 import { CreateDialog, RenameDialog } from "./CreateDialog";
 import { DeleteBranchDialog, DeleteRemoteBranchDialog, DeleteTagDialog } from "./DeleteDialog";
-import Dialog from "./Dialog";
+import ProblemDialog from "./ProblemDialog";
+import PushDialog from "./PushDialog";
 
 type Props = {
   host: PanelHost;
@@ -67,41 +68,44 @@ export default function RefDialog(props: Props) {
     work.restart();
   }
 
-  if (work.problem) {
-    const { title, text, detail, next } = work.problem;
-    const isBusy = work.busy !== null;
+  if (action.kind === "push") {
     return (
-      <Dialog
-        key="problem"
-        title={title}
-        closeLabel={next === "review" ? "Cancel" : "Close"}
+      <PushDialog
+        {...common}
+        state={state}
+        target={action.target}
+        retry={action.retry}
+        onChanged={onChanged}
+        onRefresh={onRefresh}
+        onRemoteTags={onRemoteTags}
+      />
+    );
+  }
+
+  if (work.problem) {
+    return (
+      <ProblemDialog
+        problem={work.problem}
+        busy={work.busy !== null}
+        onNext={(next) => {
+          switch (next) {
+            case "review":
+              return void review();
+            case "refresh":
+              onClose();
+              return onRefresh();
+            case "push":
+            case "review force push":
+              // Only the dialog of a push offers these.
+              return;
+            default: {
+              const _exhaustive: never = next;
+              return _exhaustive;
+            }
+          }
+        }}
         onClose={onClose}
-        buttons={
-          next && (
-            <button
-              type="button"
-              className="button button-primary"
-              aria-disabled={isBusy}
-              onClick={() => {
-                if (isBusy) return;
-                if (next === "review") return void review();
-                onClose();
-                onRefresh();
-              }}
-            >
-              {next === "refresh" ? "Refresh" : isBusy ? "Reading…" : "Review again"}
-            </button>
-          )
-        }
-      >
-        <p>{text}</p>
-        {detail && (
-          <details className="git-output" open={next !== "review"}>
-            <summary>Git output</summary>
-            <pre>{detail}</pre>
-          </details>
-        )}
-      </Dialog>
+      />
     );
   }
 
@@ -115,6 +119,8 @@ export default function RefDialog(props: Props) {
           kind={action.kind === "createTag" ? "tag" : "branch"}
           commit={action.commit}
           subject={subjectOf(action.commit)}
+          onRemoteTags={onRemoteTags}
+          onNotPushed={(target, remote) => setSeen({ ...seen, action: { kind: "push", target, retry: { remote } } })}
         />
       );
     case "rename": {

@@ -40,8 +40,8 @@ const OPERATION_FILES = [
   "BISECT_START",
 ];
 
-/** The path of a worktree that has the branch checked out, or will have it when a rebase or a bisect ends. */
-export async function findCheckout(repo: Repo, branch: string, signal?: AbortSignal): Promise<string | null> {
+/** The branches that a worktree has checked out, or will have when a rebase or a bisect ends, with its path. */
+export async function listCheckouts(repo: Repo, signal?: AbortSignal): Promise<{ branch: string; path: string }[]> {
   const files = [...OPERATION_FILES, "gitdir"].flatMap((file) => [file, `:(glob)worktrees/*/${file}`]);
   const [worktrees, notes] = await Promise.all([
     listWorktrees(repo, signal),
@@ -57,20 +57,28 @@ export async function findCheckout(repo: Repo, branch: string, signal?: AbortSig
       ({ exitCode }) => exitCode === 1,
     ),
   ]);
-  const checkout = worktrees.find((worktree) => worktree.branch === branch);
-  if (checkout) return checkout.path;
-
   const lines = notes
     .split("\n")
     .filter(Boolean)
     .map((line) => line.split("\0", 2));
-  // `BISECT_START` has the short name.
-  const note = lines.find(
-    ([file, text]) => !file.endsWith("gitdir") && (text === `refs/heads/${branch}` || text === branch),
-  );
-  if (!note) return null;
-  const folder = /^worktrees\/[^/]+/.exec(note[0])?.[0];
-  if (folder === undefined) return repo.gitDir === repo.commonDir ? repo.cwd : dirname(repo.commonDir);
-  const [, gitFile = folder] = lines.find(([file]) => file === `${folder}/gitdir`) ?? [];
-  return dirname(resolve(repo.commonDir, folder, gitFile));
+  const pathOf = (file: string) => {
+    const folder = /^worktrees\/[^/]+/.exec(file)?.[0];
+    if (folder === undefined) return repo.gitDir === repo.commonDir ? repo.cwd : dirname(repo.commonDir);
+    const [, gitFile = folder] = lines.find(([other]) => other === `${folder}/gitdir`) ?? [];
+    return dirname(resolve(repo.commonDir, folder, gitFile));
+  };
+  return [
+    ...worktrees.flatMap(({ branch, path }) => (branch === null ? [] : { branch, path })),
+    ...lines.flatMap(([file, text]) => {
+      if (file.endsWith("gitdir")) return [];
+      if (text.startsWith("refs/heads/")) return { branch: text.slice("refs/heads/".length), path: pathOf(file) };
+      // This one has the short name.
+      return file.endsWith("BISECT_START") ? { branch: text, path: pathOf(file) } : [];
+    }),
+  ];
+}
+
+/** The path of a worktree that has the branch checked out, or will have it when a rebase or a bisect ends. */
+export async function findCheckout(repo: Repo, branch: string, signal?: AbortSignal): Promise<string | null> {
+  return (await listCheckouts(repo, signal)).find((checkout) => checkout.branch === branch)?.path ?? null;
 }

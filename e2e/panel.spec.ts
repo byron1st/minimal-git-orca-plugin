@@ -336,3 +336,54 @@ test("a branch is renamed, and then deleted from the remote and here", async ({ 
   await expect(page.getByTitle("Local branch: develop")).toBeHidden();
   await expect(page.getByTitle("Remote branch: origin/develop")).toBeHidden();
 });
+
+test("a branch that is not checked out is pushed from its menu, and the current one from the top", async ({ page }) => {
+  await page.goto("/");
+  await rightClick(page, "Local branch: hotfix/mask-tokens");
+  await page.getByRole("menuitem", { name: "Push to origin" }).click();
+  await expect(page.getByText("Pushed hotfix/mask-tokens to origin")).toBeVisible();
+  await expect(row(page, "Mask tokens in request logs")).not.toContainText("↑1");
+  await button(page, "Push").click();
+  await expect(page.getByText("Pushed feature/webhook-retry to origin")).toBeVisible();
+  await expect(page.getByText("Up to date with origin")).toBeVisible();
+});
+
+test("a force push needs a review, and another one after someone else has pushed", async ({ page }) => {
+  await page.goto("/?scenario=push-lease-stale");
+  await rightClick(page, "Local branch: hotfix/mask-tokens");
+  await page.getByRole("menuitem", { name: "Push to origin" }).click();
+  const review = page.getByRole("dialog", { name: "Replace the remote branch with yours?" });
+  // The second click of a double click must not confirm what the first one brings up.
+  await expect(button(page, "Review force push…")).toBeVisible();
+  await page.waitForTimeout(600);
+  await button(page, "Review force push…").dblclick({ delay: 40 });
+  await expect(review).toContainText("2 commits to remove from origin");
+  await button(page, "Replace 2 commits").click();
+  await page.waitForTimeout(300);
+  await expect(review).toBeVisible();
+  await confirm(page, "Replace 2 commits");
+  await expect(page.getByRole("dialog", { name: "origin changed while you were reviewing" })).toBeVisible();
+  await confirm(page, "Review again");
+  await expect(review).toBeVisible();
+  await confirm(page, "Replace 2 commits");
+  await expect(page.getByText("Pushed hotfix/mask-tokens to origin")).toBeVisible();
+});
+
+test("a new tag is made and pushed to the chosen remote", async ({ page }) => {
+  await page.goto("/?scenario=two-remotes");
+  await row(page, "Page orders by cursor").click();
+  await button(page, "Tag…").click();
+  await page.getByLabel("Name").fill("v3");
+  await page.getByLabel("Remote to push to").selectOption("fork");
+  await button(page, "Create and push").click();
+  await expect(page.getByText("Pushed v3 to fork")).toBeVisible();
+});
+
+test("a push that the server refuses shows its message and offers no force push", async ({ page }) => {
+  await page.goto("/?scenario=push-protected");
+  await rightClick(page, "Local branch: hotfix/mask-tokens");
+  await page.getByRole("menuitem", { name: "Push to origin" }).click();
+  const dialog = page.getByRole("dialog", { name: "origin did not accept the push to hotfix/mask-tokens" });
+  await expect(dialog.getByText(/GH006: Protected branch update failed/)).toBeVisible();
+  await expect(dialog.getByRole("button")).toHaveText(["Close"]);
+});

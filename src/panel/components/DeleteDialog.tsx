@@ -3,6 +3,7 @@ import type { DeleteInput, LostCommits, LostInput, RefAt, RemoteBranch, RepoStat
 import type { PanelHost } from "../host/types";
 import { describeFailure, type DialogWork, type Problem } from "../state/dialogWork";
 import { liveUpstream, remoteBranchOf } from "../state/targets";
+import CommitList, { capitalize, countCommits } from "./CommitList";
 import Dialog, { CommitChip } from "./Dialog";
 
 type Scope = "here" | "remote" | "both";
@@ -175,7 +176,7 @@ export function DeleteBranchDialog(props: BranchProps) {
     return (
       <Dialog
         key="lost"
-        title={`${countCommits(lost.total)} ${isOne ? "is" : "are"} only on this branch`}
+        title={`${capitalize(countCommits(lost))} ${isOne ? "is" : "are"} only on this branch`}
         locked={work.busy === "changing"}
         buttons={
           <DeleteButton
@@ -190,7 +191,7 @@ export function DeleteBranchDialog(props: BranchProps) {
           No other branch, remote branch or tag contains {isOne ? "it" : "them"}. Deleting {name} leaves{" "}
           {isOne ? "it" : "them"} without a name.
         </p>
-        <LostList name={name} lost={lost} />
+        <CommitList title={`Only on ${name}`} list={lost} />
       </Dialog>
     );
   }
@@ -302,38 +303,13 @@ export function DeleteRemoteBranchDialog(props: RemoteBranchProps) {
       <p className="dialog-note">Stops if someone has pushed since this commit.</p>
       {lost && lost.total > 0 && (
         <>
-          <p>This leaves {countCommits(lost.total)} without a name.</p>
-          <LostList name={local ? branch : `${remote}/${branch}`} lost={lost} />
+          <p>This leaves {countCommits(lost)} without a name.</p>
+          <CommitList title={`Only on ${local ? "" : `${remote}/`}${branch}`} list={lost} />
         </>
       )}
     </Dialog>
   );
 }
-
-function LostList({ name, lost: { commits, total } }: { name: string; lost: LostCommits }) {
-  return (
-    <div className="commit-list">
-      <h3 className="ellipsis">Only on {name}</h3>
-      {/* It can scroll, so the keyboard has to reach it. */}
-      <ul tabIndex={0} aria-label={`Commits only on ${name}`}>
-        {commits.map(({ hash, subject, author }) => (
-          <li key={hash}>
-            <span className="mono">{hash.slice(0, 7)}</span>
-            <span className="commit-list-subject ellipsis" title={subject}>
-              {subject}
-            </span>
-            <span className="muted ellipsis">{author}</span>
-          </li>
-        ))}
-        {total > commits.length && (
-          <li className="muted">and {(total - commits.length).toLocaleString("en-US")} more</li>
-        )}
-      </ul>
-    </div>
-  );
-}
-
-const countCommits = (count: number) => (count === 1 ? "1 commit" : `${count.toLocaleString("en-US")} commits`);
 
 type TagProps = Common & {
   tag: RefAt;

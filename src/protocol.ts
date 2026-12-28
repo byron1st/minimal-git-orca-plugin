@@ -230,13 +230,35 @@ export const MAX_LOST_COMMITS = 100;
 /** The branches that would go. At least one of the two is there. */
 export type LostInput = WorkspaceInput & { local: RefAt | null; remoteBranch: RemoteBranch | null };
 
-/** The commits that no branch, remote branch or tag reaches once these branches are deleted. */
+/** Commits that no branch, remote branch or tag reaches after a deletion, or that a remote branch loses. */
 export type LostCommits = {
   /** Newest first. */
   commits: Pick<Commit, "hash" | "subject" | "author">[];
   /** Of all, not only those in `commits`. */
   total: number;
+  /** The list can be wrong, because this repository is shallow: it does not have all of the history. */
+  isPartial?: true;
 };
+
+/** A push of one local branch or tag to the ref of the same name. `objectId` is where the user saw it. */
+export type PushInput = WorkspaceInput & RefAt & { remote: string };
+
+export type Pushed =
+  /** `hasNewUpstream`: the branch followed another one, and now follows the one that it was pushed to. */
+  | ({ kind: "pushed"; hasNewUpstream?: true } & Done)
+  /** The remote had it already. */
+  | { kind: "upToDate" }
+  /** The local branch or tag is no longer where the user saw it. Nothing was pushed. */
+  | { kind: "moved" };
+
+export type ForcePushReview =
+  /** `lost` are the commits of the remote branch, which is at `commit`, that the local one does not have. */
+  | { kind: "read"; commit: string; lost: LostCommits }
+  /** The remote branch has all commits of the local one, and these besides. */
+  | { kind: "behind"; ahead: Pick<LostCommits, "total" | "isPartial"> }
+  /** The remote has no such branch now, so nothing has to be replaced. */
+  | { kind: "notOnRemote" }
+  | { kind: "moved" };
 
 /** What came of the second half of `remote.fetch`, when the fetch itself has worked. */
 export type FetchedRemote = { remoteTags: Result<RemoteTags> };
@@ -260,8 +282,17 @@ declare module "orca" {
     "branch.create": { input: WorkspaceInput & { name: string; commit: string }; output: Result<null> };
     "branch.rename": { input: WorkspaceInput & { name: string; newName: string }; output: Result<Done> };
     "branch.lost": { input: LostInput; output: Result<LostCommits> };
-    /** With a blank `message` the tag is lightweight, otherwise annotated. */
-    "tag.create": { input: WorkspaceInput & { name: string; commit: string; message: string }; output: Result<null> };
+    /** Compares the remote branch with the local one, and changes no ref. */
+    "branch.reviewForcePush": { input: PushInput; output: Result<ForcePushReview> };
+    /** Replaces the remote branch of the same name only if that still is at `lease`, the commit that was reviewed. */
+    "branch.forcePush": { input: PushInput & { lease: string }; output: Result<Pushed> };
+    /** With a blank `message` the tag is lightweight, otherwise annotated. `objectId` is that of the new tag. */
+    "tag.create": {
+      input: WorkspaceInput & { name: string; commit: string; message: string };
+      output: Result<{ objectId: string }>;
+    };
+    /** Never overwrites anything on the remote. */
+    "ref.push": { input: PushInput & { kind: "branch" | "tag" }; output: Result<Pushed> };
     "ref.delete": { input: DeleteInput; output: Result<Deletion> };
   }
 }
