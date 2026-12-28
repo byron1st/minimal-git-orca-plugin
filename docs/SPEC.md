@@ -62,7 +62,7 @@ Orca 오른쪽 사이드바에 커밋 그래프를 보여주고, 그 위에서 �
 - **배포 단위:** Git 레포 하나 = 플러그인 하나. 설치할 때 빌드하지 않으므로 `dist/`를 커밋한다. 설치 키는 `byron1st.minimal-git`이다.
 - **패널:** `contributes.panels` 하나(`id: "graph"`, `icon: "branch"`, `ui: "html"`, `entry: "dist/panel/index.html"`). `whenHidden`은 기본값 `close`라서, 숨기면 페이지가 닫히고 주기적 확인도 멈춘다.
 - **워커:** `main: "dist/worker/main.mjs"`. 원격 레포를 볼 때도 항상 이 Mac에서 돈다. 놀고 있으면 Orca가 멈췄다가 다음 요청에 다시 켜므로, 메모리 상태가 사라져도 문제없어야 한다.
-- **통신:** 패널은 `orca.plugin.request(name, input)`으로 워커를 부른다. 이름과 타입은 `src/protocol.ts`에 한 번만 선언한다. 응답은 1 MiB, 요청 시간은 최대 120초가 한도다.
+- **통신:** 패널은 `orca.plugin.request(name, input)`으로 워커를 부른다. 이름과 타입은 `src/protocol.ts`에 한 번만 선언한다. 응답은 1 MiB, 요청 시간은 최대 120초가 한도다. 한도를 넘을 목록은 잘라서 보내고 잘렸다고 표시한다.
 - **capability:** `workspace:read`(작업 공간 조회), `workspace:write`(작업 공간 이동, 파일 열기), `settings:own`(보기 설정 저장).
 
 **작업 공간 → 실행 위치 결정**
@@ -80,15 +80,16 @@ Orca 오른쪽 사이드바에 커밋 그래프를 보여주고, 그 위에서 �
 
 **SSH 실행**
 
-- `ssh -o BatchMode=yes -o ConnectTimeout=15 -o ControlMaster=auto -o ControlPersist=300 -o ControlPath=<짧은 경로>/%C <host> <명령>`. 호스트마다 연결 하나를 재사용한다.
-- 비밀번호나 호스트 키 확인을 물어야 하는 서버는 지원하지 않는다. 실패하면 원인과 터미널에서 확인할 명령을 보여준다.
-- 원격 명령은 인자마다 POSIX 셸 quoting을 거친다. 원격 서버에는 아무것도 설치하지 않는다.
+- `ssh -o BatchMode=yes -o ConnectTimeout=15 -o ControlMaster=auto -o ControlPersist=300 -o ControlPath=<짧은 경로>/%C <host> <명령>`. 호스트마다 연결 하나를 재사용한다. 연결은 별도의 `ssh … true`가 먼저 열고, 명령은 `ControlMaster=no`로 그 연결을 쓴다. 끊긴 연결을 알아채도록 `ServerAliveInterval=15`, `ServerAliveCountMax=4`를 주고, 사용자 SSH 설정의 포트 포워딩, `RemoteCommand`, TTY 요청은 끈다. 응답이 없으면 다음 명령이 새 연결을 쓰도록 `ssh -O stop`을 부른다.
+- 비밀번호나 호스트 키 확인을 물어야 하는 서버는 지원하지 않는다. 실패하면 원인과 터미널에서 확인할 명령(`ssh -o BatchMode=yes <host> true`)을 보여준다.
+- 원격 명령은 인자마다 POSIX 셸 quoting을 거친다. 원격 서버에는 아무것도 설치하지 않는다. Git 출력 앞에 표시 문자열을 찍어 로그인 셸이 출력한 글과 구분한다.
 
 **Git 실행 공통**
 
-- 셸을 거치지 않고 인자 배열로 실행한다. 환경 변수는 `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`, 읽기 명령에는 `GIT_OPTIONAL_LOCKS=0`을 더한다.
-- 쓰기 작업은 레포(공용 `.git` 폴더) 하나당 한 번에 하나만 실행한다. 읽기는 동시에 해도 된다.
-- 제한 시간: 읽기 30초, fetch·push 110초.
+- 셸을 거치지 않고 인자 배열로 실행한다. 환경 변수는 `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`, 읽기 명령에는 `GIT_OPTIONAL_LOCKS=0`을 더한다. 로그인 창이 뜨지 않도록 `GIT_ASKPASS`, `SSH_ASKPASS_REQUIRE`, `GCM_INTERACTIVE`도 끈다. 읽기와 로컬 쓰기에는 `GIT_NO_LAZY_FETCH=1`을 더해 partial clone이 몰래 remote에 접속하지 않게 한다.
+- 쓰기 작업은 레포(공용 `.git` 폴더) 하나당 한 번에 하나만 실행한다. 차례를 너무 오래 기다리면 `repo_locked`로 답한다. 읽기는 동시에 해도 된다.
+- 제한 시간: 읽기 30초, fetch·push와 로컬 쓰기는 차례를 기다린 시간까지 합쳐 110초. 작업 파일을 바꾸는 명령은 도중에 끊지 않는다. 110초가 지나면 "결과를 아직 모른다"고 답하고 Git은 끝까지 돌게 둔다.
+- 시간 초과나 끊긴 연결로 쓰기의 끝을 보지 못하면 실패나 취소로 알리지 않고, 결과를 모른다(`unsettled`)고 알린다.
 - 쓰기 작업이 끝나면 성공이든 실패든 상태를 다시 읽어 화면을 맞춘다.
 
 ### Code / Module
@@ -101,10 +102,10 @@ src/
   protocol.ts             # 패널 ↔ 워커 요청·응답 타입 (유일한 계약)
   worker/
     main.ts               # activate(orca): 요청 핸들러 등록만 한다
-    workspaces.ts         # 포커스된 작업 공간 → RepoTarget { host, path }
+    workspaces.ts         # 포커스된 작업 공간 → Repo(Runner, 폴더, 공용 .git 폴더)
     orcaCli.ts            # orca CLI 찾기와 JSON 호출
     exec/                 # Runner 인터페이스, local.ts(spawn), ssh.ts(연결 재사용·quoting)
-    git/                  # 기능별 Git 명령과 출력 파서: log, refs, branch, tag, remote, worktree, config, status
+    git/                  # 기능별 Git 명령과 출력 파서: log, refs, branch, tag, push, switch, update, remote, worktree, config 등
     errors.ts             # Git·SSH 실패 → AppError 코드
   graph/
     layout.ts             # 커밋 목록 → 레인·선 좌표 (순수 함수)
@@ -120,7 +121,7 @@ src/
 ## Conventions
 
 - TypeScript `strict`, `any` 금지(테스트 포함). 모르는 값은 `unknown`으로 받아 좁힌다.
-- Error handling: 예외를 삼키지 않는다. 워커는 예상한 실패를 던지지 않고 아래 형태의 정상 응답으로 돌려준다. Orca는 던진 오류의 `code`가 자기 코드가 아니면 `action_failed`로 바꾸고 `detail`도 전달하지 않기 때문이다. 성공은 `{ "ok": true, "value": … }`이다. 패널은 `message`를 토스트나 확인 창에 보여주며 Git 원문은 펼쳐 볼 수 있게 한다. 모르는 실패는 `git_failed`로 다룬다.
+- Error handling: 예외를 삼키지 않는다. 워커는 예상한 실패를 던지지 않고 아래 형태의 정상 응답으로 돌려준다. Orca는 던진 오류의 `code`가 자기 코드가 아니면 `action_failed`로 바꾸고 `detail`도 전달하지 않기 때문이다. 성공은 `{ "ok": true, "value": … }`이다. 패널은 `message`를 토스트나 확인 창에 보여주며 Git 원문은 펼쳐 볼 수 있게 한다. 모르는 실패는 `git_failed`로 다룬다. 패널의 버그로만 생기는 잘못된 입력은 `invalid_params`로 던진다.
 
   ```json
   {
@@ -133,14 +134,16 @@ src/
   }
   ```
 
+  작업은 됐지만 일부가 남았으면 성공에 같은 형태의 `warning`을 붙인다. 결과를 모르는 실패에는 `unsettled: true`가 있다. 사용자가 본 뒤로 대상이 바뀐 경우(`moved`), 기록이 갈라진 경우(`diverged`)처럼 다음 행동을 고를 수 있는 것은 오류가 아니라 결과로 돌려준다.
+
 - 오류 코드: `not_a_repo`, `git_missing`, `host_unreachable`, `host_unsupported`, `auth_failed`, `timeout`, `invalid_name`, `ref_exists`, `ref_checked_out`, `dirty_conflict`, `push_rejected_non_ff`, `push_rejected_remote`, `lease_stale`, `tag_exists_remote`, `repo_locked`, `git_failed`
 - Logging: 워커는 `orca.log`, 패널은 `console.error`. `orca plugin logs byron1st.minimal-git`(개발용으로 불러왔을 때는 `local.minimal-git`)으로 본다. 로깅 라이브러리는 쓰지 않는다.
-- 비밀 정보: remote URL에 든 사용자 정보(`https://user:token@…`)는 화면, 로그, 오류 메시지에서 항상 `***`로 가린다.
+- 비밀 정보: remote URL에 든 사용자 정보(`https://user:token@…`)는 화면, 로그, 오류 메시지에서 항상 `***`로 가린다. 사용자 이름만 있는 URL(`ssh://git@…`)도 가리고, `git@host:path` 형식은 그대로 보인다.
 - ref 이름: 사용자가 넣은 이름은 `git check-ref-format`으로 검사한다. Git에 넘길 때는 `refs/heads/…`, `refs/tags/…` 전체 이름을 쓰고, 짧은 이름을 받는 명령에는 `--`를 붙이거나 `-`로 시작하는 이름을 거부한다.
-- Git 출력은 `--porcelain`, `--format`, `-z`처럼 기계가 읽는 형식으로만 해석한다. 사람용 문구는 판단 근거로 쓰지 않는다. 형식이 없는 실패(`git switch`, `git fetch`)만 예외이고, 이때는 `LC_ALL=C`를 전제로 한다.
+- Git 출력은 `--porcelain`, `--format`, `-z`처럼 기계가 읽는 형식으로만 해석한다. 사람용 문구는 판단 근거로 쓰지 않는다. 형식이 없는 실패와 경고(`git switch`, `git merge`, `git fetch`, `git push`, `git branch`, `git tag`, `git config`, `git remote`, `ssh` 등)만 예외이고, 이때는 `LC_ALL=C`를 전제로 한다. 가능하면 문구 대신 명령이 끝난 뒤의 상태를 읽어 판단한다.
 - Auth: 자격 증명을 묻거나 저장하지 않는다.
 - 화면 문구는 영어, SPEC은 한국어, 코드와 `AGENTS.md`는 영어로 쓴다.
-- 색과 글꼴은 `--orca-*` 변수만 쓴다. 그래프 레인 색만 라이트·다크 팔레트를 따로 둔다.
+- 색과 글꼴은 `--orca-*` 변수만 쓴다. 그래프 레인 색과 경고색만 라이트·다크 값을 따로 둔다. Orca에 해당 변수가 없기 때문이다.
 - 파일 이름: 컴포넌트는 `PascalCase.tsx`, 나머지는 `camelCase.ts`. 테스트는 소스 옆에 `*.test.ts(x)`로 둔다.
 - 소스를 바꾸면 같은 커밋에 `pnpm build` 결과를 넣는다.
 
@@ -160,7 +163,7 @@ src/
   - 작업 공간이 없거나 Git 레포가 아님: 안내 문구만 보인다.
   - 커밋이 하나도 없는 레포: 빈 상태를 보이고 설정 화면은 쓸 수 있다.
   - 서버에 접속할 수 없음: 원인, 확인할 명령, 다시 시도 버튼을 보인다.
-  - 서버에 `git`이 없거나 버전이 낮음: 필요한 버전을 알려준다.
+  - 서버에 `git`이 없거나 버전이 낮음: 필요한 버전을 알려준다. 버전은 레포를 열 때만 확인한다.
 
 ### FR-2: 커밋 그래프와 갱신
 
@@ -170,16 +173,16 @@ src/
 - Output: 커밋 행(그래프 레인, 이름표, 제목, 작성자, 상대 시간)
 - Business rules:
   - 로컬 브랜치, 원격 브랜치, tag, 각 worktree의 HEAD에서 닿는 커밋을 모두 보인다. stash는 보이지 않는다.
-  - 최근 커밋부터 300개씩 불러오고, 스크롤이 끝에 가까워지면 이어서 불러온다. 화면에 보이는 행만 그린다.
-  - 이름표는 현재 브랜치, 로컬 브랜치, 원격 브랜치, tag를 모양으로 구분한다. 로컬 브랜치에는 연결된 원격 브랜치보다 앞선 수와 뒤처진 수를 보인다.
+  - 최근 커밋부터 300개씩 불러오고, 스크롤이 끝에 가까워지면 이어서 불러온다. 아직 불러오지 않은 커밋으로 이동할 때는 1,000개씩 불러온다. 화면에 보이는 행만 그린다.
+  - 이름표는 현재 브랜치, 로컬 브랜치, 원격 브랜치, tag를 모양으로 구분한다. 로컬 브랜치에는 연결된 원격 브랜치보다 앞선 수와 뒤처진 수를 보인다. 폭이 모자라면 첫 이름표와 나머지 개수(`+N`)만 보인다.
   - 원격 브랜치와 tag 이름표는 각각 숨길 수 있다. 숨긴 상태는 플러그인 설정에 남는다.
-  - 현재 worktree에 커밋하지 않은 변경이 있으면 맨 위에 "Uncommitted changes (N)" 행을 보인다. 눌러도 커밋 기능은 없다.
-  - **찾기:** 커밋 메시지, 해시, branch·tag 이름으로 찾는다. 아직 불러오지 않은 커밋도 찾는다.
-  - **자동 확인:** 패널이 보이는 동안 HEAD, ref, worktree 목록, 변경된 파일 수가 달라졌는지만 확인하고, 달라졌을 때만 다시 불러온다. 간격은 로컬 3초, 원격 10초다. 앞선 확인이 끝나야 다음 확인을 시작한다. 이 확인은 Git remote에 접속하지 않는다.
-  - **새로고침 버튼:** 모든 remote를 fetch한 뒤 다시 불러온다. `git fetch --prune --no-prune-tags --tags <remote>`를 쓰므로 원격에서 지워진 브랜치는 목록에서 사라지고, 로컬에만 있는 tag는 레포 설정과 상관없이 남는다.
-  - **원격 tag 상태:** Git은 원격 tag 목록을 로컬에 기록하지 않는다. 새로고침할 때 `git ls-remote --tags <remote>`를 함께 읽어 tag가 원격에 있는지, 같은 대상인지 표시한다. 아직 읽지 않았으면 "모름"으로 표시한다.
+  - 현재 worktree에 커밋하지 않은 변경이 있으면 맨 위에 "Uncommitted changes (N)" 행을 보인다. 눌러도 커밋 기능은 없다. N은 `git status`의 항목 수라서 새 폴더는 1로 센다.
+  - **찾기:** 커밋 메시지, 해시, branch·tag 이름으로 찾는다. 해시는 앞에서부터 4글자 이상일 때 찾고, 작성자는 찾지 않는다. 아직 불러오지 않은 커밋도 찾는다.
+  - **자동 확인:** 패널이 보이는 동안 HEAD, ref, worktree 목록, remote 목록, 변경된 파일 수가 달라졌는지만 확인하고, 달라졌을 때만 다시 불러온다. 간격은 로컬 3초, 원격 10초다. 앞선 확인이 끝나야 다음 확인을 시작한다. 서버에 접속하지 못하면 간격을 최대 5분까지 늘린다. 이 확인은 Git remote에 접속하지 않는다.
+  - **새로고침 버튼:** 모든 remote를 fetch한 뒤 다시 불러온다. `git fetch --prune --no-prune-tags --tags <remote>`를 쓰므로 원격에서 지워진 브랜치는 목록에서 사라지고, 로컬에만 있는 tag는 레포 설정과 상관없이 남는다. 레포에 설정된 refspec이 로컬 브랜치나 tag를 덮어쓰게 되어 있으면 덮어쓰지 않도록 고쳐서 실행하고, 원격 추적 브랜치만 정리한다. submodule은 fetch하지 않는다.
+  - **원격 tag 상태:** Git은 원격 tag 목록을 로컬에 기록하지 않는다. 새로고침할 때 `git ls-remote --tags <remote>`를 함께 읽어 tag가 원격에 있는지, 같은 대상인지 표시한다. 비교 대상은 remote 하나로, 현재 브랜치에 연결된 remote, `origin`, 첫 번째 remote 순으로 정한다. 아직 읽지 않았거나 그 remote의 주소가 바뀌었으면 "모름"으로 표시한다. remote가 없으면 표시하지 않는다.
 - Edge cases:
-  - remote 하나가 실패해도 나머지는 계속하고, 실패한 remote만 알린다.
+  - remote 하나가 실패해도 나머지는 계속하고, 실패한 remote만 알린다. fetch는 됐지만 tag 목록만 읽지 못한 경우는 따로 알린다.
   - 로컬과 원격의 같은 이름 tag가 서로 다르면 fetch가 그 tag를 거부하고 종료 코드 1을 낸다. 전체 실패로 보지 않고 그 tag에 "원격과 다름"을 표시한다.
   - shallow clone은 끊긴 지점까지만 그린다.
   - 자동 확인이 실패하면 마지막 화면을 유지하고 낡은 상태임을 표시한다. 토스트를 반복하지 않는다.
@@ -196,7 +199,8 @@ src/
   - branch·tag 만들기, 체크아웃 같은 작업을 우클릭 메뉴와 상세 화면의 버튼에서 똑같이 쓸 수 있다.
 - Edge cases:
   - 바이너리 파일은 줄 수 대신 "binary"로 표시한다.
-  - 파일이 500개를 넘으면 앞의 500개와 전체 개수만 보인다.
+  - 파일이 500개를 넘으면 앞의 500개와 전체 개수만 보인다. 응답 한도 때문에 더 적게 보일 수 있다.
+  - partial clone에서 로컬에 없는 내용은 받아오지 않고 "모름"으로 표시한다.
 
 ### FR-4: 브랜치 생성, 이름 변경, 삭제
 
@@ -205,12 +209,12 @@ src/
 - Business rules:
   - **생성:** 아무 커밋, 브랜치, tag에서나 만든다. 체크아웃하지 않는 것이 기본이고 "Create and switch"를 고를 수 있다. 만들 때는 원격 브랜치와 연결하지 않는다(`git branch --no-track`).
   - **이름 변경:** 로컬 브랜치만 바꾼다(`git branch -m`). 원격 브랜치는 그대로 남는다고 알린다.
-  - **삭제:** 로컬만, 원격만, 둘 다 중에서 고른다.
-  - **로컬 삭제:** 다른 branch, 원격 브랜치, tag 어디에서도 닿지 않게 될 커밋이 있으면 목록을 보이고 다시 확인받는다. 없으면 바로 지운다.
-  - **원격 삭제:** remote와 브랜치 이름을 보이고 항상 확인받는다. 확인 창에 보인 커밋을 `--force-with-lease=<ref>:<sha>`로 넘겨, 그 사이 누가 푸시했으면 `lease_stale`로 멈춘다.
+  - **삭제:** 로컬만, 원격만, 둘 다 중에서 고른다. 원격은 연결된 remote(없으면 기본 remote)에 있는 같은 이름의 브랜치만 제시한다.
+  - **로컬 삭제:** 다른 branch, 원격 브랜치, tag 어디에서도 닿지 않게 될 커밋이 있으면 목록을 보이고 다시 확인받는다. 없으면 바로 지운다. 목록은 최대 100개와 전체 개수를 보인다. 확인 창에 보인 커밋을 가리킬 때만 지우고(`git update-ref -d <ref> <sha>`), 그 브랜치의 설정(`branch.<name>`)도 함께 지운다.
+  - **원격 삭제:** remote와 브랜치 이름, 닿지 않게 될 커밋을 보이고 항상 확인받는다. 확인 창에 보인 커밋을 `--force-with-lease=<ref>:<sha>`로 넘겨, 그 사이 누가 푸시했으면 `lease_stale`로 멈춘다.
   - "둘 다"는 원격을 먼저 지우고, 성공했을 때만 로컬을 지운다.
 - Edge cases:
-  - 어느 worktree에서든 체크아웃 중인 브랜치는 로컬 삭제를 막고 그 worktree를 알려준다.
+  - 어느 worktree에서든 체크아웃 중인 브랜치는 로컬 삭제를 막고 그 worktree를 알려준다. 리베이스나 bisect 중인 브랜치도 체크아웃 중으로 본다.
   - 이미 있는 이름, Git이 허용하지 않는 이름은 실행 전에 알려준다.
   - 원격에 이미 없는 브랜치를 지우면 원격 추적 정보만 정리하도록 fetch를 안내한다.
 
@@ -221,16 +225,17 @@ src/
 - Input: 로컬 브랜치, remote
 - Output: 성공 여부, 거부 원인
 - Business rules:
-  - `git push --porcelain <remote> refs/heads/<name>:refs/heads/<name>`. 항상 같은 이름의 원격 브랜치로 푸시한다.
-  - remote가 하나면 그대로 쓰고, 둘 이상이면 연결된 remote, `origin` 순으로 기본값을 정해 고르게 한다.
-  - 원격에 같은 이름의 브랜치가 없던 첫 푸시에는 `-u`를 붙여 연결한다. 이름을 바꾼 뒤의 첫 푸시도 여기에 해당한다.
+  - `git push --porcelain <remote> refs/heads/<name>:refs/heads/<name>`. 항상 같은 이름의 원격 브랜치로 푸시한다. 사용자의 푸시 설정(`push.followTags`, submodule 푸시, mirror)과 상관없이 고른 ref 하나만 푸시한다.
+  - remote가 하나면 묻지 않고 그대로 쓰고, 둘 이상이면 연결된 remote, `origin` 순으로 기본값을 정해 고르게 한다.
+  - 원격에 같은 이름의 브랜치가 없던 첫 푸시에는 `-u`를 붙여 연결한다. 이름을 바꾼 뒤의 첫 푸시도 여기에 해당한다. 다른 upstream이 있었다면 바뀌었다고 알린다.
   - **강제 푸시:** 일반 푸시가 기록이 갈라져 거부됐을 때만 선택지로 나온다. 순서는 다음과 같다.
-    1. 그 원격 브랜치를 fetch해 현재 커밋(`<sha>`)을 얻는다.
-    2. 원격에서 사라질 커밋을 보이고 확인받는다.
-    3. `--force-with-lease=refs/heads/<name>:<sha>`로 푸시한다. 그 사이 원격이 바뀌었으면 `lease_stale`로 멈추고 1번부터 다시 하게 한다.
+    1. 푸시 주소를 `git ls-remote`로 읽어 원격 브랜치의 현재 커밋(`<sha>`)을 얻고, 비교에 필요한 객체만 받는다.
+    2. 원격에서 사라질 커밋을 보이고 확인받는다. shallow clone이면 개수가 어림값이라고 알린다. 로컬이 뒤처지기만 해서 푸시할 것이 없으면 강제 푸시 대신 그렇게 알리고 끝낸다.
+    3. 확인 창에 보인 로컬 커밋을 `--force-with-lease=refs/heads/<name>:<sha>`로 푸시한다. 그 사이 원격이 바뀌었으면 `lease_stale`로 멈추고 1번부터 다시 하게 한다.
   - 조건 없는 `--force`는 어떤 경로로도 쓰지 않는다.
 - Edge cases:
   - 보호 브랜치나 서버 hook이 거부하면(`push_rejected_remote`) 서버 메시지를 그대로 보이고 강제 푸시를 제안하지 않는다.
+  - 푸시 주소가 여럿이고 서로 다른 커밋을 가리키면 강제 푸시를 거절한다.
   - `pre-push` hook은 건너뛰지 않는다. 실패하면 출력을 보인다.
   - remote가 없으면 설정 화면(FR-9)으로 안내한다.
 
@@ -239,16 +244,19 @@ src/
 - Input: 브랜치, 원격 브랜치, tag 또는 커밋
 - Output: 바뀐 현재 위치, 실패 원인
 - Business rules:
-  - **로컬 브랜치:** `git switch <name>`. 커밋하지 않은 변경은 Git 기본 동작을 따른다. 충돌이 없으면 그대로 가지고 전환하고, 충돌하면 전환하지 않고 해당 파일을 보인다. 강제 전환과 자동 stash는 없다.
-  - **원격 브랜치:** 같은 이름의 로컬 브랜치를 만들어 연결하고 전환한다. 로컬 브랜치가 이미 있으면 그 브랜치로 전환한다.
+  - **로컬 브랜치:** `git switch --no-overwrite-ignore <name>`. 커밋하지 않은 변경은 Git 기본 동작을 따른다. 충돌이 없으면 그대로 가지고 전환하고, 충돌하면 전환하지 않고 해당 파일을 보인다. `.gitignore`로 무시된 파일이 가로막아도 덮어쓰지 않고 멈춘다. 강제 전환과 자동 stash는 없다.
+  - **원격 브랜치:** 같은 이름의 로컬 브랜치를 만들어 연결하고 전환한다. 로컬 브랜치가 이미 있으면 그 브랜치로 전환하고, 원격과 다른 커밋이면 알린다. 전환은 됐지만 연결만 실패하면 경고로 알린다.
   - **tag, 커밋:** detached HEAD가 된다고 알리고 확인받은 뒤 `git switch --detach`를 실행한다.
   - **다른 worktree에서 쓰는 브랜치:** 전환하지 않고 그 작업 공간으로 이동할지 묻는다(FR-8).
-  - **체크아웃 없이 최신화:** 체크아웃되지 않은 로컬 브랜치를 연결된 원격 브랜치 위치로 옮긴다. `git fetch <remote> <remote branch>:refs/heads/<name>`이 fetch와 fast-forward를 한 번에 한다. 로컬에만 있는 커밋이 있으면 Git이 거부한다.
-  - **현재 브랜치 최신화:** 연결된 원격 브랜치를 fetch한 뒤 `git merge --ff-only --no-autostash <원격 추적 ref>`로 당겨온다. 로컬에만 있는 커밋이 있으면 거부하고, 머지나 리베이스로 이어가지 않는다. 커밋하지 않은 변경은 충돌하지 않으면 그대로 두고, 충돌하면 아무것도 바꾸지 않고 해당 파일을 보인다.
+  - **체크아웃 없이 최신화:** 체크아웃되지 않은 로컬 브랜치를 연결된 원격 브랜치 위치로 옮긴다. 원격 추적 ref로 먼저 fetch한 뒤, 브랜치가 여전히 체크아웃되지 않았고 사용자가 본 커밋에 있을 때만 `git update-ref <ref> <new> <old>`로 옮긴다. `git fetch`로 로컬 브랜치에 바로 받으면, 받는 동안 다른 곳에서 그 브랜치로 전환했을 때 작업 파일과 어긋난다. 로컬에만 있는 커밋이 있으면 옮기지 않고 앞선 수와 뒤처진 수를 보인다.
+  - **현재 브랜치 최신화:** 연결된 원격 브랜치를 fetch한 뒤 방금 받은 커밋을 `git merge --ff-only --no-autostash <sha>`로 당겨온다. 로컬에만 있는 커밋이 있으면 양쪽의 커밋 수를 보이고 멈추며, 머지나 리베이스로 이어가지 않는다. 커밋하지 않은 변경은 충돌하지 않으면 그대로 두고, 충돌하면 아무것도 바꾸지 않고 해당 파일을 보인다.
 - Edge cases:
   - 다른 worktree에서 체크아웃 중인 브랜치는 최신화하지 않는다. 그 worktree의 파일과 어긋나기 때문이다. 대신 그 작업 공간으로 이동할지 묻는다(FR-8).
   - 연결된 원격 브랜치가 없으면 최신화를 끄고 설정 화면(FR-9)에서 연결하도록 안내한다.
-  - 병합이나 리베이스가 진행 중이면 Git의 거부 메시지를 보인다.
+  - 병합이나 리베이스가 진행 중이면 먼저 터미널에서 끝내라고 안내하고 Git의 거부 메시지를 보인다.
+  - Git이 파일을 바꾸다가 중간에 멈추면 되돌리지 않고, 무엇이 바뀌었는지 알린다.
+  - 대상 커밋으로 가면 submodule 폴더가 지워지는 경우 전환과 최신화를 막는다. Git은 그 안의 내용까지 지운다.
+  - 이름이 `-`나 `@`인 브랜치로는 전환할 수 없다. Git이 다른 뜻으로 읽는다.
   - 다른 Git 프로세스가 잠금 파일을 쥐고 있으면 `repo_locked`로 알린다. 잠금 파일은 지우지 않는다.
 
 ### FR-7: tag 생성, 삭제, 푸시
@@ -258,30 +266,30 @@ src/
 - Input: 커밋 또는 tag, 이름, 메시지(선택), remote
 - Output: 바뀐 tag 목록, 실패 원인
 - Business rules:
-  - **생성:** 메시지를 쓰면 annotated, 비우면 lightweight tag다. "Create and push"를 고를 수 있다.
+  - **생성:** 메시지를 쓰면 annotated, 비우면 lightweight tag다. lightweight tag는 서명할 수 없으므로 `tag.gpgSign`이 켜져 있어도 서명 없이 만든다. "Create and push"를 고를 수 있다.
   - **푸시:** `git push --porcelain <remote> refs/tags/<name>:refs/tags/<name>`. tag가 가리키는 커밋이 원격의 어느 브랜치에도 없어도 푸시된다. 모든 tag를 한꺼번에 푸시하는 기능은 없다.
-  - **삭제:** 로컬만, 원격만, 둘 다 중에서 고른다. 원격 삭제는 remote와 이름을 보이고 항상 확인받는다. "둘 다"의 순서는 FR-4와 같다.
+  - **삭제:** 로컬만, 원격만, 둘 다 중에서 고른다. 원격 삭제는 remote와 이름을 보이고 항상 확인받는다. 대상 remote는 기본 remote 하나다. "둘 다"의 순서는 FR-4와 같다.
   - 원격에 같은 이름의 다른 tag가 있으면 덮어쓰지 않는다(`tag_exists_remote`). 원격 tag를 먼저 지우라고 안내한다.
 - Edge cases:
   - 로컬에 같은 이름의 tag가 있으면 실행 전에 알려준다.
   - "Create and push"에서 푸시만 실패하면 로컬 tag는 남기고 푸시만 다시 시도할 수 있게 한다.
-  - tag 서명이 켜져 있는데 서명에 실패하면 Git 오류를 보인다. 서명 없이 다시 만들지 않는다.
+  - annotated tag의 서명이 켜져 있는데 서명에 실패하면 Git 오류를 보인다. 서명 없이 다시 만들지 않는다.
 
 ### FR-8: 그래프 위의 worktree
 
 - Input: `git worktree list --porcelain -z`, Orca 작업 공간 목록
 - Output: worktree 이름표, 작업 공간 이동
 - Business rules:
-  - 각 worktree가 있는 커밋에 이름표를 붙이고 브랜치 이름을 함께 보인다. 현재 worktree는 강조한다.
-  - 이름표를 누르면 경로와 호스트가 같은 Orca 작업 공간을 찾아 `workspace.open`으로 이동한다.
+  - 각 worktree가 있는 커밋에 이름표를 붙이고 브랜치 이름을 함께 보인다. detached면 폴더 이름을 보인다. 현재 worktree는 강조한다.
+  - 이름표를 누르면 경로와 `Open workspace` 버튼이 있는 작은 창을 보인다. 버튼을 누르면 그 폴더가 아직 이 레포의 worktree인지 확인하고, 경로와 호스트가 같은 Orca 작업 공간을 찾아 `workspace.open`으로 이동한다.
   - worktree 생성과 삭제는 제공하지 않는다. Orca 기능을 쓴다.
 - Edge cases:
-  - Orca에 등록되지 않은 worktree는 이름표만 보이고, 누르면 경로를 알려준다.
+  - Orca에 등록되지 않은 worktree는 이름표만 보이고, 누르면 경로를 알려준다. 심볼릭 링크 경로로 등록했거나 손으로 옮긴 worktree는 찾지 못할 수 있다.
   - 폴더가 사라진 worktree(prunable)는 흐리게 표시하고 이동을 막는다.
 
 ### FR-9: 레포 설정
 
-패널 안의 설정 화면에서 이 레포의 설정(`git config --local`)을 보고 고친다. 전역 설정은 고치지 않는다.
+패널 안의 설정 화면에서 이 레포의 설정(`git config --local`)을 보고 고친다. 전역 설정은 고치지 않는다. remote는 `git remote`로, upstream은 `git branch`로 바꾼다. 원격 브랜치와 연결을 Git이 함께 옮기기 때문이다.
 
 - Input: 설정 값, remote 정보
 - Output: 현재 값과 출처, 저장 결과
@@ -296,14 +304,20 @@ src/
   | 파일 | `.git/config`를 Orca 에디터로 열기 |
 
 - Business rules:
+  - **저장:** 글자는 `Save`나 Enter로만 저장하고, 스위치와 목록은 고르면 바로 저장한다. 저장하지 않은 글자는 화면을 닫아도 남는다.
+  - 사용자가 본 뒤로 다른 곳에서 바뀐 값은 덮어쓰지 않는다. 새 값을 보이고 다시 저장하게 한다. 가려진 비밀번호만 바뀐 것은 알 수 없다.
   - 레포 값이 없으면 전역 등에서 물려받은 값을 흐리게 보이고 출처를 표시한다(`git config --show-scope`). 레포 값을 지우면 물려받은 값으로 돌아간다.
   - 같은 레포의 worktree는 설정을 함께 쓴다는 점을 화면에 알린다.
-  - remote 삭제는 그 remote의 원격 브랜치 목록도 로컬에서 사라진다고 알리고 확인받는다.
+  - remote 삭제는 그 remote의 원격 브랜치 목록도 로컬에서 사라진다는 것과 upstream을 잃는 브랜치 수를 알리고 확인받는다. 레포에 설정된 refspec 밖이라 Git이 지우지 않은 원격 브랜치가 있으면 알린다.
+  - remote를 추가하거나 바꿀 때 서버에 접속하지 않는다. `ext::` 같은 전송 방식을 막지 않으며, 실행 여부는 Git 설정을 따른다.
   - 값에 사용자 정보가 든 remote URL은 가려서 보인다. 고칠 때는 URL 전체를 새로 입력한다.
-  - **`.git/config` 열기:** Orca는 작업 공간 폴더 안의 파일만 연다. 메인 worktree에서는 바로 연다. 추가 worktree에서는 메인 worktree의 작업 공간으로 이동해 연다. 메인 작업 공간이 Orca에 없으면 파일 경로를 보인다.
+  - **`.git/config` 열기:** Orca는 작업 공간 폴더 안의 파일만 연다. 메인 worktree에서는 바로 연다. 추가 worktree에서는 메인 worktree의 작업 공간으로 이동해 연다. 메인 작업 공간이 Orca에 없거나, submodule이나 bare 레포라서 작업 공간 밖에 있거나, Orca가 거절하면 파일 경로를 보인다.
 - Edge cases:
-  - 푸시 주소(`pushurl`)가 따로 있으면 읽기 전용으로 보이고 건드리지 않는다.
-  - worktree별 설정(`extensions.worktreeConfig`)이나 `include`에서 온 값은 출처만 표시하고 고치지 않는다.
+  - 푸시 주소(`pushurl`)가 따로 있으면 있다는 것만 읽기 전용으로 보이고 건드리지 않는다.
+  - URL이 여러 개인 remote는 이름만 바꿀 수 있다. URL이 없는 remote는 목록에 나오지 않는다.
+  - `team`이라는 remote가 있으면 `team/x`를 만들 수 없고, 반대도 같다. Git이 두 remote의 브랜치를 섞는다.
+  - Git이 여러 단계 중간에 멈추면 어디까지 됐는지 알리고 되돌리지 않는다.
+  - worktree별 설정(`extensions.worktreeConfig`)이나 `include`, 환경 변수에서 온 값은 출처만 표시하고 고치지 않는다.
   - 에디터에서 설정 파일을 직접 고쳐도 설정 화면을 다시 열면 새 값이 보인다.
 
 ## Quality Attributes
@@ -339,18 +353,20 @@ src/
 
 ## Dependencies
 
-- Orca plugin platform: manifest format 2, `workspace.readContext`, `workspace.list`, `workspace.open`, `editor.open`, `settings.get/set`, `workspace.changed`, `plugin.request`, 패널 CSS 변수
+- Orca plugin platform: manifest format 2, `workspace.readContext`, `workspace.list`, `workspace.open`, `editor.open`, `settings.get/set`, `settings.onDidChange`, `workspace.changed`, `plugin.request`, 패널 CSS 변수
 - `orca` CLI: `host list`, `environment list`, `worktree list --environment`(실행 중), `plugin validate|dev|shot|logs`(개발)
 - 시스템 프로그램: `git`(이 Mac과 각 SSH 서버), `ssh`
 - 런타임 라이브러리: `react`, `react-dom`만 쓴다
-- 개발: `vite`, `@vitejs/plugin-react`, `typescript`, `vitest`, `@testing-library/react`, `jsdom`, `@playwright/test`, `eslint`, `typescript-eslint`, `prettier`(포맷 검사). 버전은 DiagramPad와 맞춘다
+- 개발: `vite`, `@vitejs/plugin-react`, `typescript`, `vitest`, `@vitest/coverage-v8`, `@testing-library/react`(`dom`, `user-event` 포함), `jsdom`, `@playwright/test`, `eslint`, `typescript-eslint`, `eslint-plugin-react-hooks`, `globals`, `prettier`(포맷 검사). 버전은 DiagramPad와 맞춘다
 - 참고 구현: DiagramPad(레포 구조, 빌드, CI, `AGENTS.md`), git-control 0.27.1(SSH 실행과 호스트 찾기 방식). git-control은 manifest에 MIT라고 적혀 있지만 라이선스 파일이 없으므로 코드를 복사하지 않고 방식만 참고한다
 
 ## Open Questions
 
-- **원격 레포의 `.git/config` 열기:** `editor.open`이 SSH 호스트와 페어링된 서버의 `.git/config`를 여는지 구현 초기에 확인한다. 안 되면 경로만 보인다.
-- **페어링된 서버의 작업 공간:** `workspace.readContext`가 주는 `workspaceId`가 `orca worktree list --environment`의 id와 맞는지, `workspace.open`으로 이동할 수 있는지 구현 초기에 확인한다.
-- **해시 복사:** 사이드바 패널에서 `navigator.clipboard`를 쓸 수 있는지 확인한다. DiagramPad의 custom editor frame에서는 거부된다. 안 되면 해시를 선택 가능한 글자로 보인다.
+아래는 클라우드에서 개발해 아직 실제 Orca로 확인하지 못했다. 코드에는 안 될 때의 대체 동작이 들어 있다.
+
+- **원격 레포의 `.git/config` 열기:** `editor.open`이 SSH 호스트와 페어링된 서버의 `.git/config`를 여는지, 상대 경로를 받는지 확인한다. 안 되면 경로만 보인다.
+- **페어링된 서버의 작업 공간:** `workspace.readContext`가 주는 `workspaceId`가 `orca worktree list --environment`의 id와 맞는지, `workspace.open`으로 이동할 수 있는지 확인한다. `orca` CLI의 JSON 모양도 예상과 같은지 본다. 다르면 `host_unsupported`로 안내한다.
+- **해시 복사:** 사이드바 패널에서 `navigator.clipboard`를 쓸 수 있는지 확인한다. DiagramPad의 custom editor frame에서는 거부된다. 안 되면 커밋을 열어 해시를 선택하라고 안내한다.
 - **워커에서 `orca` CLI 찾기:** 앱에서 켠 워커의 환경 변수로 `orca` CLI와 `SSH_AUTH_SOCK`을 찾을 수 있는지 확인한다.
 
 ## Decision Log
@@ -372,3 +388,9 @@ src/
 - 2026-12-28: `main`·`develop` 보호 규칙과 merge commit 전용 정책을 정한다.
 - 2026-12-28: 워커는 예상한 실패를 던지지 않고 `{ ok: false, error }` 응답으로 돌려준다. Orca가 플러그인 고유 오류 코드를 전달하지 않는다.
 - 2026-12-28: 다른 레포의 코드를 복사해 두지 않는다. 설치 용량 검사는 필요 없어 제거한다.
+- 2026-12-28: 구현하며 달라진 내용은 단계마다 고치지 않고 마지막에 한 번에 이 문서에 반영한다.
+- 2026-12-28: 결과를 보지 못한 쓰기는 실패로 알리지 않고 "모른다"고 알린다. SSH 연결이 끊겨도 서버의 Git은 계속 돌 수 있다.
+- 2026-12-28: 체크아웃 없는 최신화는 추적 ref로 받은 뒤 `git update-ref`로 옮긴다. `git fetch`로 로컬 브랜치에 바로 받는 방식은 받는 동안의 전환을 막지 못해 기각했다.
+- 2026-12-28: 강제 푸시 확인은 fetch 대신 푸시 주소를 직접 읽는다. fetch 주소와 푸시 주소가 다를 수 있다.
+- 2026-12-28: 전환할 때 무시된 파일도 덮어쓰지 않는다(`--no-overwrite-ignore`). Git은 원래 말없이 덮어쓴다.
+- 2026-12-28: 설정의 글자는 자동 저장하지 않는다. 반만 쓴 이메일이 바로 적용되기 때문이다.
