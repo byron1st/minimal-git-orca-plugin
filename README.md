@@ -23,7 +23,7 @@ pnpm dev            # the panel in a browser with an in-memory host, no Orca nee
 pnpm check          # format, lint and typecheck
 pnpm test           # unit, component and worker tests
 pnpm test-e2e       # Playwright against the dev server
-pnpm build          # build dist/ and check plugin size limits
+pnpm build          # build dist/ and THIRD_PARTY_NOTICES.md
 ```
 
 To run your working copy inside Orca:
@@ -38,10 +38,6 @@ orca plugin dev unload .             # remove it again
 The plugin runs its own Node worker with your user account's access, so Orca asks you to approve it before it loads.
 
 See [AGENTS.md](AGENTS.md) for the architecture and conventions.
-
-## Acknowledgements
-
-The plugin size check and parts of the Vite config come from [mermaid-studio-orca](https://github.com/dungnt95/mermaid-studio-orca) by dungnt95, by way of [DiagramPad](https://github.com/byron1st/diagrampad-orca-plugin). [docs/VENDORED.md](docs/VENDORED.md) lists what was copied.
 
 ## License
 
