@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { Commit } from "../../protocol";
 import { fittingLabels, type Label } from "../state/labels";
 import RefLabel from "./RefLabel";
@@ -6,6 +7,8 @@ import { age } from "./time";
 type Props = {
   commit: Commit;
   labels: Label[];
+  /** Marked in the subject; empty when nothing is searched. */
+  query: string;
   /** HEAD of this worktree points here. */
   current: boolean;
   /** Pixels for the labels and the author. */
@@ -14,7 +17,7 @@ type Props = {
   now: number;
 };
 
-export default function CommitRow({ commit, labels, current, width, now }: Props) {
+export default function CommitRow({ commit, labels, query, current, width, now }: Props) {
   const shown = fittingLabels(labels, width);
   const hidden = labels.slice(shown.length);
   const committed = new Date(commit.committedAt * 1000);
@@ -22,7 +25,7 @@ export default function CommitRow({ commit, labels, current, width, now }: Props
     <>
       <span className="row-line">
         <span className={current ? "row-subject row-subject-current ellipsis" : "row-subject ellipsis"}>
-          {commit.subject}
+          {markMatches(commit.subject, query)}
         </span>
         <time className="row-time" dateTime={committed.toISOString()} title={committed.toLocaleString("en-GB")}>
           {age(commit.committedAt, now)}
@@ -42,4 +45,12 @@ export default function CommitRow({ commit, labels, current, width, now }: Props
       </span>
     </>
   );
+}
+
+function markMatches(text: string, query: string): ReactNode {
+  if (query === "") return text;
+  // Not `indexOf` on lower-case copies: some characters change their length in lower case.
+  const pattern = new RegExp(`(${query.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&")})`, "giu");
+  // With a group in the pattern, `split` also returns what it splits at, in every second place.
+  return text.split(pattern).map((part, index) => (index % 2 === 1 ? <mark key={index}>{part}</mark> : part));
 }

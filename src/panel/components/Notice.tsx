@@ -40,7 +40,7 @@ export function Failure({ error, host, onRetry }: { error: AppError; host: strin
   return (
     <Notice icon="warning" title={title} text={text}>
       {detail && (
-        <details>
+        <details className="git-output">
           <summary>Details</summary>
           <pre>{detail}</pre>
         </details>

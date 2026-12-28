@@ -2,7 +2,7 @@
 
 MinimalGit will be an Orca sidebar plugin that shows a commit graph and runs the branch, tag, worktree and repository settings actions you use most.
 
-> **In development.** The plugin shows the commit graph of a local repository in the focused Orca workspace. Nothing below "Planned" works yet.
+> **In development.** The plugin shows the commit graph of a local repository in the focused Orca workspace, with commit details, search, and a refresh that fetches every remote. Nothing below "Planned" works yet.
 
 ## Planned
 

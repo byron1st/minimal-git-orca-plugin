@@ -122,6 +122,77 @@ export type GraphPage = {
   tips: string;
 };
 
+export type Person = {
+  name: string;
+  email: string;
+  /** When they wrote or committed it, in Unix seconds. */
+  at: number;
+};
+
+export type ChangedFile = {
+  path: string;
+  /** The path before a rename. */
+  oldPath?: string;
+  /** `unknown` when a partial clone does not have the contents. */
+  lines: { added: number; deleted: number } | "binary" | "unknown";
+};
+
+/** What a commit changed, compared with its first parent. */
+export type Changes = {
+  /** The first `MAX_CHANGED_FILES`, or fewer when they do not fit in the response. */
+  files: ChangedFile[];
+  /** The three numbers are about all files, not only those in `files`. */
+  fileCount: number;
+  added: number;
+  deleted: number;
+};
+
+export const MAX_CHANGED_FILES = 500;
+
+export type CommitDetails = {
+  hash: string;
+  parents: string[];
+  subject: string;
+  /** The message after the subject. Very long ones are cut and end with `…`. */
+  body: string;
+  author: Person;
+  committer: Person;
+  /** null when a partial clone does not have the file list. */
+  changes: Changes | null;
+};
+
+/** The largest `limit` of `graph.search`. */
+export const MAX_SEARCH_COMMITS = 5000;
+export const MAX_QUERY_LENGTH = 1000;
+
+export type SearchInput = WorkspaceInput & {
+  /** Found as it is in messages, in upper or lower case. Four or more hex digits also find hashes that start so. */
+  query: string;
+  /** Hashes that match for another reason: a ref on them has a matching name. */
+  include: string[];
+  skip: number;
+  limit: number;
+};
+
+/** The matches among `limit` commits of the graph after the first `skip`. */
+export type SearchPart = {
+  /** `position` is the row of the commit in the pages of `graph.page` with the same `tips`. */
+  matches: { hash: string; position: number }[];
+  /** The number of commits that this part looked at. */
+  scanned: number;
+  /** The number of commits in the graph. Only the first part, with `skip` 0, counts them. */
+  total: number | null;
+  done: boolean;
+  tips: string;
+};
+
+/** The tags of a remote. `objectId` is the tag object itself for an annotated tag, as in `Tag`. */
+export type RemoteTags = {
+  tags: Pick<Tag, "name" | "objectId">[];
+  /** Some did not fit in the response. */
+  truncated: boolean;
+};
+
 declare module "orca" {
   interface PluginRequests {
     "repo.open": { input: WorkspaceInput; output: Result<RepoInfo> };
@@ -129,5 +200,9 @@ declare module "orca" {
     /** Whether HEAD, a ref, an upstream, a worktree or the number of changed files differs from `fingerprint`. */
     "repo.check": { input: WorkspaceInput & { fingerprint: string }; output: Result<{ changed: boolean }> };
     "graph.page": { input: WorkspaceInput & { skip: number; limit: number }; output: Result<GraphPage> };
+    "graph.search": { input: SearchInput; output: Result<SearchPart> };
+    "commit.details": { input: WorkspaceInput & { hash: string }; output: Result<CommitDetails> };
+    /** Fetches from one remote, then reads its tags. The only request that contacts a remote. */
+    "remote.fetch": { input: WorkspaceInput & { remote: string }; output: Result<RemoteTags> };
   }
 }

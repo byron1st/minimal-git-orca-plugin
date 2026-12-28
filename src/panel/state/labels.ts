@@ -1,13 +1,43 @@
-import type { LocalBranch, RepoState } from "../../protocol";
+import type { LocalBranch, RemoteTags, RepoState, Tag } from "../../protocol";
 import type { ViewSettings } from "../host/types";
 
 /** `current` is the checked out branch or a detached HEAD, `worktree` what another worktree has checked out. */
 export type LabelKind = "current" | "branch" | "worktree" | "missingWorktree" | "remote" | "tag";
-/** `note` is the short text after the name, such as `↑2`. */
-export type Label = { kind: LabelKind; name: string; note?: string };
+/** How a tag compares with the one of the same name on the remote. `unknown` until a refresh reads the remote. */
+export type TagStatus = "same" | "local" | "differs" | "unknown";
+/** `note` is the short text after the name, such as `↑2`. Tags have a `status` when there is a remote. */
+export type Label = { kind: LabelKind; name: string; note?: string; status?: TagStatus };
 
-/** The labels of every commit that has some, in the order they are drawn. */
-export function labelsByCommit(state: RepoState, settings: ViewSettings): Map<string, Label[]> {
+const TAG_NOTES: Record<TagStatus, string | undefined> = {
+  same: undefined,
+  local: "local",
+  differs: "differs",
+  unknown: "?",
+};
+
+/** The remote that tags are compared with: the one of the current branch, else `origin`, else the first. */
+export function defaultRemote({ head, branches, remotes }: RepoState): string | null {
+  const current = head.kind === "branch" ? branches.find(({ name }) => name === head.name) : undefined;
+  const preferred = [current?.upstream?.remote, "origin"].find((name) => name !== undefined && remotes.includes(name));
+  return preferred ?? remotes[0] ?? null;
+}
+
+/** Compares the tag objects, so an annotated tag differs from a lightweight one on the same commit. */
+function tagStatus({ name, objectId }: Tag, remote: Map<string, string>, truncated: boolean): TagStatus {
+  const remoteId = remote.get(name);
+  if (remoteId === undefined) return truncated ? "unknown" : "local";
+  return remoteId === objectId ? "same" : "differs";
+}
+
+/**
+ * The labels of every commit that has some, in the order they are drawn. `remoteTags` are those of the default remote,
+ * missing until they have been read.
+ */
+export function labelsByCommit(
+  state: RepoState,
+  settings: ViewSettings,
+  remoteTags?: RemoteTags,
+): Map<string, Label[]> {
   const labels = new Map<string, Label[]>();
   const add = (commit: string | null, label: Label) => {
     if (commit === null) return;
@@ -37,7 +67,17 @@ export function labelsByCommit(state: RepoState, settings: ViewSettings): Map<st
       add(commit, { kind: "remote", name: `${remote}/${branch}` });
     }
   }
-  if (settings.showTags) for (const { name, commit } of state.tags) add(commit, { kind: "tag", name });
+  if (settings.showTags) {
+    const remoteIds = new Map(remoteTags?.tags.map(({ name, objectId }) => [name, objectId]));
+    for (const tag of state.tags) {
+      const label: Label = { kind: "tag", name: tag.name };
+      if (state.remotes.length > 0) {
+        label.status = remoteTags ? tagStatus(tag, remoteIds, remoteTags.truncated) : "unknown";
+        label.note = TAG_NOTES[label.status];
+      }
+      add(tag.commit, label);
+    }
+  }
   return labels;
 }
 

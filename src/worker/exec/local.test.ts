@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { initRepo, newPath } from "../../../test/gitRepo";
@@ -48,6 +48,20 @@ test("reports a timeout without waiting for the command", async () => {
   expect(performance.now() - start).toBeLessThan(2000);
 });
 
+test("a timeout also stops the programs that Git has started", async () => {
+  const folder = newPath("bin");
+  mkdirSync(folder);
+  const late = join(folder, "late");
+  writeFileSync(join(folder, "git"), `#!/bin/sh\n(sleep 0.5; echo >"${late}") &\nwait\n`);
+  chmodSync(join(folder, "git"), 0o755);
+  vi.stubEnv("PATH", `${folder}:${process.env.PATH}`);
+  await expect(localRunner.run(["fetch"], { ...options, timeoutMs: 100 })).rejects.toMatchObject({
+    error: { code: "timeout" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  expect(existsSync(late)).toBe(false);
+});
+
 test("reports a missing git", async () => {
   vi.stubEnv("PATH", newPath());
   await expect(localRunner.run(["status"], options)).rejects.toMatchObject({ error: { code: "git_missing" } });
@@ -69,7 +83,15 @@ test("reads run without prompts, locks or a foreign language, for at most 30 sec
   expect(await readGit({ runner: { run }, cwd: "/repo" }, ["status"])).toBe("out");
   expect(run).toHaveBeenCalledWith(["status"], {
     cwd: "/repo",
-    env: { LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1" },
+    env: {
+      LC_ALL: "C",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_ASKPASS: "",
+      SSH_ASKPASS_REQUIRE: "never",
+      GCM_INTERACTIVE: "never",
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_NO_LAZY_FETCH: "1",
+    },
     timeoutMs: 30_000,
   });
 });

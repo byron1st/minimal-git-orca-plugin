@@ -1,8 +1,17 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { PluginRequestInput, PluginRequestOutput } from "orca";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { AppError, GraphPage, RepoInfo, Result } from "../../protocol";
-import { detachedOrdersApi, emptyOrdersApi, largeOrdersApi, ordersApi, type DevRepository } from "../host/devData";
+import {
+  detachedOrdersApi,
+  detailsOf,
+  emptyOrdersApi,
+  largeOrdersApi,
+  ordersApi,
+  originTags,
+  searchCommits,
+  type DevRepository,
+} from "../host/devData";
 import type { FocusedWorkspace, PanelHost, RequestName, ViewSettings } from "../host/types";
 import App from "./App";
 
@@ -38,6 +47,12 @@ function fakeHost(repositories: Record<string, FakeRepository>) {
       const { commits, tips } = repositories[workspaceId];
       return ok({ commits: commits.slice(skip, skip + limit), done: skip + limit >= commits.length, tips });
     },
+    "graph.search": async ({ workspaceId, ...input }) => {
+      const repository = repositories[workspaceId];
+      return ok({ ...searchCommits(repository, input), tips: repository.tips });
+    },
+    "commit.details": async ({ workspaceId, hash }) => ok(detailsOf(repositories[workspaceId], hash)),
+    "remote.fetch": async () => ok(originTags()),
   };
   const requests: { name: RequestName; input: unknown }[] = [];
   const settings: ViewSettings = { showRemoteBranches: true, showTags: true };
@@ -616,4 +631,528 @@ test("any other failure shows the message and what Git printed", async () => {
   expect(screen.getByText("Could not open this repository")).toBeTruthy();
   expect(screen.getByText(offline.message)).toBeTruthy();
   expect(screen.getByText("fatal: bad object")).toBeTruthy();
+});
+
+const button = (name: string) => screen.getByRole("button", { name });
+const details = () => screen.getByRole("region", { name: "Commit details" });
+
+async function click(element: HTMLElement) {
+  fireEvent.click(element);
+  await settle();
+}
+
+/** Moves the list to where the code scrolled it: jsdom sends no event for that. */
+async function followScroll() {
+  fireEvent.scroll(graph());
+  await settle();
+}
+
+test("a click on a commit shows its details", async () => {
+  await open(fakeRepository(ordersApi()));
+  await click(rowOf("Return 409 on duplicate order keys").querySelector("button")!);
+  const pane = within(details());
+  expect(pane.getByRole("heading", { level: 2 }).textContent).toBe("Return 409 on duplicate order keys");
+  expect(pane.getByText(/^The handler answered 500/)).toBeTruthy();
+  expect(pane.getByText(/^Jonas Weber · \w{3}, \w{3} \d+/)).toBeTruthy();
+  expect(pane.queryByText("Committer")).toBeNull();
+  expect(pane.getByText("2e91c05".padEnd(40, "0"))).toBeTruthy();
+  expect(pane.getByText("4 files changed").parentElement?.textContent).toContain("+73 −9");
+  expect(pane.getByText("handler.go").closest("li")?.textContent).toBe("internal/order/handler.go+24 −6");
+  expect(pane.getByText("errors.png").closest("li")?.textContent).toBe("docs/errors.pngbinary");
+  expect(rowOf("Return 409 on duplicate order keys").querySelector("[aria-current]")).toBeTruthy();
+
+  await click(button("a1160fe"));
+  expect(within(details()).getByRole("heading", { level: 2 }).textContent).toBe("Page orders by cursor");
+  await click(button("Close details"));
+  expect(screen.queryByRole("region", { name: "Commit details" })).toBeNull();
+});
+
+test("the details name a different committer, renames, all labels, and what is not shown", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  const read = answers["commit.details"];
+  answers["commit.details"] = async (input) => {
+    const answer = await read(input);
+    if (!answer.ok) return answer;
+    const files = [
+      { oldPath: "a/old.ts", path: "b/new.ts", lines: { added: 1, deleted: 0 } },
+      { path: "c.ts", lines: "unknown" as const },
+    ];
+    const committer = { name: "GitHub", email: "noreply@example.com", at: 1_700_000_000 };
+    return {
+      ok: true,
+      value: { ...answer.value, committer, changes: { files, fileCount: 501, added: 0, deleted: 0 } },
+    };
+  };
+  fireEvent.click(screen.getByRole("checkbox", { name: "Tags", hidden: true }));
+  await click(rowOf("Release 2.3.1").querySelector("button")!);
+  const pane = within(details());
+  expect(pane.getByText("Committer").nextElementSibling?.textContent).toMatch(/^GitHub · .*2023/);
+  expect(pane.getByText("new.ts").parentElement?.textContent).toBe("a/old.ts → b/new.ts");
+  expect(pane.getByText("501 files changed")).toBeTruthy();
+  expect(pane.getByText("The first 2 of 501 files are shown.")).toBeTruthy();
+  expect(pane.getByText(/does not have the contents to count lines/)).toBeTruthy();
+  // Tags are hidden in the graph only.
+  expect(pane.getByText("v2.3.1")).toBeTruthy();
+  expect(pane.getByText("Refresh to compare with origin")).toBeTruthy();
+});
+
+test("the full hash can be copied, and stays selected when the clipboard refuses", async () => {
+  await open(fakeRepository(ordersApi()));
+  await click(rowOf("Release 2.3.1").querySelector("button")!);
+  const hash = "e64f7d8".padEnd(40, "0");
+  const writeText = vi.fn(async () => undefined);
+  const setClipboard = (value: unknown) => Object.defineProperty(navigator, "clipboard", { value, configurable: true });
+  setClipboard({ writeText });
+  await click(button("Copy full hash"));
+  expect(writeText).toHaveBeenCalledWith(hash);
+  expect(screen.getByText("Copied")).toBeTruthy();
+
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  for (const clipboard of [{ writeText: () => Promise.reject(new Error("denied")) }, undefined]) {
+    window.getSelection()?.removeAllRanges();
+    setClipboard(clipboard);
+    await click(button("Copy full hash"));
+    expect(window.getSelection()?.toString()).toBe(hash);
+    expect(screen.getByText(/The hash is selected/)).toBeTruthy();
+  }
+  Reflect.deleteProperty(navigator, "clipboard");
+});
+
+test("late details of another commit are dropped, and failed ones can be read again", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const read = answers["commit.details"];
+  const slow = deferred<void>();
+  answers["commit.details"] = async (input) => {
+    await slow.promise;
+    return read(input);
+  };
+  await click(rowOf("Return 409 on duplicate order keys").querySelector("button")!);
+  answers["commit.details"] = async () => ({ ok: false, error: { ...offline, detail: "fatal: bad object" } });
+  await click(rowOf("Release 2.3.1").querySelector("button")!);
+  slow.resolve();
+  await settle();
+  expect(within(details()).queryByText("4 files changed")).toBeNull();
+  expect(within(details()).getByRole("alert").textContent).toContain(offline.message);
+  expect(within(details()).getByText("fatal: bad object")).toBeTruthy();
+  answers["commit.details"] = read;
+  await click(button("Try again"));
+  expect(within(details()).getByText("1 file changed")).toBeTruthy();
+});
+
+const searchBox = () => screen.getByRole<HTMLInputElement>("textbox", { name: "Find commits" });
+
+async function searchFor(text: string) {
+  if (!screen.queryByRole("textbox")) await click(button("Find commits"));
+  fireEvent.change(searchBox(), { target: { value: text } });
+  await wait(200);
+}
+
+const currentRow = () => graph().querySelector(".row-selected")?.textContent;
+
+test("search marks the matches, counts them and goes from one to the next", async () => {
+  await open(fakeRepository(ordersApi()));
+  await searchFor("ORDER");
+  expect(screen.getByText("1 of 5")).toBeTruthy();
+  expect(currentRow()).toContain("Merge branch");
+  expect([...graph().querySelectorAll("mark")].map((mark) => mark.textContent)).toEqual(Array(5).fill("order"));
+  expect(rowOf("Release 2.3.1").className).toContain("row-faded");
+
+  fireEvent.keyDown(searchBox(), { key: "Enter" });
+  expect(screen.getByText("2 of 5")).toBeTruthy();
+  expect(currentRow()).toContain("Round order totals");
+  fireEvent.keyDown(searchBox(), { key: "Enter", shiftKey: true });
+  await click(button("Previous match"));
+  expect(screen.getByText("5 of 5")).toBeTruthy();
+  await click(button("Next match"));
+  expect(screen.getByText("1 of 5")).toBeTruthy();
+
+  await searchFor("(order");
+  expect(screen.getByText("No matches")).toBeTruthy();
+  fireEvent.keyDown(searchBox(), { key: "Escape" });
+  await settle();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(rowOf("Release 2.3.1").className).not.toContain("row-faded");
+});
+
+test("search finds commits by the name of a branch or a tag, also a hidden one", async () => {
+  await open(fakeRepository(ordersApi()));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Tags", hidden: true }));
+  await searchFor("v2.3.0");
+  expect(screen.getByText("1 of 1")).toBeTruthy();
+  expect(currentRow()).toContain("Cache product lookups");
+  await searchFor("spike");
+  expect(currentRow()).toContain("Close idle database connections");
+});
+
+test("search goes to a commit that is not loaded yet", async () => {
+  const { takeRequests } = await open(fakeRepository(largeOrdersApi(2_500)));
+  takeRequests();
+  await searchFor("Older change 1900");
+  expect(screen.getByText("1 of 1")).toBeTruthy();
+  await followScroll();
+  expect(rowOf("Older change 1900").className).toContain("row-selected");
+  expect(takeRequests()).toEqual(["graph.search", "graph.page", "graph.page"]);
+});
+
+test("a parent that is not loaded yet is loaded and shown", async () => {
+  await open(fakeRepository(largeOrdersApi(900)));
+  fireEvent.scroll(graph(), { target: { scrollTop: 120 * 44 } });
+  await settle();
+  const { commits } = largeOrdersApi(900);
+  const child = commits.find(({ subject }) => subject === "Older change 120")!;
+  const far = commits[800];
+  child.parents = [far.hash];
+  cleanup();
+
+  const repository = fakeRepository({ ...largeOrdersApi(900), commits });
+  await open(repository);
+  fireEvent.scroll(graph(), { target: { scrollTop: 120 * 44 } });
+  await settle();
+  await click(rowOf("Older change 120").querySelector("button")!);
+  await click(button(far.hash.slice(0, 7)));
+  await followScroll();
+  expect(rowOf(far.subject).className).toContain("row-selected");
+});
+
+test("search shows its progress, and drops the answers for an earlier text", async () => {
+  const { answers } = await open(fakeRepository(largeOrdersApi(6_000)));
+  const search = answers["graph.search"];
+  const slow = deferred<void>();
+  answers["graph.search"] = async (input) => {
+    if (input.skip > 0) await slow.promise;
+    return search(input);
+  };
+  await searchFor("Older change 59");
+  expect(screen.getByText(/^Searching older commits/).textContent).toBe(
+    "Searching older commits. 5,000 of 6,000 checked.",
+  );
+  answers["graph.search"] = search;
+  await searchFor("order");
+  expect(screen.getByText("1 of 5")).toBeTruthy();
+  slow.resolve();
+  await settle();
+  expect(screen.getByText("1 of 5")).toBeTruthy();
+  expect(screen.queryByText(/^Searching/)).toBeNull();
+});
+
+test("a search that fails says so and can be tried again", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const search = answers["graph.search"];
+  answers["graph.search"] = async () => ({ ok: false, error: offline });
+  await searchFor("order");
+  expect(screen.getByText(/^The search stopped/).textContent).toContain(offline.message);
+  answers["graph.search"] = search;
+  fireEvent.click(button("Try again"));
+  await wait(200);
+  expect(screen.getByText("1 of 5")).toBeTruthy();
+});
+
+test("search starts again when the history changes, but not when a file does", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { takeRequests } = await open(repository);
+  await searchFor("order");
+  fireEvent.keyDown(searchBox(), { key: "Enter" });
+  Object.assign(repository, { state: { ...repository.state, changedFiles: 5 }, fingerprint: "f2" });
+  takeRequests();
+  await wait(3_000);
+  expect(takeRequests()).not.toContain("graph.search");
+
+  const commit = { ...repository.commits[0], hash: "new", parents: [], subject: "Another order" };
+  Object.assign(repository, { commits: [commit, ...repository.commits], fingerprint: "f3", tips: "t2" });
+  await wait(3_000);
+  await wait(200);
+  // The same commit stays the current one.
+  expect(screen.getByText("3 of 6")).toBeTruthy();
+  expect(currentRow()).toContain("Round order totals");
+});
+
+test("a switch to another repository closes the search and the details, and drops their answers", async () => {
+  const fake = fakeHost({
+    a: fakeRepository(ordersApi(), "first"),
+    b: { ...fakeRepository(detachedOrdersApi(), "second"), tips: "t2" },
+  });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  await searchFor("order");
+  const { "graph.search": search, "commit.details": read } = fake.answers;
+  const slow = deferred<void>();
+  fake.answers["graph.search"] = async (input) => slow.promise.then(() => search(input));
+  fake.answers["commit.details"] = async (input) => slow.promise.then(() => read(input));
+  await searchFor("page");
+  await click(rowOf("Release 2.3.1").querySelector("button")!);
+  await fake.focus("b");
+  slow.resolve();
+  await settle();
+  expect(title()).toBe("second");
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByRole("region", { name: "Commit details" })).toBeNull();
+  expect(graph().querySelector(".row-faded")).toBeNull();
+});
+
+const tagTexts = () =>
+  [...graph().querySelectorAll(".label-tag")].map((label) => label.lastElementChild?.parentElement?.textContent);
+
+test("a refresh fetches, compares the tags and says that it is done", async () => {
+  const { takeRequests } = await open(fakeRepository(ordersApi()));
+  expect(tagTexts()).toEqual([
+    "Tag, remote not read yet: v2.4.0-rc.1?",
+    "Tag, remote not read yet: v2.3.1?",
+    "Tag, remote not read yet: v2.3.0?",
+  ]);
+  takeRequests();
+  await click(button("Fetch all remotes"));
+  expect(takeRequests()).toEqual(["remote.fetch", "repo.check"]);
+  expect(tagTexts()).toEqual([
+    "Tag, only on this machine: v2.4.0-rc.1local",
+    "Tag, same on the remote: v2.3.1",
+    "Tag, different on the remote: v2.3.0differs",
+  ]);
+  expect(screen.getByText("Fetched origin")).toBeTruthy();
+  await wait(2_600);
+  expect(screen.queryByText("Fetched origin")).toBeNull();
+});
+
+test("a refresh goes on after a remote that fails, and names only that one", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state.remotes = ["mirror", "origin"];
+  const { answers } = await open(repository);
+  const fetchNow = answers["remote.fetch"];
+  answers["remote.fetch"] = async (input) =>
+    input.remote === "mirror"
+      ? { ok: false, error: { ...offline, code: "auth_failed", detail: "denied" } }
+      : fetchNow(input);
+  await click(button("Fetch all remotes"));
+  const toast = screen.getByText("Could not fetch mirror").closest<HTMLElement>("[role=status]")!;
+  expect(toast.textContent).toContain("origin is up to date. mirror refused the sign-in on this machine.");
+  expect(within(toast).getByText("denied")).toBeTruthy();
+  expect(tagTexts()).toContain("Tag, same on the remote: v2.3.1");
+  await wait(60_000);
+  await click(button("Dismiss"));
+  expect(screen.queryByText("Could not fetch mirror")).toBeNull();
+});
+
+test("a refresh looks for changes again when a check was already running, and does not start twice", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers, takeRequests } = await open(repository);
+  const { "repo.check": check, "remote.fetch": fetchNow } = answers;
+  const slowFetch = deferred<void>();
+  answers["remote.fetch"] = async (input) => slowFetch.promise.then(() => fetchNow(input));
+  takeRequests();
+  await click(button("Fetch all remotes"));
+  await click(button("Fetch all remotes"));
+  expect(takeRequests()).toEqual(["remote.fetch"]);
+
+  // This check looked before the fetch changed anything.
+  const slowCheck = deferred<void>();
+  answers["repo.check"] = async () => slowCheck.promise.then(() => ({ ok: true, value: { changed: false } }));
+  await wait(3_000);
+  answers["repo.check"] = check;
+  const commits = repository.commits.map((commit) => ({ ...commit, author: "Someone else" }));
+  Object.assign(repository, { commits, fingerprint: "f2", tips: "t2" });
+  slowFetch.resolve();
+  await settle();
+  slowCheck.resolve();
+  await settle();
+  expect(rowOf("Release 2.3.1").textContent).toContain("Someone else");
+});
+
+test("a refresh that ends after a switch belongs to its own repository", async () => {
+  const fake = fakeHost({
+    a: fakeRepository(ordersApi(), "first"),
+    b: { ...fakeRepository(ordersApi(), "second"), tips: "t2" },
+  });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  const fetchNow = fake.answers["remote.fetch"];
+  const slow = deferred<void>();
+  fake.answers["remote.fetch"] = async (input) => slow.promise.then(() => fetchNow(input));
+  await click(button("Fetch all remotes"));
+  await fake.focus("b");
+  slow.resolve();
+  await settle();
+  expect(screen.queryByText("Fetched origin")).toBeNull();
+  expect(tagTexts()).toContain("Tag, remote not read yet: v2.3.1?");
+  await fake.focus("a");
+  expect(tagTexts()).toContain("Tag, same on the remote: v2.3.1");
+});
+
+test("the strip of a page that keeps failing stays while the checks work", async () => {
+  const { answers } = await open(fakeRepository(largeOrdersApi(450)));
+  const page = answers["graph.page"];
+  answers["graph.page"] = async () => ({ ok: false, error: offline });
+  fireEvent.scroll(graph(), { target: { scrollTop: 290 * 44 } });
+  await settle();
+  const strip = screen.getByRole("status");
+  expect(strip.textContent).toContain("Could not read older commits.");
+  const parent = strip.parentElement!;
+  let removed = 0;
+  const observer = new MutationObserver(
+    (records) => (removed += records.flatMap((each) => [...each.removedNodes]).length),
+  );
+  observer.observe(parent, { childList: true });
+  await wait(9_000);
+  observer.disconnect();
+  expect(removed).toBe(0);
+  expect(screen.getByRole("status")).toBe(strip);
+  answers["graph.page"] = page;
+  await wait(3_000);
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(rowOf("Older change 290")).toBeTruthy();
+});
+
+/** Runs `change` after the first part of the search has been read and before the next one is. */
+function betweenParts(answers: Answers, change: () => void) {
+  const search = answers["graph.search"];
+  answers["graph.search"] = async (input) => {
+    if (input.skip > 0) {
+      answers["graph.search"] = search;
+      change();
+    }
+    return search(input);
+  };
+}
+
+test("a search starts again when the history changes between two parts", async () => {
+  const repository = fakeRepository(largeOrdersApi(6_000));
+  const { answers } = await open(repository);
+  const [first] = repository.commits;
+  betweenParts(answers, () => {
+    const commit = { ...first, hash: "new", parents: [first.hash], subject: "Older change 5900 again" };
+    Object.assign(repository, { commits: [commit, ...repository.commits], fingerprint: "f2", tips: "t2" });
+  });
+  await searchFor("Older change 5900");
+  await wait(200);
+  expect(screen.getByText("1 of 2")).toBeTruthy();
+  expect(currentRow()).toContain("Older change 5900 again");
+  expect(screen.queryByText(/^Searching/)).toBeNull();
+});
+
+test("a search ends also when the history changes between two parts and then changes back", async () => {
+  const repository = fakeRepository(largeOrdersApi(6_000));
+  const { answers } = await open(repository);
+  const check = answers["repo.check"];
+  answers["repo.check"] = async (input) => {
+    Object.assign(repository, { fingerprint: "f1", tips: "t1" });
+    return check(input);
+  };
+  betweenParts(answers, () => Object.assign(repository, { fingerprint: "f2", tips: "t2" }));
+  await searchFor("Older change 5900");
+  await wait(10_000);
+  expect(screen.queryByText(/^Searching/)).toBeNull();
+  expect(screen.getByText("1 of 1")).toBeTruthy();
+});
+
+test("closing the search stops it before the next part", async () => {
+  const { answers, takeRequests } = await open(fakeRepository(largeOrdersApi(12_000)));
+  const search = answers["graph.search"];
+  const slow = deferred<void>();
+  answers["graph.search"] = async (input) => {
+    if (input.skip > 0) await slow.promise;
+    return search(input);
+  };
+  takeRequests();
+  await searchFor("order");
+  expect(takeRequests()).toEqual(["graph.search", "graph.search"]);
+  await click(button("Close search"));
+  slow.resolve();
+  await settle();
+  expect(takeRequests()).toEqual([]);
+  expect(screen.queryByText(/^Searching/)).toBeNull();
+});
+
+test("a search that fails in a later part keeps what it has found", async () => {
+  const { answers } = await open(fakeRepository(largeOrdersApi(6_000)));
+  const search = answers["graph.search"];
+  answers["graph.search"] = async (input) => (input.skip > 0 ? { ok: false, error: offline } : search(input));
+  await searchFor("order");
+  expect(screen.getByText("1 of 5")).toBeTruthy();
+  expect(screen.getByText(/^The search stopped/)).toBeTruthy();
+});
+
+test("search marks characters that mean something in a pattern as they are", async () => {
+  const repository = fakeRepository(ordersApi());
+  const subject = "Fix a.c (x|y) [1-2] $HOME\\n */ {3}^?+";
+  repository.commits[0] = { ...repository.commits[0], subject };
+  await open(repository);
+  for (const query of [subject, "a.c", "(x|y)", "[1-2]", "\\n", "*/", "{3}^?+"]) {
+    await searchFor(query);
+    expect([...graph().querySelectorAll("mark")].map((mark) => mark.textContent)).toEqual([query]);
+  }
+  await searchFor("a-c");
+  expect(graph().querySelector("mark")).toBeNull();
+});
+
+test("Enter that ends the composition of a character does not go to the next match", async () => {
+  await open(fakeRepository(ordersApi()));
+  await searchFor("order");
+  fireEvent.keyDown(searchBox(), { key: "Enter", isComposing: true });
+  expect(screen.getByText("1 of 5")).toBeTruthy();
+  fireEvent.keyDown(searchBox(), { key: "Enter" });
+  expect(screen.getByText("2 of 5")).toBeTruthy();
+});
+
+test("details that arrive after the history has changed are shown", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  const read = answers["commit.details"];
+  const slow = deferred<void>();
+  answers["commit.details"] = async (input) => slow.promise.then(() => read(input));
+  await click(rowOf("Release 2.3.1").querySelector("button")!);
+  const commit = { ...repository.commits[0], hash: "new", parents: [], subject: "Newest" };
+  Object.assign(repository, { commits: [commit, ...repository.commits], fingerprint: "f2", tips: "t2" });
+  await wait(3_000);
+  expect(rowOf("Newest")).toBeTruthy();
+  slow.resolve();
+  await settle();
+  expect(within(details()).getByRole("heading", { level: 2 }).textContent).toBe("Release 2.3.1");
+  expect(within(details()).getByText("1 file changed")).toBeTruthy();
+});
+
+test("tags are compared with the remote that the current branch follows now", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { state } = repository;
+  state.remotes = ["origin", "team"];
+  const { answers } = await open(repository);
+  const fetchNow = answers["remote.fetch"];
+  answers["remote.fetch"] = async (input) =>
+    input.remote === "team" ? { ok: true, value: { tags: [], truncated: false } } : fetchNow(input);
+  await click(button("Fetch all remotes"));
+  expect(tagTexts()).toContain("Tag, same on the remote: v2.3.1");
+
+  const [current, ...others] = state.branches;
+  const branches = [{ ...current, upstream: { ...current.upstream!, remote: "team" } }, ...others];
+  Object.assign(repository, { state: { ...state, branches }, fingerprint: "f2" });
+  await wait(3_000);
+  expect(tagTexts()).toContain("Tag, only on this machine: v2.3.1local");
+
+  Object.assign(repository, { state: { ...state, remotes: [] }, fingerprint: "f3" });
+  await wait(3_000);
+  expect(tagTexts()).toContain("Tag: v2.3.1");
+});
+
+test("a refresh that fails for every remote says why and keeps the tags of the one before", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state.remotes = ["mirror", "origin"];
+  const { answers } = await open(repository);
+  await click(button("Fetch all remotes"));
+  answers["remote.fetch"] = async ({ remote }) => ({
+    ok: false,
+    error: remote === "mirror" ? { code: "timeout", message: "x" } : offline,
+  });
+  await click(button("Fetch all remotes"));
+  const toast = screen.getByText("Could not fetch mirror and origin").closest("[role=status]")!;
+  expect(toast.textContent).toContain(`mirror did not answer in time. origin: ${offline.message}`);
+  expect(toast.textContent).not.toContain("up to date");
+  expect(tagTexts()).toContain("Tag, same on the remote: v2.3.1");
+});
+
+test("a refresh without a remote says so and still looks for changes", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state.remotes = [];
+  const { takeRequests } = await open(repository);
+  takeRequests();
+  await click(button("Fetch all remotes"));
+  expect(takeRequests()).toEqual(["repo.check"]);
+  expect(screen.getByText("There is no remote to fetch")).toBeTruthy();
 });

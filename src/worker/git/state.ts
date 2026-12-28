@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import type { GraphPage, RepoState, Worktree } from "../../protocol";
+import type { GraphPage, RepoState, SearchInput, SearchPart, Worktree } from "../../protocol";
 import { fitting, jsonBytes, RESPONSE_BUDGET } from "./budget";
-import { readLog } from "./log";
+import { readLog, searchLog } from "./log";
 import { readRefs, splitRemotePath, type Refs } from "./refs";
 import { listRemotes } from "./remote";
 import type { Repo } from "./repo";
@@ -52,9 +52,23 @@ export async function readGraphPage(
   { skip, limit }: { skip: number; limit: number },
   signal?: AbortSignal,
 ): Promise<GraphPage> {
-  const [refs, worktrees] = await Promise.all([readRefs(repo, { track: false }, signal), listWorktrees(repo, signal)]);
-  const tips = tipCommits(refs, worktrees);
+  const tips = await readTips(repo, signal);
   return { ...(await readLog(repo, { tips, skip, limit }, signal)), tips: digest(tips) };
+}
+
+export async function searchGraph(
+  repo: Repo,
+  input: Omit<SearchInput, "workspaceId">,
+  signal?: AbortSignal,
+): Promise<SearchPart> {
+  const { query, include, skip, limit } = input;
+  const tips = await readTips(repo, signal);
+  return { ...(await searchLog(repo, { tips, query, include, skip, limit }, signal)), tips: digest(tips) };
+}
+
+async function readTips(repo: Repo, signal?: AbortSignal): Promise<string[]> {
+  const [refs, worktrees] = await Promise.all([readRefs(repo, { track: false }, signal), listWorktrees(repo, signal)]);
+  return tipCommits(refs, worktrees);
 }
 
 type Snapshot = { refs: Refs; worktrees: Worktree[]; status: Awaited<ReturnType<typeof readStatus>> };

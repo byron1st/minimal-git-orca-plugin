@@ -1,6 +1,15 @@
 import type { PluginRequestInput, PluginRequestOutput } from "orca";
 import type { AppError, Result } from "../../protocol";
-import { detachedOrdersApi, emptyOrdersApi, largeOrdersApi, ordersApi, type DevRepository } from "./devData";
+import {
+  detachedOrdersApi,
+  detailsOf,
+  emptyOrdersApi,
+  largeOrdersApi,
+  ordersApi,
+  originTags,
+  searchCommits,
+  type DevRepository,
+} from "./devData";
 import "./devTheme.css";
 import type { PanelHost, RequestName, ViewSettings } from "./types";
 
@@ -19,8 +28,29 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
   "git-old": () => ({
     "repo.open": fail({ code: "git_missing", message: "Git is too old.", detail: "git version 2.25.1" }),
   }),
+  "fetch-partial": () => {
+    const orders = ordersApi();
+    const handlers = serve({ ...orders, state: { ...orders.state, remotes: ["origin", "mirror"] } });
+    const refuse = fail({
+      code: "auth_failed",
+      message: "The remote did not accept the Git login of this machine.",
+      detail: "git@mirror.example.com: Permission denied (publickey).",
+    });
+    return {
+      ...handlers,
+      "remote.fetch": (input) => (input.remote === "mirror" ? refuse() : handlers["remote.fetch"](input)),
+    };
+  },
   loading: () => ({ ...serve(remoteOrdersApi()), "repo.state": () => new Promise(() => undefined) }),
   remote: () => serve(remoteOrdersApi()),
+  /** The search never gets past its first part. */
+  searching: () => {
+    const handlers = serve(largeOrdersApi(10_000));
+    return {
+      ...handlers,
+      "graph.search": (input) => (input.skip > 0 ? new Promise(() => undefined) : handlers["graph.search"](input)),
+    };
+  },
   stale: () => ({
     ...serve(remoteOrdersApi()),
     "repo.check": fail({ code: "host_unreachable", message: "The host does not answer." }),
@@ -59,7 +89,8 @@ export function createDevHost(): PanelHost {
 }
 
 /** Answers like the worker would for this repository. */
-function serve({ repo, state, commits }: DevRepository): Handlers {
+function serve(repository: DevRepository): Handlers {
+  const { repo, state, commits } = repository;
   const version = { fingerprint: "1", tips: "1" };
   return {
     "repo.open": async () => ok(repo),
@@ -67,6 +98,9 @@ function serve({ repo, state, commits }: DevRepository): Handlers {
     "repo.check": async ({ fingerprint }) => ok({ changed: fingerprint !== version.fingerprint }),
     "graph.page": async ({ skip, limit }) =>
       ok({ commits: commits.slice(skip, skip + limit), done: skip + limit >= commits.length, tips: version.tips }),
+    "graph.search": async (input) => ok({ ...searchCommits(repository, input), tips: version.tips }),
+    "commit.details": async ({ hash }) => ok(detailsOf(repository, hash)),
+    "remote.fetch": async ({ remote }) => ok(remote === "origin" ? originTags() : { tags: [], truncated: false }),
   };
 }
 

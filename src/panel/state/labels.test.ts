@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
-import { ordersApi } from "../host/devData";
-import { fittingLabels, labelsByCommit } from "./labels";
+import type { RemoteTags } from "../../protocol";
+import { ordersApi, originTags } from "../host/devData";
+import { defaultRemote, fittingLabels, labelsByCommit } from "./labels";
 
 const settings = { showRemoteBranches: true, showTags: true };
 const version = { fingerprint: "", tips: "" };
@@ -35,4 +36,38 @@ test("shows all labels or only the first", () => {
   const release = labelsByCommit({ ...state, ...version }, settings).get(state.branches[4].commit)!;
   expect(fittingLabels(release, 380 - 66 - 12)).toEqual(release);
   expect(fittingLabels(release, 280 - 66 - 12)).toEqual([release[0]]);
+});
+
+test("compares tags with the remote of the current branch, else with origin, else with the first", () => {
+  const { state } = ordersApi();
+  const remotes = ["fork", "origin", "team"];
+  const [branch] = state.branches;
+  const at = (upstreamRemote: string, names = remotes) =>
+    defaultRemote({
+      ...{ ...state, ...version, remotes: names },
+      branches: [{ ...branch, upstream: { ...branch.upstream!, remote: upstreamRemote } }],
+    });
+  expect(at("team")).toBe("team");
+  // A branch that follows a local one has the remote `.`.
+  expect(at(".")).toBe("origin");
+  expect(at("gone", ["fork", "team"])).toBe("fork");
+  expect(at("origin", [])).toBeNull();
+});
+
+test("the status of a tag needs a remote, and stays open for tags that a cut list may lack", () => {
+  const { state } = ordersApi();
+  const tagsOf = (remotes: string[], remoteTags?: RemoteTags) =>
+    [...labelsByCommit({ ...state, ...version, remotes }, settings, remoteTags).values()]
+      .flat()
+      .filter(({ kind }) => kind === "tag")
+      .map(({ name, status, note }) => [name, status, note]);
+  expect(tagsOf([])).toContainEqual(["v2.4.0-rc.1", undefined, undefined]);
+  expect(tagsOf(["origin"])).toContainEqual(["v2.4.0-rc.1", "unknown", "?"]);
+  expect(tagsOf(["origin"], { ...originTags(), truncated: true })).toEqual(
+    expect.arrayContaining([
+      ["v2.4.0-rc.1", "unknown", "?"],
+      ["v2.3.1", "same", undefined],
+      ["v2.3.0", "differs", "differs"],
+    ]),
+  );
 });

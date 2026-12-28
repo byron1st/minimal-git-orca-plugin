@@ -1,16 +1,16 @@
 import type { PanelHost } from "../host/types";
+import { useRefresh } from "../state/refresh";
 import { useRepository } from "../state/repository";
 import { useViewSettings } from "../state/viewSettings";
-import GraphView from "./GraphView";
-import { BranchBar, RepoBar } from "./Header";
+import { RepoBar } from "./Header";
 import Loading from "./Loading";
-import { Failure, NoRepository, Notice } from "./Notice";
-import StaleStrip from "./StaleStrip";
-import ViewOptions from "./ViewOptions";
+import { Failure, NoRepository } from "./Notice";
+import RepositoryView from "./RepositoryView";
 
 export default function App({ host }: { host: PanelHost }) {
   const { view, loadMore, check, retry } = useRepository(host);
   const [settings, toggleSetting] = useViewSettings(host);
+  const refresh = useRefresh(host, check);
 
   switch (view.kind) {
     case "none":
@@ -33,35 +33,19 @@ export default function App({ host }: { host: PanelHost }) {
           <Failure error={view.error} host={view.repo.host} onRetry={retry} />
         </>
       );
-    case "ready": {
-      const { repo, state, graph, stale } = view;
-      const isEmpty = graph.commits.length === 0;
+    case "ready":
       return (
-        <>
-          <div className={isEmpty ? "divided" : undefined}>
-            <RepoBar repo={repo}>{!isEmpty && <ViewOptions settings={settings} onToggle={toggleSetting} />}</RepoBar>
-          </div>
-          {!isEmpty && <BranchBar state={state} />}
-          {stale && <StaleStrip stale={stale} host={repo.host} onRetry={check} />}
-          {isEmpty ? (
-            <Notice
-              icon="branch"
-              title="No commits yet"
-              text={`The graph starts with the first commit${state.head.kind === "unborn" ? ` on ${state.head.name}` : ""}.`}
-            />
-          ) : (
-            <GraphView
-              key={repo.key}
-              graph={graph}
-              state={state}
-              settings={settings}
-              stale={stale !== null}
-              onNearEnd={loadMore}
-            />
-          )}
-        </>
+        <RepositoryView
+          key={view.repo.key}
+          host={host}
+          view={view}
+          settings={settings}
+          onToggleSetting={toggleSetting}
+          refresh={refresh}
+          loadMore={loadMore}
+          check={check}
+        />
       );
-    }
     default: {
       const _exhaustive: never = view;
       return _exhaustive;

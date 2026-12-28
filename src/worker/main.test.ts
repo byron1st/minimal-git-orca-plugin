@@ -1,9 +1,10 @@
-import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { mockHost, mountWorker, type TestWorker } from "orca/testing";
 import { expect, test, vi } from "vitest";
 import { cloneRepo, initRepo, newPath, openTestRepo, type TestRepo } from "../../test/gitRepo";
-import type { Result } from "../protocol";
+import type { Result, SearchPart } from "../protocol";
 import * as main from "./main";
 
 type Row = { path: string; hostId?: string | null };
@@ -50,6 +51,14 @@ test("rejects invalid input without looking at a workspace", async () => {
   for (const wrong of [{ skip: -1 }, { skip: 0.5 }, { limit: 0 }, { limit: 1001 }, { limit: "--all" as never }]) {
     await expect(worker.request("graph.page", { ...page, ...wrong })).rejects.toMatchObject(invalid);
   }
+  const search = { ...page, query: "x", include: [] };
+  for (const wrong of [{ query: "" }, { query: "x".repeat(1001) }, { include: ["--all"] }, { limit: 5001 }]) {
+    await expect(worker.request("graph.search", { ...search, ...wrong })).rejects.toMatchObject(invalid);
+  }
+  for (const hash of ["", "HEAD", "--all", "abc1234"]) {
+    await expect(worker.request("commit.details", { workspaceId: "w0", hash })).rejects.toMatchObject(invalid);
+  }
+  await expect(worker.request("remote.fetch", { workspaceId: "w0", remote: "" })).rejects.toMatchObject(invalid);
 });
 
 test("repo.open describes the repository of a folder, a subfolder, a symlink and a worktree", async () => {
@@ -527,4 +536,404 @@ test("repo.state does not fetch the missing folders of a treeless clone", async 
   const result = await (await mount(clone.path)).request("repo.state", { workspaceId: "w0" });
   expect(result).toMatchObject({ ok: false, error: { code: "git_failed" } });
   expect(missing()).toBe(1);
+});
+
+const readDetails = async (worker: TestWorker, hash: string) =>
+  valueOf(await worker.request("commit.details", { workspaceId: "w0", hash }));
+
+test("commit.details describes a first commit, a rename, a binary file and a merge", async () => {
+  const repo = initRepo();
+  mkdirSync(join(repo.path, "a folder"));
+  repo.write("a folder/old\tname", "1\n2\n3\n4\n5\n");
+  repo.write("image", "a\0b");
+  repo.git("add", ".");
+  const first = repo.commit("first");
+  repo.git("mv", "a folder/old\tname", "새 이름\n");
+  repo.write("새 이름\n", "1\n2\n3\n4\n5\n6\n");
+  repo.write("image", "a\0c");
+  repo.git("add", ".");
+  const author = "--author=Grace <grace@example.com>";
+  repo.git("commit", "--quiet", author, "-m", "Second\n\nWhy it was\nneeded.\n\nSigned-off-by: x");
+  const second = repo.git("rev-parse", "HEAD");
+  repo.git("switch", "--quiet", "-c", "topic", first);
+  repo.write("topic", "1\n");
+  repo.git("add", ".");
+  const topic = repo.commit("topic");
+  repo.git("switch", "--quiet", "main");
+  repo.git("merge", "--quiet", "--no-ff", "-m", "merge", "topic");
+  // None of these may change the answer.
+  repo.git("config", "diff.renames", "false");
+  repo.git("config", "log.showSignature", "true");
+  const worker = await mount(repo.path);
+
+  const root = await readDetails(worker, first);
+  expect(root).toMatchObject({ hash: first, parents: [], subject: "first", body: "" });
+  expect(root.committer).toEqual(root.author);
+  expect(root.changes).toEqual({
+    files: [
+      { path: "a folder/old\tname", lines: { added: 5, deleted: 0 } },
+      { path: "image", lines: "binary" },
+    ],
+    fileCount: 2,
+    added: 5,
+    deleted: 0,
+  });
+
+  expect(await readDetails(worker, second)).toEqual({
+    hash: second,
+    parents: [first],
+    subject: "Second",
+    body: "Why it was\nneeded.\n\nSigned-off-by: x",
+    author: { name: "Grace", email: "grace@example.com", at: expect.any(Number) },
+    committer: { name: "Ada", email: "ada@example.com", at: expect.any(Number) },
+    changes: {
+      files: expect.arrayContaining([
+        { path: "image", lines: "binary" },
+        { oldPath: "a folder/old\tname", path: "새 이름\n", lines: { added: 1, deleted: 0 } },
+      ]),
+      fileCount: 2,
+      added: 1,
+      deleted: 0,
+    },
+  });
+
+  const merge = await readDetails(worker, repo.git("rev-parse", "HEAD"));
+  expect(merge.parents).toEqual([second, topic]);
+  expect(merge.changes?.files).toEqual([{ path: "topic", lines: { added: 1, deleted: 0 } }]);
+
+  const missing = await worker.request("commit.details", { workspaceId: "w0", hash: "0".repeat(40) });
+  expect(missing).toMatchObject({ ok: false, error: { code: "git_failed" } });
+});
+
+test("commit.details lists 500 files and counts them all, and always fits in a response", async () => {
+  const repo = initRepo();
+  const blob = repo.gitWith({ input: "1\n" }, "hash-object", "-w", "--stdin");
+  const stage = (name: (index: number) => string) =>
+    repo.gitWith(
+      { input: Array.from({ length: 501 }, (_, index) => `100644 ${blob}\t${name(index)}\n`).join("") },
+      "update-index",
+      "--index-info",
+    );
+  stage((index) => `short/${index}`);
+  const short = repo.commit("short names");
+  const folder = Array(12).fill("가".repeat(80)).join("/");
+  stage((index) => `${folder}/${index}`);
+  repo.git("commit", "--quiet", "-m", "long names", "-m", "\u0001".repeat(60_000));
+  const long = repo.git("rev-parse", "HEAD");
+
+  const worker = await mount(repo.path);
+  const { changes } = await readDetails(worker, short);
+  expect(changes).toMatchObject({ fileCount: 501, added: 501, deleted: 0 });
+  expect(changes?.files).toHaveLength(500);
+  const details = await readDetails(worker, long);
+  expect(Buffer.byteLength(JSON.stringify(details))).toBeLessThan(1024 * 1024);
+  expect(details.changes?.fileCount).toBe(501);
+  expect(details.changes?.files.length).toBeGreaterThan(50);
+  expect(details.body.endsWith("…")).toBe(true);
+});
+
+test("commit.details of a partial clone shows what is here and does not contact the remote", async () => {
+  const origin = initRepo();
+  origin.git("config", "uploadpack.allowFilter", "true");
+  origin.write("file", "1\n");
+  origin.git("add", ".");
+  origin.commit("first");
+  origin.write("file", "2\n");
+  origin.git("add", ".");
+  const second = origin.commit("second");
+  const blobless = cloneRepo(origin, "--filter=blob:none", "--no-checkout");
+  const treeless = cloneRepo(origin, "--filter=tree:0", "--no-checkout");
+  const missing = () =>
+    [blobless, treeless].map((clone) => clone.git("rev-list", "--objects", "--missing=print", "HEAD").match(/^\?/gm));
+  const before = missing();
+
+  const withNames = await readDetails(await mount(blobless.path), second);
+  expect(withNames).toMatchObject({ subject: "second", changes: { fileCount: 1 } });
+  expect(withNames.changes?.files).toEqual([{ path: "file", lines: "unknown" }]);
+  const withoutNames = await readDetails(await mount(treeless.path), second);
+  expect(withoutNames).toMatchObject({ subject: "second", changes: null });
+  expect(missing()).toEqual(before);
+});
+
+test("graph.search finds messages, hashes and given commits, part by part, at their place in the graph", async () => {
+  const { repo } = tangledRepo();
+  repo.git("commit", "--quiet", "--allow-empty", "-m", "Résumé a.c", "-m", "needle in the BODY");
+  const worker = await mount(repo.path);
+  const { commits, tips } = await readPage(worker);
+  const rowOf = (subject: string) => commits.findIndex((commit) => commit.subject === subject);
+  const search = async (query: string, options: Partial<{ include: string[]; skip: number; limit: number }> = {}) =>
+    valueOf(
+      await worker.request("graph.search", {
+        ...{ workspaceId: "w0", query, include: [], skip: 0, limit: 5000 },
+        ...options,
+      }),
+    );
+  const rows = ({ matches }: SearchPart) => matches.map(({ position }) => position);
+
+  const topics = await search("TOPIC");
+  expect(topics).toMatchObject({ scanned: commits.length, total: commits.length, done: true, tips });
+  expect(rows(topics)).toEqual(["merge topic", "topic 2", "topic 1"].map(rowOf).sort((a, b) => a - b));
+  for (const { hash, position } of topics.matches) expect(commits[position].hash).toBe(hash);
+
+  expect(rows(await search("Needle in the body"))).toEqual([rowOf("Résumé a.c")]);
+  expect(rows(await search("RÉSUMÉ"))).toEqual([rowOf("Résumé a.c")]);
+  // The text as it is, not a pattern.
+  expect(rows(await search("a.c"))).toEqual([rowOf("Résumé a.c")]);
+  expect(rows(await search("a.*c"))).toEqual([]);
+  expect(rows(await search("--all"))).toEqual([]);
+
+  const root = commits[rowOf("root")].hash;
+  expect(rows(await search(root.slice(0, 7).toUpperCase()))).toEqual([rowOf("root")]);
+  expect(rows(await search(root.slice(1, 9)))).toEqual([]);
+  expect(rows(await search("no such text", { include: [root] }))).toEqual([rowOf("root")]);
+
+  const parts: SearchPart[] = [];
+  while (!parts.at(-1)?.done) {
+    const skip = parts.reduce((sum, { scanned }) => sum + scanned, 0);
+    parts.push(await search("topic", { skip, limit: 4 }));
+  }
+  expect(parts.flatMap(({ matches }) => matches)).toEqual(topics.matches);
+  expect(parts.map(({ total }) => total)).toEqual([commits.length, null, null]);
+
+  const empty = await (
+    await mount(initRepo().path)
+  ).request("graph.search", {
+    ...{ workspaceId: "w0", query: "x", include: [], skip: 0, limit: 5000 },
+  });
+  expect(valueOf(empty)).toMatchObject({ matches: [], scanned: 0, total: 0, done: true });
+});
+
+const fetchFrom = (worker: TestWorker, remote = "origin") =>
+  worker.request("remote.fetch", { workspaceId: "w0", remote });
+
+/** A bare remote, a clone of it, and another clone that pushes to it. */
+function sharedRepo() {
+  const seed = initRepo();
+  seed.commit("first");
+  seed.git("branch", "old");
+  seed.git("tag", "same");
+  seed.git("tag", "moved");
+  const bare = cloneRepo(seed, "--bare");
+  const repo = cloneRepo(bare);
+  const other = cloneRepo(bare);
+  return { bare, repo, other };
+}
+
+/** `extraRefspec` is one that would make `--prune` delete local tags. */
+test.each([[null], ["+refs/tags/*:refs/tags/*"]])(
+  "remote.fetch brings news, drops deleted branches, keeps local tags and compares them (%s)",
+  async (extraRefspec) => {
+    const { repo, other } = sharedRepo();
+    if (extraRefspec) repo.git("config", "--add", "remote.origin.fetch", extraRefspec);
+    repo.git("config", "fetch.pruneTags", "true");
+    repo.git("tag", "mine");
+    repo.git("tag", "-f", "-a", "-m", "note", "moved");
+    const mine = repo.git("rev-parse", "refs/tags/moved");
+    other.git("push", "--quiet", "origin", ":old");
+    const theirs = other.commit("theirs");
+    other.git("tag", "-a", "-m", "note", "new");
+    other.git("push", "--quiet", "origin", "main", "refs/tags/new");
+
+    const worker = await mount(repo.path);
+    const before = await readState(worker);
+    expect(before.remoteBranches.map(({ branch }) => branch)).toContain("old");
+    const { tags, truncated } = valueOf(await fetchFrom(worker));
+    const after = await readState(worker);
+    expect(after.head).toEqual(before.head);
+    expect(after.remoteBranches).toEqual([{ remote: "origin", branch: "main", commit: theirs }]);
+    expect(after.tags.map(({ name }) => name).sort()).toEqual(["mine", "moved", "new", "same"]);
+    expect(repo.git("rev-parse", "refs/tags/moved")).toBe(mine);
+
+    expect(truncated).toBe(false);
+    const remoteIds = new Map(tags.map(({ name, objectId }) => [name, objectId]));
+    const compared = after.tags.map(({ name, objectId }) => [
+      name,
+      remoteIds.get(name),
+      objectId === remoteIds.get(name),
+    ]);
+    expect(compared).toEqual(
+      expect.arrayContaining([
+        ["same", expect.any(String), true],
+        ["new", other.git("rev-parse", "refs/tags/new"), true],
+        ["moved", expect.any(String), false],
+        ["mine", undefined, false],
+      ]),
+    );
+  },
+);
+
+test("remote.fetch reads the tags of a remote whose only refspec is for tags", async () => {
+  const { repo, other } = sharedRepo();
+  repo.git("config", "remote.origin.fetch", "+refs/tags/*:refs/tags/*");
+  repo.git("config", "fetch.prune", "true");
+  repo.git("tag", "mine");
+  other.git("tag", "new");
+  other.git("push", "--quiet", "origin", "refs/tags/new");
+  const worker = await mount(repo.path);
+  valueOf(await fetchFrom(worker));
+  expect((await readState(worker)).tags.map(({ name }) => name).sort()).toEqual(["mine", "moved", "new", "same"]);
+});
+
+test("remote.fetch of one remote does not depend on another that fails", async () => {
+  const { repo, other } = sharedRepo();
+  repo.git("remote", "add", "mirror", newPath("gone"));
+  const theirs = other.commit("theirs");
+  other.git("push", "--quiet", "origin", "main");
+  const worker = await mount(repo.path);
+  expect(await fetchFrom(worker, "mirror")).toMatchObject({
+    ok: false,
+    error: { code: "git_failed", detail: expect.stringContaining("does not appear to be a git repository") },
+  });
+  expect(await fetchFrom(worker, "nowhere")).toMatchObject({ ok: false, error: { code: "git_failed" } });
+  valueOf(await fetchFrom(worker));
+  expect((await readState(worker)).remoteBranches).toContainEqual({ remote: "origin", branch: "main", commit: theirs });
+});
+
+test("remote.fetch does not take another refused ref for a tag that differs", async () => {
+  const { repo, other } = sharedRepo();
+  repo.git("tag", "-f", "-a", "-m", "note", "moved");
+  // Without the `+`, Git refuses the rewritten branch.
+  repo.git("config", "remote.origin.fetch", "refs/heads/*:refs/remotes/origin/*");
+  other.git("commit", "--quiet", "--amend", "--allow-empty", "-m", "rewritten");
+  other.git("push", "--quiet", "--force", "origin", "main");
+  expect(await fetchFrom(await mount(repo.path))).toMatchObject({
+    ok: false,
+    error: { code: "git_failed", detail: expect.stringContaining("non-fast-forward") },
+  });
+});
+
+test("two fetches of one repository do not overlap, also from two worktrees, and no window asks for a login", async () => {
+  const { repo } = sharedRepo();
+  const worktree = newPath();
+  repo.git("worktree", "add", "--quiet", "--detach", worktree);
+  const log = newPath("log");
+  const git = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  fakeGit(`[ "$3" = fetch ] || exec ${git} "$@"
+echo "start $GIT_TERMINAL_PROMPT <$GIT_ASKPASS> $SSH_ASKPASS_REQUIRE" >> ${log}; sleep 0.3; echo end >> ${log}`);
+  vi.stubEnv("GIT_ASKPASS", "/usr/bin/a-window");
+  const worker = await mount(repo.path, worktree);
+  const both = await Promise.all(
+    ["w0", "w1"].map((workspaceId) => worker.request("remote.fetch", { workspaceId, remote: "origin" })),
+  );
+  both.forEach(valueOf);
+  const start = "start 0 <> never";
+  expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([start, "end", start, "end"]);
+});
+
+test("an empty message moves no field of the commits around it", async () => {
+  const repo = initRepo();
+  const first = repo.commit("first");
+  repo.git("commit", "--quiet", "--allow-empty", "--allow-empty-message", "-m", "");
+  const empty = repo.git("rev-parse", "HEAD");
+  const last = repo.commit("last");
+  const worker = await mount(repo.path);
+  expect(await readDetails(worker, empty)).toMatchObject({
+    ...{ hash: empty, parents: [first], subject: "", body: "" },
+    changes: { files: [], fileCount: 0, added: 0, deleted: 0 },
+  });
+  expect((await readPage(worker)).commits.map(({ hash, subject }) => [hash, subject])).toEqual([
+    [last, "last"],
+    [empty, ""],
+    [first, "first"],
+  ]);
+  const found = await worker.request("graph.search", {
+    ...{ workspaceId: "w0", query: "first", include: [], skip: 0, limit: 5000 },
+  });
+  expect(valueOf(found).matches).toEqual([{ hash: first, position: 2 }]);
+});
+
+test("commit.details reads a message in another encoding and file names that are not UTF-8", async () => {
+  const repo = initRepo();
+  const blob = repo.gitWith({ input: "1\n" }, "hash-object", "-w", "--stdin");
+  const gitWithBytes = (input: string, ...argv: string[]) =>
+    execFileSync("git", ["-C", repo.path, ...argv], { input: Buffer.from(input, "latin1") });
+  // Only through the index: macOS does not take such names in a folder.
+  gitWithBytes(`100644 ${blob}\tcaf\xe9\x00100644 ${blob}\tplain\x00`, "update-index", "-z", "--index-info");
+  gitWithBytes("Caf\xe9\n\nD\xe9j\xe0 vu", "-c", "i18n.commitEncoding=ISO-8859-1", "commit", "--quiet", "-F", "-");
+  const details = await readDetails(await mount(repo.path), repo.git("rev-parse", "HEAD"));
+  expect(details).toMatchObject({ subject: "Café", body: "Déjà vu" });
+  expect(details.changes).toEqual({
+    files: [
+      { path: "caf\ufffd", lines: { added: 1, deleted: 0 } },
+      { path: "plain", lines: { added: 1, deleted: 0 } },
+    ],
+    ...{ fileCount: 2, added: 2, deleted: 0 },
+  });
+});
+
+test.each([[null], ["all"]])("commit.details lists a submodule that moved, with ignore = %s", async (ignore) => {
+  const library = initRepo();
+  const before = library.commit("before");
+  const after = library.commit("after");
+  const repo = initRepo();
+  const settings = `[submodule "lib"]\n\tpath = lib\n\turl = ${library.path}\n${ignore ? `\tignore = ${ignore}\n` : ""}`;
+  repo.write(".gitmodules", settings);
+  repo.git("add", ".gitmodules");
+  repo.git("update-index", "--add", "--cacheinfo", `160000,${before},lib`);
+  repo.commit("a submodule");
+  repo.git("update-index", "--cacheinfo", `160000,${after},lib`);
+  const moved = repo.commit("move the submodule");
+  const { changes } = await readDetails(await mount(repo.path), moved);
+  expect(changes?.files).toEqual([{ path: "lib", lines: { added: 1, deleted: 1 } }]);
+});
+
+test("remote.fetch keeps local tags when the remote has no refspec, as in a bare clone", async () => {
+  const { repo } = sharedRepo();
+  repo.git("config", "--unset-all", "remote.origin.fetch");
+  repo.git("tag", "mine");
+  const worker = await mount(repo.path);
+  valueOf(await fetchFrom(worker));
+  expect((await readState(worker)).tags.map(({ name }) => name).sort()).toEqual(["mine", "moved", "same"]);
+});
+
+test("remote.fetch keeps tags that are only here or differ in a mirror clone", async () => {
+  const { bare, other } = sharedRepo();
+  const mirror = cloneRepo(bare, "--mirror");
+  mirror.git("tag", "mine");
+  mirror.git("tag", "-f", "-a", "-m", "note", "moved");
+  const mine = mirror.git("rev-parse", "refs/tags/moved");
+  const path = newPath();
+  mirror.git("worktree", "add", "--quiet", "--detach", path);
+  const theirs = other.commit("theirs");
+  other.git("tag", "new");
+  other.git("push", "--quiet", "origin", "main", "refs/tags/new");
+
+  const worker = await mount(path);
+  valueOf(await fetchFrom(worker));
+  const { branches, tags } = await readState(worker);
+  expect(branches.find(({ name }) => name === "main")?.commit).toBe(theirs);
+  expect(tags.map(({ name }) => name).sort()).toEqual(["mine", "moved", "new", "same"]);
+  expect(mirror.git("rev-parse", "refs/tags/moved")).toBe(mine);
+});
+
+test("remote.fetch keeps a local branch that a refspec of a bare repository covers", async () => {
+  const { bare } = sharedRepo();
+  const mirror = cloneRepo(bare, "--bare");
+  mirror.git("config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*");
+  const path = newPath();
+  mirror.git("worktree", "add", "--quiet", "-b", "mine", path);
+  const worker = await mount(path);
+  valueOf(await fetchFrom(worker));
+  expect((await readState(worker)).branches.map(({ name }) => name)).toContain("mine");
+});
+
+test("commit.details refuses a hash that is not a commit", async () => {
+  const repo = initRepo();
+  repo.write("file", "text");
+  repo.git("add", ".");
+  repo.commit("first");
+  const hash = repo.git("rev-parse", "HEAD:file");
+  const result = await (await mount(repo.path)).request("commit.details", { workspaceId: "w0", hash });
+  expect(result).toMatchObject({ ok: false, error: { code: "git_failed" } });
+});
+
+/** Git itself leaves the password out of a URL that it can take apart, but not out of the second one. */
+test.each([["s3cret"], ["s3/cret"]])("remote.fetch shows and logs no password of a remote (%s)", async (password) => {
+  const { repo } = sharedRepo();
+  repo.git("config", "http.proxy", "");
+  repo.git("config", "remote.origin.url", `http://ada:${password}@127.0.0.1:1/app.git`);
+  const worker = await mount(repo.path);
+  const result = await fetchFrom(worker);
+  expect(result).toMatchObject({ ok: false, error: { detail: expect.stringContaining("127.0.0.1:1/app.git") } });
+  expect(JSON.stringify([result, worker.logs])).not.toContain("cret");
 });

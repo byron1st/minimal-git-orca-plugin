@@ -90,3 +90,62 @@ test("the rows and lines stay in place in the middle of the graph and fill a tal
     })
     .toBeGreaterThanOrEqual(1500);
 });
+
+const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
+
+test("search finds a commit far below the loaded ones and scrolls to it", async ({ page }) => {
+  await page.goto("/?scenario=large");
+  await button(page, "Find commits").click();
+  await page.getByRole("textbox", { name: "Find commits" }).fill("older change 6789");
+  await expect(page.getByText("1 of 1")).toBeVisible();
+  const row = rows(page).filter({ hasText: "Older change 6789" });
+  await expect(row).toBeInViewport({ ratio: 1 });
+  await expect(row.locator("mark")).toHaveText("Older change 6789");
+
+  await page.getByRole("textbox", { name: "Find commits" }).fill("order");
+  await expect(page.getByText("1 of 5")).toBeVisible();
+  await page.keyboard.press("Enter");
+  await expect(page.getByText("2 of 5")).toBeVisible();
+  await expect(rows(page).filter({ hasText: "Round order totals once" })).toBeInViewport({ ratio: 1 });
+});
+
+test("the details keep the commit in view, copy its hash and lead to its parent", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/");
+  const row = rows(page).filter({ hasText: "Cache product lookups" });
+  await row.click();
+  const details = page.getByRole("region", { name: "Commit details" });
+  await expect(details).toContainText("1 file changed");
+  await expect(row).toBeInViewport({ ratio: 1 });
+  await button(page, "Copy full hash").click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("d7719ab".padEnd(40, "0"));
+
+  await button(page, "62cc0e4").click();
+  await expect(details.getByRole("heading", { level: 2 })).toHaveText("Add the order export endpoint");
+  await expect(rows(page).filter({ hasText: "Add the order export endpoint" })).toBeInViewport({ ratio: 1 });
+  await button(page, "Close details").click();
+  await expect(details).toBeHidden();
+});
+
+test("a hash that cannot be copied is left selected", async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, "clipboard", { value: undefined }));
+  await page.goto("/");
+  await rows(page).filter({ hasText: "Release 2.3.1" }).click();
+  await button(page, "Copy full hash").click();
+  await expect(page.getByText("The hash is selected")).toBeVisible();
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe("e64f7d8".padEnd(40, "0"));
+});
+
+test("a refresh shows how the tags compare, and which remote failed", async ({ page }) => {
+  await page.goto("/?scenario=fetch-partial");
+  const tagged = rows(page).filter({ hasText: "v2.3.0" });
+  await expect(tagged).toContainText("v2.3.0?");
+  await button(page, "Fetch all remotes").click();
+  await expect(tagged).toContainText("v2.3.0differs");
+  const toast = page.getByRole("status").filter({ hasText: "Could not fetch mirror" });
+  await expect(toast).toContainText("origin is up to date. mirror refused the sign-in on this machine.");
+  await toast.getByText("Git output").click();
+  await expect(toast).toContainText("Permission denied (publickey)");
+  await button(page, "Dismiss").click();
+  await expect(toast).toBeHidden();
+});

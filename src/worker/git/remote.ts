@@ -1,8 +1,90 @@
-import { readGit, type Repo } from "./repo";
+import type { RemoteTags } from "../../protocol";
+import { AppFailure } from "../errors";
+import type { RunResult } from "../exec/runner";
+import { fitting, RESPONSE_BUDGET } from "./budget";
+import { readGit, runRemoteGit, type Repo } from "./repo";
+import { withWriteLock } from "./writeLock";
 
 /** Names of the remotes that have a URL. */
 export async function listRemotes(repo: Repo, signal?: AbortSignal): Promise<string[]> {
   const output = await readGit(repo, ["config", "--list", "--name-only", "-z"], { signal });
   const names = output.split("\0").flatMap((key) => /^remote\.(.+)\.url$/s.exec(key)?.[1] ?? []);
   return [...new Set(names)];
+}
+
+const REMOTE_TIMEOUT_MS = 110_000;
+
+/** Fetches from a remote and then reads its tags. Git keeps no record of the tags of a remote. */
+export async function fetchRemote(repo: Repo, remote: string, signal?: AbortSignal): Promise<RemoteTags> {
+  const deadline = performance.now() + REMOTE_TIMEOUT_MS;
+  const timeLeft = () => Math.max(1_000, deadline - performance.now());
+  await withWriteLock(repo.key, { signal, timeoutMs: REMOTE_TIMEOUT_MS }, async () => {
+    for (const argv of await fetchCommands(repo, remote, signal)) {
+      // Without `signal`: a fetch that has started runs to its end.
+      await runRemoteGit(repo, argv, { timeoutMs: timeLeft() }, isOnlyTagClash);
+    }
+  });
+  const output = await runRemoteGit(repo, ["ls-remote", "--tags", "--refs", "--", remote], {
+    timeoutMs: timeLeft(),
+    signal,
+  });
+  const tags = output
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      const [objectId, ref] = line.split("\t");
+      return { name: ref.slice("refs/tags/".length), objectId };
+    });
+  const kept = tags.slice(0, fitting(tags, RESPONSE_BUDGET));
+  return { tags: kept, truncated: kept.length < tags.length };
+}
+
+async function fetchCommands(repo: Repo, remote: string, signal?: AbortSignal): Promise<string[][]> {
+  if (!(await listRemotes(repo, signal)).includes(remote)) {
+    throw new AppFailure({ code: "git_failed", message: "This remote does not exist anymore." }, "unknown remote");
+  }
+  const output = await readGit(
+    repo,
+    ["config", "-z", "--get-all", `remote.${remote}.fetch`],
+    { signal },
+    // 1 means that there is none.
+    ({ exitCode }) => exitCode === 1,
+  );
+  const refspecs = output.split("\0").filter(Boolean);
+  // A submodule has remotes and settings of its own.
+  const fetch = (prune: "--prune" | "--no-prune", tags: "--tags" | "--no-tags", ...chosen: string[]) => [
+    ...["fetch", "--no-recurse-submodules", prune, "--no-prune-tags", tags, "--", remote],
+    ...chosen,
+  ];
+  const fetchTags = fetch("--no-prune", "--no-tags", "refs/tags/*:refs/tags/*");
+
+  // A configured refspec for tags would delete tags that are only here and overwrite those that differ. Refspecs on
+  // the command line take the place of the configured ones.
+  const others = refspecs.filter((refspec) => !destination(refspec).startsWith("refs/tags/"));
+  if (others.length === 0 && refspecs.length > 0) return [fetchTags];
+  // So would one for everything, as in a mirror clone. It gets the tags left out, and they come on their own.
+  if (others.some((refspec) => isPatternForTags(destination(refspec)))) {
+    return [fetch("--no-prune", "--no-tags", ...others, "^refs/tags/*"), fetchTags];
+  }
+  // Outside of `refs/remotes/`, as in many bare repositories, pruning would delete branches that are only here.
+  const isSafeToPrune = others.map(destination).every((ref) => ref === "" || ref.startsWith("refs/remotes/"));
+  return [
+    fetch(isSafeToPrune ? "--prune" : "--no-prune", "--tags", ...(others.length < refspecs.length ? others : [])),
+  ];
+}
+
+/** Whether a pattern such as `refs/*` takes in `refs/tags/`. */
+function isPatternForTags(ref: string): boolean {
+  return ref.includes("*") && "refs/tags/".startsWith(ref.slice(0, ref.indexOf("*")));
+}
+
+/** The local side of a refspec such as `+refs/heads/*:refs/remotes/origin/*`. Empty when it has none. */
+function destination(refspec: string): string {
+  return refspec.split(":")[1] ?? "";
+}
+
+/** Git ends with 1 when it keeps a local tag that differs from the remote one, although it fetched all the rest. */
+function isOnlyTagClash({ exitCode, stderr }: RunResult): boolean {
+  const refused = stderr.split("\n").filter((line) => line.startsWith(" ! "));
+  return exitCode === 1 && refused.length > 0 && refused.every((line) => line.endsWith("(would clobber existing tag)"));
 }

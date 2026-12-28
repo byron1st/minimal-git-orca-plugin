@@ -21,7 +21,27 @@ export const localRunner: Runner = {
     for (const name of REPOSITORY_VARIABLES) delete inherited[name];
 
     return new Promise((resolve, reject) => {
-      const child = spawn("git", ["-C", cwd, ...argv], { env: { ...inherited, ...env }, signal });
+      const cancelled = () => hostError("cancelled", `git ${commandName(argv)} was cancelled`);
+      if (signal?.aborted) return reject(cancelled());
+
+      // Detached: in a session of its own, ssh has no terminal to ask in, and Git can be stopped with its children.
+      const child = spawn("git", ["-C", cwd, ...argv], { env: { ...inherited, ...env }, detached: true });
+      const stop = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        if (child.pid === undefined || child.exitCode !== null) return;
+        try {
+          process.kill(-child.pid);
+        } catch (cause) {
+          // It ended by itself just now.
+          if (!(cause instanceof Error && "code" in cause && cause.code === "ESRCH")) throw cause;
+        }
+      };
+      const abort = () => {
+        stop();
+        reject(cancelled());
+      };
+      signal?.addEventListener("abort", abort);
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
       child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
@@ -29,10 +49,10 @@ export const localRunner: Runner = {
 
       // Rejects without waiting for the exit: a child process of Git can keep the pipes open.
       const timer = setTimeout(() => {
-        child.kill();
+        stop();
         reject(
           new AppFailure(
-            { code: "timeout", message: `Git did not finish within ${timeoutMs / 1000} seconds.` },
+            { code: "timeout", message: `Git did not finish within ${Math.ceil(timeoutMs / 1000)} seconds.` },
             `git ${commandName(argv)} timed out after ${timeoutMs} ms`,
           ),
         );
@@ -40,8 +60,8 @@ export const localRunner: Runner = {
 
       child.on("error", (cause: NodeJS.ErrnoException) => {
         clearTimeout(timer);
-        if (signal?.aborted) reject(hostError("cancelled", `git ${commandName(argv)} was cancelled`));
-        else if (cause.code === "ENOENT")
+        signal?.removeEventListener("abort", abort);
+        if (cause.code === "ENOENT")
           reject(new AppFailure({ code: "git_missing", message: "Git is not installed." }, "git was not found"));
         else
           reject(
@@ -53,6 +73,7 @@ export const localRunner: Runner = {
       });
       child.on("close", (exitCode, killedBy) => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
         resolve({
           exitCode: exitCode ?? 128,
           stdout: Buffer.concat(stdout).toString(),

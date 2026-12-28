@@ -1,4 +1,13 @@
-import type { Commit, RepoInfo, RepoState } from "../../protocol";
+import type {
+  ChangedFile,
+  Commit,
+  CommitDetails,
+  RemoteTags,
+  RepoInfo,
+  RepoState,
+  SearchInput,
+  SearchPart,
+} from "../../protocol";
 
 /** The repository of the approved design screens, or a variant of it. */
 export type DevRepository = { repo: RepoInfo; state: Omit<RepoState, "fingerprint" | "tips">; commits: Commit[] };
@@ -127,4 +136,63 @@ export function largeOrdersApi(count: number): DevRepository {
     };
   });
   return { ...orders, commits: [...newest, ...older] };
+}
+
+/** What the worker would find in this repository, without the `tips`. Only subjects are searched: there is no more. */
+export function searchCommits(
+  { commits }: DevRepository,
+  { query, include, skip, limit }: Omit<SearchInput, "workspaceId">,
+): Omit<SearchPart, "tips"> {
+  const text = query.toLowerCase();
+  const scanned = commits.slice(skip, skip + limit);
+  return {
+    matches: scanned.flatMap((commit, index) =>
+      commit.subject.toLowerCase().includes(text) || commit.hash.startsWith(text) || include.includes(commit.hash)
+        ? { hash: commit.hash, position: skip + index }
+        : [],
+    ),
+    scanned: scanned.length,
+    total: skip === 0 ? commits.length : null,
+    done: skip + scanned.length === commits.length,
+  };
+}
+
+const DESIGN_FILES: ChangedFile[] = [
+  { path: "internal/order/handler.go", lines: { added: 24, deleted: 6 } },
+  { path: "internal/order/store.go", lines: { added: 11, deleted: 3 } },
+  { path: "internal/order/store_test.go", lines: { added: 38, deleted: 0 } },
+  { path: "docs/errors.png", lines: "binary" },
+];
+
+/** The details of the commit on the design screen, and something plain for all others. */
+export function detailsOf({ commits }: DevRepository, hash: string): CommitDetails {
+  const commit = commits.find((each) => each.hash === hash);
+  if (!commit) throw new Error(`There is no commit ${hash}`);
+  const { parents, subject, author, committedAt } = commit;
+  const isDesigned = hash.startsWith("2e91c05");
+  const person = { name: author, email: `${author.split(" ", 1)[0].toLowerCase()}@example.com`, at: committedAt };
+  return {
+    hash,
+    parents,
+    subject,
+    body: isDesigned
+      ? "The handler answered 500 because the unique index error was not mapped. Clients can now retry safely."
+      : "",
+    author: person,
+    committer: person,
+    changes: isDesigned
+      ? { files: DESIGN_FILES, fileCount: 4, added: 73, deleted: 9 }
+      : { files: [{ path: "main.go", lines: { added: 2, deleted: 1 } }], fileCount: 1, added: 2, deleted: 1 },
+  };
+}
+
+/** The tags on `origin` in the design screens: `v2.4.0-rc.1` is only here, and `v2.3.0` is another one there. */
+export function originTags(): RemoteTags {
+  return {
+    tags: [
+      { name: "v2.3.1", objectId: hash("e64f7d8") },
+      { name: "v2.3.0", objectId: hash("62cc0e4") },
+    ],
+    truncated: false,
+  };
 }
