@@ -220,9 +220,12 @@ async function readChanges(repo, hash, signal) {
 		return null;
 	}
 }
-/** What Git says when GIT_NO_LAZY_FETCH keeps it from fetching an object that a partial clone left out. */
+/**
+* What Git says when GIT_NO_LAZY_FETCH keeps it from fetching an object that a partial clone left out. The words depend
+* on the version: 2.56 says `unable to read tree`.
+*/
 function isMissingObject(cause) {
-	return cause instanceof AppFailure && /from promisor remote|lazy fetching disabled/.test(cause.error.detail ?? "");
+	return cause instanceof AppFailure && /from promisor remote|lazy fetching disabled|unable to read (tree|[0-9a-f]{40})/.test(cause.error.detail ?? "");
 }
 /** `added deleted path`, or for a rename `added deleted` and then both paths. Binary files have `-` as numbers. */
 function parseNumstat(output) {
