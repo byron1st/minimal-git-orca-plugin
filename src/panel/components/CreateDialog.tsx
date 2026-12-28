@@ -3,6 +3,7 @@ import type { AppError, RemoteTags, RepoState } from "../../protocol";
 import type { PanelHost } from "../host/types";
 import { describeFailure, type DialogWork } from "../state/dialogWork";
 import { defaultRemote } from "../state/labels";
+import { switchTo } from "../state/move";
 import { pushRef } from "../state/push";
 import type { PushTarget } from "../state/targets";
 import Dialog, { CommitChip } from "./Dialog";
@@ -78,7 +79,17 @@ export function CreateDialog(props: CreateProps) {
   /** Where "Create and push" goes. */
   const [remote, setRemote] = useState(() => defaultRemote(state));
   const [isPushing, setIsPushing] = useState(false);
+  const [isSwitching, setIsSwitching] = useState(false);
   const canSend = field.canSend && work.busy === null;
+
+  async function createAndSwitch(): Promise<void> {
+    const { name } = field;
+    setIsSwitching(true);
+    const refused = (error: AppError) => field.setRefusal({ name, message: error.message });
+    const problem = await switchTo(props, { kind: "newBranch", name, commit }, refused);
+    setIsSwitching(false);
+    if (problem) work.fail(problem);
+  }
 
   async function createBranch(): Promise<void> {
     const { name } = field;
@@ -122,6 +133,16 @@ export function CreateDialog(props: CreateProps) {
               onClick={() => void (canSend && createTag(remote))}
             >
               {isPushing ? "Pushing…" : "Create and push"}
+            </button>
+          )}
+          {kind === "branch" && (
+            <button
+              type="button"
+              className="button button-outline"
+              aria-disabled={!canSend}
+              onClick={() => void (canSend && createAndSwitch())}
+            >
+              {isSwitching ? "Switching…" : "Create and switch"}
             </button>
           )}
           <button type="submit" className="button button-primary" aria-disabled={!canSend}>

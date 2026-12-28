@@ -221,6 +221,39 @@ button {
   padding: 0 10px;
 }
 
+/* Icons are enough in a narrow sidebar, where the name of the branch needs the room. */
+@media (max-width: 360px) {
+  .branch-bar .button {
+    width: 28px;
+    padding: 0;
+    border: 0;
+    color: var(--orca-muted-foreground);
+    background: transparent;
+  }
+
+  .branch-bar .button:not([aria-disabled="true"]):hover {
+    background: var(--orca-muted);
+  }
+
+  .branch-bar .button:focus-visible {
+    box-shadow: 0 0 0 2px var(--orca-ring);
+  }
+
+  .branch-bar .button .icon {
+    width: 16px;
+    height: 16px;
+  }
+
+  /* Still the name of the button. */
+  .branch-bar .button span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
 .branch-name {
   display: flex;
   align-items: center;
@@ -398,10 +431,39 @@ mark {
   content: "";
 }
 
-.menu-item:hover,
+.menu-item[aria-disabled="true"] {
+  color: var(--orca-muted-foreground);
+  cursor: default;
+}
+
+.menu-item:not([aria-disabled="true"]):hover,
 .menu-item:focus-visible {
   background: var(--orca-muted);
   box-shadow: none;
+}
+
+/* Where another worktree is */
+
+.worktree {
+  width: 268px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+
+.worktree-title {
+  font-weight: 500;
+}
+
+.worktree-path {
+  padding: 4px 0 10px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+}
+
+.worktree .button {
+  height: 28px;
+  padding: 0 10px;
 }
 
 /* Dialogs */
@@ -444,6 +506,12 @@ mark {
   line-height: 20px;
   overflow-wrap: anywhere;
   text-wrap: pretty;
+}
+
+.dialog .dialog-path {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
 }
 
 .dialog .dialog-note {
@@ -492,6 +560,7 @@ mark {
     0 0 0 4px var(--orca-ring);
 }
 
+.branch-bar .button[aria-disabled="true"],
 .dialog-buttons .button[aria-disabled="true"] {
   opacity: 0.5;
   cursor: default;
@@ -613,6 +682,28 @@ mark {
   overflow: hidden;
   border: 1px solid var(--orca-border);
   border-radius: var(--orca-radius);
+}
+
+.file-list {
+  max-height: 160px;
+  margin: 0;
+  padding: 4px 10px;
+  overflow-y: auto;
+  border: 1px solid var(--orca-border);
+  border-radius: var(--orca-radius);
+  font-size: 12px;
+  line-height: 16px;
+  list-style: none;
+}
+
+.file-list:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--orca-ring);
+}
+
+.file-list li {
+  display: flex;
+  align-items: center;
+  height: 26px;
 }
 
 .commit-list h3 {

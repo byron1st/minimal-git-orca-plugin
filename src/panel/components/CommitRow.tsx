@@ -16,9 +16,11 @@ type Props = {
   /** Unix seconds. */
   now: number;
   onLabelMenu(event: MouseEvent, label: Label): void;
+  /** For the label of another worktree. */
+  onWorktree(event: MouseEvent, label: Label): void;
 };
 
-export default function CommitRow({ commit, labels, query, current, width, now, onLabelMenu }: Props) {
+export default function CommitRow({ commit, labels, query, current, width, now, onLabelMenu, onWorktree }: Props) {
   const shown = fittingLabels(labels, width);
   const hidden = labels.slice(shown.length);
   const committed = new Date(commit.committedAt * 1000);
@@ -35,7 +37,12 @@ export default function CommitRow({ commit, labels, query, current, width, now, 
       <span className="row-details">
         {shown.map((label, index) => (
           // Two detached worktrees can have the same name.
-          <RefLabel key={index} label={label} onContextMenu={(event) => onLabelMenu(event, label)} />
+          <RefLabel
+            key={index}
+            label={label}
+            onClick={label.path === undefined ? undefined : (event) => onWorktree(event, label)}
+            onContextMenu={(event) => onLabelMenu(event, label)}
+          />
         ))}
         {hidden.length > 0 && (
           <span className="label label-more" title={hidden.map(({ name }) => name).join("\n")}>

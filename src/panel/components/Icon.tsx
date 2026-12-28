@@ -13,6 +13,12 @@ const SHAPES = {
   chevronDown: <path d="M4 6l4 4 4-4" />,
   chevronUp: <path d="M4 10l4-4 4 4" />,
   close: <path d="M4 4l8 8M12 4l-8 8" />,
+  checkout: (
+    <>
+      <circle cx="8" cy="8" r="2.5" />
+      <path d="M8 1.5v4M8 10.5v4" />
+    </>
+  ),
   cloud: <path d="M4.5 12.5a3 3 0 0 1-.3-5.98A4 4 0 0 1 12 7.2a2.7 2.7 0 0 1-.5 5.3z" />,
   copy: (
     <>
@@ -20,6 +26,7 @@ const SHAPES = {
       <path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2" />
     </>
   ),
+  download: <path d="M8 2v8M4.5 6.5L8 10l3.5-3.5M2.5 13.5h11" />,
   filter: <path d="M2 3h12l-4.5 5.5V13l-3-1.5v-3z" />,
   folder: (
     <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z" />
@@ -46,6 +53,7 @@ const SHAPES = {
       <path d="M10.5 10.5L14 14" />
     </>
   ),
+  switch: <path d="M2.5 5h10.5M10 2l3 3-3 3M13.5 11H3M6 8l-3 3 3 3" />,
   tag: (
     <>
       <path d="M2 2.5h5.5l6.5 6.5-5 5-6.5-6.5z" />

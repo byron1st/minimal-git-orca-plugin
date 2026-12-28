@@ -14,7 +14,7 @@ import type { Graph } from "../state/repository";
 import CommitRow from "./CommitRow";
 import { gutterWidth, ROW_HEIGHT } from "./geometry";
 import GraphLines from "./GraphLines";
-import type { Point } from "./Menu";
+import type { Point } from "./floating";
 
 /** Rows drawn above and below the visible ones. */
 const OVERSCAN_ROWS = 10;
@@ -43,11 +43,12 @@ type Props = {
   onSelect(hash: string): void;
   /** Opens the menu of a commit, or of one of its labels. */
   onMenu(at: Point, hash: string, label: Label | null): void;
+  onWorktree(at: Point, hash: string, label: Label): void;
 };
 
 export default function GraphView(props: Props) {
   const { graph, state, labels, selected, marked, query, matches, target, targetHash, paused } = props;
-  const { scroller, onLoadMore, onSelect, onMenu } = props;
+  const { scroller, onLoadMore, onSelect, onMenu, onWorktree } = props;
   /** The last `target` that was scrolled to. */
   const reached = useRef<object>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -143,6 +144,12 @@ export default function GraphView(props: Props) {
               width={size.width - gutter - ROW_PADDING_RIGHT}
               now={now}
               onLabelMenu={(event, label) => openMenu(event, commit.hash, label)}
+              onWorktree={(event, label) => {
+                // The click is not for the row.
+                event.stopPropagation();
+                const { left, bottom } = event.currentTarget.getBoundingClientRect();
+                onWorktree({ x: left, y: bottom + 4 }, commit.hash, label);
+              }}
             />
           </button>
         ) : (

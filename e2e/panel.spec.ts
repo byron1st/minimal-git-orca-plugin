@@ -43,6 +43,26 @@ test("a narrow sidebar shows one label and the number of the others", async ({ p
   expect(overflows).toBe(false);
 });
 
+test("a narrow sidebar has icons at the top, so that the branch and its counts can be read", async ({ page }) => {
+  await page.setViewportSize({ width: 280, height: 760 });
+  await page.goto("/");
+  for (const text of ["feature/webhook-retry", "2 to push, up to date with origin"]) {
+    const element = page.locator(".branch-text").getByText(text);
+    await expect(element).toBeVisible();
+    expect(await element.evaluate(({ scrollWidth, clientWidth }) => scrollWidth - clientWidth)).toBe(0);
+  }
+  const isIcon = async (name: string) => {
+    const icon = page.getByRole("button", { name, exact: true });
+    expect(await icon.boundingBox()).toMatchObject({ width: 28, height: 28 });
+    await expect(icon).toHaveCSS("border-top-width", "0px");
+  };
+  await isIcon("Update");
+  await isIcon("Push");
+  await page.goto("/?scenario=detached");
+  await isIcon("Create branch…");
+  await expect(page.getByText("Detached at 2e91c05")).toBeVisible();
+});
+
 test("10,000 commits scroll to the end with few rows in the page", async ({ page }) => {
   await page.goto("/?scenario=large");
   const graph = page.getByRole("main", { name: "Commit graph" });
@@ -386,4 +406,76 @@ test("a push that the server refuses shows its message and offers no force push"
   const dialog = page.getByRole("dialog", { name: "origin did not accept the push to hotfix/mask-tokens" });
   await expect(dialog.getByText(/GH006: Protected branch update failed/)).toBeVisible();
   await expect(dialog.getByRole("button")).toHaveText(["Close"]);
+});
+
+test("a switch goes to a branch, to a remote branch and to a new branch", async ({ page }) => {
+  await page.goto("/");
+  await rightClick(page, "Local branch: hotfix/mask-tokens");
+  await menuItem(page, "Switch to this branch").click();
+  await expect(page.getByText("Switched to hotfix/mask-tokens")).toBeVisible();
+  await expect(row(page, "Mask tokens in request logs").getByTitle(/^Checked out here/)).toBeVisible();
+  await rightClick(page, "Remote branch: origin/main");
+  await page.getByRole("menuitem", { name: /^Switch to this branch/ }).click();
+  await expect(page.getByText("Switched to main")).toBeVisible();
+  await row(page, "Page orders by cursor").click();
+  await button(page, "Branch…").click();
+  await page.getByLabel("Name").fill("feature/pages");
+  await button(page, "Create and switch").click();
+  await expect(page.getByText("Created and switched to feature/pages")).toBeVisible();
+  await expect(button(page, "Update")).toHaveAttribute("title", "It has no upstream branch");
+});
+
+test("a double click on Check out tag… does not confirm the warning", async ({ page }) => {
+  await page.goto("/");
+  await rightClick(page, "Tag, remote not read yet: v2.3.1");
+  await menuItem(page, "Check out tag…").dblclick({ delay: 40 });
+  await page.waitForTimeout(300);
+  await expect(page.getByRole("dialog", { name: "Check out v2.3.1 without a branch?" })).toBeVisible();
+  await confirm(page, "Check out");
+  await expect(page.getByText("Detached at e64f7d8")).toBeVisible();
+  await expect(button(page, "Create branch…")).toBeVisible();
+});
+
+test("files in the way of a switch are listed, and the branch stays", async ({ page }) => {
+  await page.goto("/?scenario=dirty");
+  await rightClick(page, "Local branch: hotfix/mask-tokens");
+  await menuItem(page, "Switch to this branch").click();
+  const dialog = page.getByRole("dialog", { name: "Your changes conflict with hotfix/mask-tokens" });
+  await expect(dialog.getByRole("listitem")).toHaveText(["internal/webhook/sender.go", "internal/log/redact.go"]);
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await expect(page.getByTitle("Checked out here: feature/webhook-retry")).toBeVisible();
+});
+
+test("a branch is updated from its menu, and one with its own commits is explained", async ({ page }) => {
+  await page.goto("/?scenario=behind");
+  await rightClick(page, "Local branch: develop");
+  await menuItem(page, "Update from origin").click();
+  await expect(page.getByText("Updated develop from origin")).toBeVisible();
+  await expect(row(page, "Merge branch").getByTitle("Local branch: develop")).toBeVisible();
+  await page.goto("/?scenario=update-diverged");
+  await button(page, "Update").click();
+  const dialog = page.getByRole("dialog", { name: "feature/webhook-retry has its own commits" });
+  await expect(dialog.getByRole("button")).toHaveText(["Close"]);
+});
+
+test("the label of a worktree opens its workspace, and the panel follows", async ({ page }) => {
+  await page.goto("/");
+  await page.getByTitle("In another worktree: fix/order-total").click();
+  await expect(page.getByText("/code/orders-api-totals")).toBeVisible();
+  await button(page, "Open workspace").click();
+  await expect(page.getByTitle("Checked out here: fix/order-total")).toBeVisible();
+  await expect(page.getByTitle("In another worktree: feature/webhook-retry")).toBeVisible();
+  await expect(page.getByRole("dialog")).toBeHidden();
+});
+
+test("a branch of another worktree asks to go there, and tells the path when Orca does not know it", async ({
+  page,
+}) => {
+  await page.goto("/?scenario=worktree-unlisted");
+  await rightClick(page, "In another worktree: fix/order-total");
+  await page.getByRole("menuitem", { name: /^Switch to this branch/ }).click();
+  await expect(page.getByRole("dialog", { name: "fix/order-total is open in another worktree" })).toBeVisible();
+  await confirm(page, "Open workspace");
+  const dialog = page.getByRole("dialog", { name: "Orca has no workspace for this worktree" });
+  await expect(dialog.getByText("/code/orders-api-totals")).toBeVisible();
 });

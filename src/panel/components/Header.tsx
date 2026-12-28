@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
 import type { RepoInfo, RepoState } from "../../protocol";
+import { updateOf } from "../state/targets";
+import { capitalize } from "../text";
 import Icon from "./Icon";
 
 /** The repository name, the host when it is another machine, and the buttons. */
@@ -20,9 +22,18 @@ export function RepoBar({ repo, children }: { repo: Pick<RepoInfo, "name" | "hos
   );
 }
 
-/** Where HEAD is, and how that differs from the remote. `onPush` is for the current branch. */
-export function BranchBar({ state, onPush }: { state: RepoState; onPush(): void }) {
+type BranchBarProps = {
+  state: RepoState;
+  /** These two are for the current branch, and the third one for when there is none. */
+  onUpdate(): void;
+  onPush(): void;
+  onCreateBranch(): void;
+};
+
+/** Where HEAD is, and how that differs from the remote. */
+export function BranchBar({ state, onUpdate, onPush, onCreateBranch }: BranchBarProps) {
   const { title, summary } = describeHead(state);
+  const noUpdate = state.head.kind === "branch" ? updateOf(state, state.head.name).reason : undefined;
   return (
     <div className="branch-bar">
       <div className="branch-text">
@@ -34,11 +45,29 @@ export function BranchBar({ state, onPush }: { state: RepoState; onPush(): void 
         </div>
         <div className="branch-summary ellipsis">{summary}</div>
       </div>
-      {state.head.kind === "branch" && (
-        <button type="button" className="button button-primary" onClick={onPush}>
-          <Icon name="upload" size={14} />
-          Push
+      {state.head.kind === "detached" && (
+        <button type="button" className="button button-outline" onClick={onCreateBranch}>
+          <Icon name="branch" size={14} />
+          <span>Create branch…</span>
         </button>
+      )}
+      {state.head.kind === "branch" && (
+        <>
+          <button
+            type="button"
+            className="button button-outline"
+            aria-disabled={noUpdate !== undefined}
+            title={noUpdate}
+            onClick={() => noUpdate === undefined && onUpdate()}
+          >
+            <Icon name="download" size={14} />
+            <span>Update</span>
+          </button>
+          <button type="button" className="button button-primary" onClick={onPush}>
+            <Icon name="upload" size={14} />
+            <span>Push</span>
+          </button>
+        </>
       )}
     </div>
   );
@@ -61,5 +90,5 @@ function describeHead({ head, branches }: RepoState): { title: string; summary: 
   const push = upstream.ahead > 0 ? `${upstream.ahead} to push` : null;
   const pull = upstream.behind > 0 ? `${upstream.behind} behind ${target}` : `up to date with ${target}`;
   const summary = push ? `${push}, ${pull}` : pull;
-  return { title: head.name, summary: summary.charAt(0).toUpperCase() + summary.slice(1) };
+  return { title: head.name, summary: capitalize(summary) };
 }

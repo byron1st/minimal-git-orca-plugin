@@ -1,21 +1,33 @@
 import { useCallback, useMemo, useRef, useState } from "react";
+import type { Worktree } from "../../protocol";
 import type { PanelHost, ViewSettings } from "../host/types";
 import { defaultRemote, labelsByCommit, type Label } from "../state/labels";
 import type { Refresh } from "../state/refresh";
 import type { Repository, View } from "../state/repository";
 import { useSearch } from "../state/search";
-import { isUnpushed, nameOf, targetOf, type Action, type RefTarget } from "../state/targets";
+import {
+  isUnpushed,
+  nameOf,
+  switchTargetOf,
+  targetOf,
+  updateOf,
+  worktreeOf,
+  type Action,
+  type RefTarget,
+} from "../state/targets";
 import CommitDetail from "./CommitDetail";
 import GraphView from "./GraphView";
 import { BranchBar, RepoBar } from "./Header";
 import Icon from "./Icon";
-import Menu, { type MenuItem, type Point } from "./Menu";
+import type { Point } from "./floating";
+import Menu, { type MenuItem } from "./Menu";
 import { Notice } from "./Notice";
 import RefDialog from "./RefDialog";
 import SearchBar, { SearchProgress } from "./SearchBar";
 import StaleStrip, { PageErrorStrip } from "./StaleStrip";
 import Toasts from "./Toast";
 import ViewOptions from "./ViewOptions";
+import WorktreePopover from "./WorktreePopover";
 
 type Props = Pick<Repository, "loadMore" | "check"> & {
   host: PanelHost;
@@ -25,9 +37,11 @@ type Props = Pick<Repository, "loadMore" | "check"> & {
   refresh: Refresh;
 };
 
-/** A menu or a dialog. `workspaceId` is the one it was opened in, and `commit` the row it belongs to. */
+/** A menu, a dialog, or what is known of another worktree. `workspaceId` is the one it was opened in, and `commit` the row it belongs to. */
 type Overlay = { workspaceId: string; commit: string } & (
-  { kind: "menu"; at: Point; target: RefTarget | null } | { kind: "dialog"; action: Action }
+  | { kind: "menu"; at: Point; target: RefTarget | null }
+  | { kind: "worktree"; at: Point; name: string; worktree: Worktree }
+  | { kind: "dialog"; action: Action }
 );
 
 const ALL_LABELS: ViewSettings = { showRemoteBranches: true, showTags: true };
@@ -92,6 +106,11 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
     setOverlay({ kind: "menu", workspaceId, commit, at, target });
   }
 
+  function showWorktree(at: Point, commit: string, { name, path }: Label): void {
+    const worktree = state.worktrees.find((each) => each.path === path);
+    if (worktree) setOverlay({ kind: "worktree", workspaceId, commit, at, name, worktree });
+  }
+
   async function copyHash(hash: string): Promise<void> {
     try {
       await navigator.clipboard.writeText(hash);
@@ -103,6 +122,9 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
     }
   }
 
+  const isDetachedAt = (commit: string) => state.head.kind === "detached" && state.head.commit === commit;
+  const checkOut = (commit: string) => act(commit, { kind: "switch", target: { kind: "commit", commit } });
+
   function menuItems(commit: string, target: RefTarget | null): MenuItem[] {
     const branch: MenuItem = {
       icon: "branch",
@@ -113,6 +135,9 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
       return [
         branch,
         { icon: "tag", text: "Create tag…", onSelect: () => act(commit, { kind: "createTag", commit }) },
+        ...(isDetachedAt(commit)
+          ? []
+          : [{ icon: "checkout" as const, text: "Check out commit…", onSelect: () => checkOut(commit) }]),
         { icon: "copy", text: "Copy hash", separated: true, onSelect: () => void copyHash(commit) },
       ];
     }
@@ -123,7 +148,11 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
       separated: target.kind !== "branch",
       onSelect: () => act(commit, { kind: "delete", target }),
     };
-    if (target.kind === "remoteBranch") return [branch, remove];
+    const goTo = () => act(commit, { kind: "switch", target: switchTargetOf(target) });
+    if (target.kind === "remoteBranch") {
+      const note = "Creates a local branch if there is none";
+      return [{ icon: "switch", text: "Switch to this branch", note, onSelect: goTo }, branch, remove];
+    }
     const { remotes } = state;
     const push: MenuItem = {
       icon: "upload",
@@ -131,11 +160,34 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
       note: target.kind === "branch" ? "No checkout needed" : "Only this tag",
       onSelect: () => act(commit, { kind: "push", target }),
     };
-    if (target.kind === "tag") return [push, branch, remove];
+    if (target.kind === "tag") {
+      return [push, { icon: "checkout", text: "Check out tag…", onSelect: goTo }, branch, remove];
+    }
     branch.separated = true;
     const { name } = target;
+    const elsewhere = worktreeOf(state, name);
+    const inUse = elsewhere && (elsewhere.prunable ? "Its worktree folder is gone" : "Open in another worktree");
+    const update = updateOf(state, name);
     return [
       push,
+      {
+        icon: "download",
+        text: update.source === null ? "Update" : `Update from ${update.source}`,
+        note: update.reason ?? inUse ?? update.note,
+        disabled: !update.target || elsewhere?.prunable,
+        onSelect: () => update.target && act(commit, { kind: "update", target: update.target }),
+      },
+      ...(state.head.kind === "branch" && state.head.name === name
+        ? []
+        : [
+            {
+              icon: "switch" as const,
+              text: "Switch to this branch",
+              note: inUse,
+              disabled: elsewhere?.prunable,
+              onSelect: goTo,
+            },
+          ]),
       branch,
       { icon: "pencil", text: "Rename…", onSelect: () => act(commit, { kind: "rename", name }) },
       remove,
@@ -163,6 +215,12 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
     if (state.head.kind !== "branch") return;
     const { name, commit } = state.head;
     act(commit, { kind: "push", target: { kind: "branch", name, commit } });
+  }
+
+  function updateCurrent(): void {
+    if (state.head.kind !== "branch") return;
+    const { target } = updateOf(state, state.head.name);
+    if (target) act(state.head.commit, { kind: "update", target });
   }
 
   function pushLabel(commit: string, label: Label): void {
@@ -204,7 +262,15 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           onClose={() => search(null)}
         />
       ) : (
-        <BranchBar state={state} onPush={pushCurrent} />
+        <BranchBar
+          state={state}
+          onUpdate={updateCurrent}
+          onPush={pushCurrent}
+          onCreateBranch={() => {
+            if (state.head.kind !== "detached") return;
+            act(state.head.commit, { kind: "createBranch", commit: state.head.commit });
+          }}
+        />
       )}
       {stale ? (
         <StaleStrip stale={stale} host={repo.host} onRetry={check} />
@@ -226,6 +292,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
         onLoadMore={loadMore}
         onSelect={select}
         onMenu={openMenu}
+        onWorktree={showWorktree}
       />
       {result && !result.done && <SearchProgress result={result} onRetry={retry} />}
       {selected !== null && (
@@ -238,8 +305,13 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           remote={remote}
           onSelect={select}
           onCreate={(kind) => act(selected, { kind, commit: selected })}
-          hasMenu={(label) => targetOf(label, selected, state) !== null}
-          onMenu={(at, label) => openMenu(at, selected, label)}
+          onCheckOut={isDetachedAt(selected) ? null : () => checkOut(selected)}
+          popupOf={(label) => {
+            if (targetOf(label, selected, state) !== null) return "menu";
+            // Without a branch, all that can be done with a worktree is to go there.
+            return label.path === undefined ? null : "dialog";
+          }}
+          onPopup={(kind, at, label) => (kind === "dialog" ? showWorktree : openMenu)(at, selected, label)}
           canPush={(label) => isUnpushed(label, state)}
           onPush={(label) => pushLabel(selected, label)}
           onClose={() => {
@@ -253,6 +325,15 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           title={overlay.target ? nameOf(overlay.target) : overlay.commit.slice(0, 7)}
           items={menuItems(overlay.commit, overlay.target)}
           at={overlay.at}
+          onClose={closeOverlay}
+        />
+      )}
+      {overlay?.kind === "worktree" && (
+        <WorktreePopover
+          name={overlay.name}
+          worktree={overlay.worktree}
+          at={overlay.at}
+          onOpen={() => act(overlay.commit, { kind: "openWorktree", path: overlay.worktree.path })}
           onClose={closeOverlay}
         />
       )}

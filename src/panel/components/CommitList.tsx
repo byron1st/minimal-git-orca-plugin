@@ -36,5 +36,3 @@ export function countCommits({ total, isPartial }: Pick<LostCommits, "total" | "
   const count = total === 1 ? "1 commit" : `${total.toLocaleString("en-US")} commits`;
   return isPartial ? `about ${count}` : count;
 }
-
-export const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);

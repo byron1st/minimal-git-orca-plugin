@@ -133,6 +133,9 @@ async function ssh(flags: string[], host: string, command: string[], options: Om
   const settings = {
     BatchMode: "yes",
     ConnectTimeout: "15",
+    // Ends a connection whose network is gone. A command without a time limit would wait in it forever.
+    ServerAliveInterval: "15",
+    ServerAliveCountMax: "4",
     // Uses an open connection. Only `open` makes one that others can use.
     ControlMaster: "no",
     ControlPersist: "300",

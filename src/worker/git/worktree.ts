@@ -78,7 +78,11 @@ export async function listCheckouts(repo: Repo, signal?: AbortSignal): Promise<{
   ];
 }
 
-/** The path of a worktree that has the branch checked out, or will have it when a rebase or a bisect ends. */
+/**
+ * The path of a worktree that has the branch checked out, or will have it when a rebase or a bisect ends. Another
+ * worktree goes first: `git worktree add --force` can give a branch to more than one.
+ */
 export async function findCheckout(repo: Repo, branch: string, signal?: AbortSignal): Promise<string | null> {
-  return (await listCheckouts(repo, signal)).find((checkout) => checkout.branch === branch)?.path ?? null;
+  const paths = (await listCheckouts(repo, signal)).filter((each) => each.branch === branch).map(({ path }) => path);
+  return paths.find((path) => path !== repo.cwd) ?? paths[0] ?? null;
 }

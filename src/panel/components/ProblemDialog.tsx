@@ -1,10 +1,13 @@
 import type { Problem } from "../state/dialogWork";
 import Dialog from "./Dialog";
+import FilePath from "./FilePath";
+import Icon from "./Icon";
 
 const NEXT: Record<NonNullable<Problem["next"]>, { text: string; closeLabel: "Cancel" | "Close" }> = {
   review: { text: "Review again", closeLabel: "Cancel" },
   refresh: { text: "Refresh", closeLabel: "Close" },
   push: { text: "Push again", closeLabel: "Close" },
+  "open workspace": { text: "Open workspace", closeLabel: "Cancel" },
   "review force push": { text: "Review force push…", closeLabel: "Cancel" },
 };
 
@@ -17,7 +20,8 @@ type Props = {
 };
 
 /** Says what went wrong, and offers what the user can do about it. */
-export default function ProblemDialog({ problem: { title, text, detail, next }, busy, onNext, onClose }: Props) {
+export default function ProblemDialog({ problem, busy, onNext, onClose }: Props) {
+  const { title, text, detail, files, filesTruncated, path, next } = problem;
   return (
     <Dialog
       key={title}
@@ -32,12 +36,25 @@ export default function ProblemDialog({ problem: { title, text, detail, next }, 
             aria-disabled={busy}
             onClick={() => !busy && onNext(next)}
           >
-            {busy ? "Reading…" : NEXT[next].text}
+            {next === "open workspace" && <Icon name="folder" size={14} />}
+            {busy ? (next === "open workspace" ? "Opening…" : "Reading…") : NEXT[next].text}
           </button>
         )
       }
     >
       <p>{text}</p>
+      {path !== undefined && <p className="dialog-path mono">{path}</p>}
+      {files && (
+        // It can scroll, so the keyboard has to reach it.
+        <ul className="file-list" tabIndex={0} aria-label="Files in the way">
+          {files.map((file) => (
+            <li key={file}>
+              <FilePath path={file} />
+            </li>
+          ))}
+          {filesTruncated && <li className="muted">There are more.</li>}
+        </ul>
+      )}
       {detail && (
         <details className="git-output" open={next !== "review"}>
           <summary>Git output</summary>

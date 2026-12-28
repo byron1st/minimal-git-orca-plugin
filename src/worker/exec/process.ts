@@ -6,6 +6,7 @@ export type ProcessOptions = {
   /** For error messages. */
   name: string;
   env: NodeJS.ProcessEnv;
+  /** `Infinity` for no limit. */
   timeoutMs: number;
   signal?: AbortSignal;
   stdin?: string;
@@ -55,10 +56,11 @@ export function runProcess(command: string, args: string[], options: ProcessOpti
       stop();
       settle(() => reject(cancelled()));
     };
-    const timer = setTimeout(() => {
+    const onTimeout = () => {
       stop();
       settle(() => resolve({ kind: "timed out", stdout: Buffer.concat(stdout) }));
-    }, timeoutMs);
+    };
+    const timer = timeoutMs === Infinity ? undefined : setTimeout(onTimeout, timeoutMs);
     signal?.addEventListener("abort", abort);
 
     // Not the `close` event, which waits for stderr too: an ssh connection that stays open in the background, or a

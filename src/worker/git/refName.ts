@@ -13,6 +13,21 @@ export async function readObjectId(repo: Repo, ref: string, signal?: AbortSignal
   return (await readGit(repo, ["rev-parse", "--verify", "--quiet", ref], { signal }, isMissing)).trim();
 }
 
+/**
+ * A ref with exactly this name, or null. Not `readObjectId`: on a disk that ignores upper and lower case, that takes the
+ * file of `feature` for `Feature`. `symref` is the full name of the ref that this one only stands for.
+ */
+export async function findRef(
+  repo: Repo,
+  ref: string,
+  signal?: AbortSignal,
+): Promise<{ objectId: string; symref: string } | null> {
+  const output = await readGit(repo, ["for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref], { signal });
+  const refs = output.split("\n").map((line) => line.split(" "));
+  const [, objectId, symref] = refs.find(([name]) => name === ref) ?? [];
+  return objectId ? { objectId, symref } : null;
+}
+
 /** Rejects a name that is no ref name. */
 export async function requireValidName(repo: Repo, kind: Kind, name: string, signal?: AbortSignal): Promise<void> {
   // No program takes an argument with a NUL.

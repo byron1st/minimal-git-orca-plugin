@@ -13,11 +13,16 @@ test("labels worktrees by their branch, or by their folder when HEAD is detached
   const labels = labelsByCommit({ ...state, ...version, worktrees: [...state.worktrees, detached] }, settings);
   expect(labels.get(commit)).toEqual([
     { kind: "current", name: "feature/webhook-retry", note: "↑2" },
-    { kind: "worktree", name: "probe", note: undefined },
+    { kind: "worktree", name: "probe", note: undefined, path: "/code/probe" },
   ]);
   const others = [...labels.values()].flat().filter(({ kind }) => kind.toLowerCase().includes("worktree"));
-  expect(others).toContainEqual({ kind: "worktree", name: "fix/order-total", note: undefined });
-  expect(others).toContainEqual({ kind: "missingWorktree", name: "spike/pool", note: "missing" });
+  expect(others).toContainEqual({ kind: "worktree", name: "fix/order-total", path: "/code/orders-api-totals" });
+  expect(others).toContainEqual({
+    kind: "missingWorktree",
+    name: "spike/pool",
+    note: "missing",
+    path: "/code/orders-api-pool",
+  });
   // A branch that a worktree has checked out gets one label, not two.
   expect([...labels.values()].flat().filter(({ name }) => name === "spike/pool")).toHaveLength(1);
 });

@@ -3,7 +3,8 @@ import type { DeleteInput, LostCommits, LostInput, RefAt, RemoteBranch, RepoStat
 import type { PanelHost } from "../host/types";
 import { describeFailure, type DialogWork, type Problem } from "../state/dialogWork";
 import { liveUpstream, remoteBranchOf } from "../state/targets";
-import CommitList, { capitalize, countCommits } from "./CommitList";
+import { capitalize } from "../text";
+import CommitList, { countCommits } from "./CommitList";
 import Dialog, { CommitChip } from "./Dialog";
 
 type Scope = "here" | "remote" | "both";
