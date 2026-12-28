@@ -1,9 +1,16 @@
 /* Colors, radius and fonts come only from the --orca-* variables Orca injects; they update in place on a theme switch. */
+@import "./tokens.css";
 
 *,
 *::before,
 *::after {
   box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
 }
 
 body {
@@ -13,17 +20,468 @@ body {
   background: var(--orca-background);
 }
 
-.placeholder {
-  padding: 16px;
+#root {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
-.placeholder h1 {
-  margin: 0 0 8px;
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 0;
+  box-shadow: 0 0 0 2px var(--orca-ring);
+}
+
+.ellipsis {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.icon {
+  display: block;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+}
+
+/* Buttons */
+
+.button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--mg-control-radius);
+  white-space: nowrap;
+}
+
+.button-primary {
+  height: 32px;
+  padding: 0 16px;
+  border: 0;
+  font-weight: 600;
+  color: var(--orca-primary-foreground);
+  background: var(--orca-primary);
+}
+
+.button-primary:focus-visible {
+  box-shadow:
+    0 0 0 2px var(--orca-background),
+    0 0 0 4px var(--orca-ring);
+}
+
+.button-ghost {
+  background: transparent;
+}
+
+.icon-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mg-control-radius);
+  color: var(--orca-muted-foreground);
+  background: transparent;
+}
+
+.button-ghost:hover,
+.icon-button:hover,
+.option:hover {
+  background: var(--orca-muted);
+}
+
+/* Header */
+
+.divided {
+  border-bottom: 1px solid var(--orca-border);
+}
+
+.repo-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 8px 0 12px;
+}
+
+.repo-bar h1 {
+  margin: 0;
   font-size: 13px;
   font-weight: 600;
+  line-height: 18px;
 }
 
-.placeholder p {
-  margin: 0 0 4px;
+.repo-host {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 16px;
   color: var(--orca-muted-foreground);
+}
+
+.repo-actions {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.branch-bar {
+  flex: none;
+  padding: 8px 12px 10px;
+  border-bottom: 1px solid var(--orca-border);
+}
+
+.branch-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+
+.branch-summary {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+}
+
+.stale {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  border-bottom: 1px solid var(--orca-border);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--mg-warning-ink);
+}
+
+.stale-text {
+  flex: 1;
+}
+
+.stale .button {
+  font-size: 13px;
+}
+
+/* View options */
+
+.popover {
+  inset: 44px 8px auto auto;
+  width: 200px;
+  margin: 0;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--orca-radius);
+  color: inherit;
+  background: var(--orca-popover);
+  box-shadow:
+    0 0 0 1px var(--orca-border),
+    var(--mg-shadow);
+}
+
+.popover-title {
+  padding: 8px 10px 4px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+}
+
+.option {
+  display: flex;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: var(--mg-control-radius);
+  cursor: pointer;
+}
+
+.option input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 1px 0 0;
+  accent-color: var(--orca-primary);
+}
+
+/* Graph */
+
+.graph {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.graph:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--orca-ring);
+}
+
+.graph-rows {
+  position: relative;
+}
+
+.graph-window {
+  position: absolute;
+  right: 0;
+  left: 0;
+}
+
+.graph-window ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.graph-lines {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+}
+
+.graph-line {
+  fill: none;
+  stroke-width: 2;
+}
+
+.graph-line-uncommitted {
+  stroke-dasharray: 3 3;
+}
+
+.graph-dot-open {
+  fill: var(--orca-background);
+  stroke-width: 2;
+}
+
+.graph-dot-uncommitted {
+  stroke-dasharray: 2.5 2;
+}
+
+.row {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  height: 44px;
+  padding-right: 12px;
+}
+
+.row-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.row-subject {
+  flex: 1;
+}
+
+.row-subject-current {
+  font-weight: 500;
+}
+
+.row-time {
+  flex: none;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+}
+
+.row-details {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 18px;
+}
+
+.row-author {
+  flex: 1 1 24px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+}
+
+.label + .row-author {
+  margin-left: 4px;
+}
+
+.row-uncommitted {
+  color: var(--orca-muted-foreground);
+}
+
+/* Labels: the shape tells the kinds apart, not the color. */
+
+.label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--orca-ring);
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  background: var(--orca-background);
+}
+
+.label-note {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.label-current {
+  border: 0;
+  color: var(--orca-primary-foreground);
+  background: var(--orca-primary);
+}
+
+.label-worktree,
+.label-missingWorktree {
+  padding-left: 5px;
+}
+
+.label-missingWorktree {
+  border-style: dashed;
+  font-weight: 400;
+  color: var(--orca-muted-foreground);
+  background: none;
+}
+
+.label-remote {
+  border: 0;
+  font-weight: 400;
+  background: color-mix(in srgb, var(--orca-foreground) 9%, transparent);
+}
+
+.label-tag {
+  padding-right: 8px;
+  border-radius: 9px;
+}
+
+.label-more {
+  flex: none;
+  padding: 0 5px;
+  border: 0;
+  color: var(--orca-muted-foreground);
+  background: none;
+}
+
+/* First read */
+
+.loading-branch {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 14px;
+  border-bottom: 1px solid var(--orca-border);
+}
+
+.loading-rows {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.loading-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 44px;
+  padding: 0 12px 0 10px;
+}
+
+.loading-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 9px;
+  background: var(--orca-border);
+}
+
+.loading-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.loading-bar {
+  display: block;
+  height: 10px;
+  border-radius: 4px;
+  background: var(--orca-muted);
+}
+
+/* Screens without a graph */
+
+.notice {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: safe center;
+  gap: 12px;
+  min-height: 0;
+  padding: 0 24px 80px;
+  overflow-y: auto;
+}
+
+.notice h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 24px;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.notice p {
+  margin: 0;
+  color: var(--orca-muted-foreground);
+  text-wrap: pretty;
+}
+
+.notice details {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.notice summary {
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.notice pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: var(--mg-control-radius);
+  font: 12px/16px var(--orca-font-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  background: var(--orca-muted);
 }

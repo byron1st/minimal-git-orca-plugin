@@ -40,11 +40,6 @@ function fakeGit(script: string): void {
   vi.stubEnv("PATH", `${folder}:${process.env.PATH}`);
 }
 
-test("answers app.ping", async () => {
-  const worker = await mountWorker(main);
-  expect(await worker.request("app.ping")).toEqual({ ok: true });
-});
-
 test("rejects invalid input without looking at a workspace", async () => {
   const worker = await mountWorker(main);
   const invalid = { code: "invalid_params" };
@@ -101,7 +96,11 @@ test("repo.open names the required and the found version of an old Git", async (
   const { path } = initRepo();
   fakeGit('echo "git version 2.35.9 (Apple Git-1)"');
   const result = await (await mount(path)).request("repo.open", { workspaceId: "w0" });
-  expect(result).toMatchObject({ ok: false, error: { code: "git_missing" } });
+  // The panel reads the found version from `detail`.
+  expect(result).toMatchObject({
+    ok: false,
+    error: { code: "git_missing", detail: "git version 2.35.9 (Apple Git-1)" },
+  });
   expect(JSON.stringify(result)).toMatch(/2\.36.*2\.35\.9/);
 });
 

@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import { basename, dirname, isAbsolute } from "node:path";
 import { spawn } from "node:child_process";
+// src/protocol.ts
+/** The oldest Git that works: `git worktree list --porcelain -z` needs it. */
+var MIN_GIT = {
+	major: 2,
+	minor: 36
+};
 // src/worker/errors.ts
 var MAX_DETAIL_BYTES = 65536;
 /** An expected failure on its way to the panel. `message` is for the log: which command failed and how. */
@@ -467,11 +473,6 @@ var localRunner = { run(argv, { cwd, env, timeoutMs, signal, stdin }) {
 	});
 } };
 // src/worker/workspaces.ts
-/** `git worktree list --porcelain -z` needs it. */
-var MIN_GIT = {
-	major: 2,
-	minor: 36
-};
 /** Finds the repository of an Orca workspace. Keeps nothing in memory: the folder can change at any time. */
 async function findWorkspace(orca, id, signal) {
 	const { workspaces, truncated } = await orca.host.call("workspace.list");
@@ -547,7 +548,8 @@ async function requireGit(runner, signal) {
 	const [, found, major, minor] = version;
 	if (Number(major) < MIN_GIT.major || Number(major) === MIN_GIT.major && Number(minor) < MIN_GIT.minor) throw new AppFailure({
 		code: "git_missing",
-		message: `${required}, but found ${found}.`
+		message: `${required}, but found ${found}.`,
+		detail: toDetail(stdout)
 	}, `git version is ${found}`);
 }
 // src/worker/main.ts
@@ -578,7 +580,6 @@ function activate(orca) {
 			}
 		};
 	}
-	orca.panels.handle("app.ping", () => ({ ok: true }));
 	orca.panels.handle("repo.open", answer("repo.open", parseWorkspace, describeWorkspace));
 	orca.panels.handle("repo.state", answer("repo.state", parseWorkspace, ({ repo }, _input, signal) => readState(repo, signal)));
 	orca.panels.handle("repo.check", answer("repo.check", parseCheck, async ({ repo }, { fingerprint }, signal) => ({ changed: await readFingerprint(repo, signal) !== fingerprint })));

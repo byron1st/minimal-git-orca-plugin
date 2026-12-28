@@ -1,0 +1,130 @@
+import type { Commit, RepoInfo, RepoState } from "../../protocol";
+
+/** The repository of the approved design screens, or a variant of it. */
+export type DevRepository = { repo: RepoInfo; state: Omit<RepoState, "fingerprint" | "tips">; commits: Commit[] };
+
+const MINUTE = 60;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+/** Hash, parents, subject, author and age in seconds. */
+const COMMITS: [string, string, string, string, number][] = [
+  ["9f3c1e2", "41d0b7a", "Retry webhook delivery with backoff", "Mina Park", 4 * MINUTE],
+  ["41d0b7a", "7ac4410", "Add delivery attempt table", "Mina Park", 22 * MINUTE],
+  ["c8e52f1", "2e91c05 b07a9d4", "Merge branch ‘fix/order-total’ into develop", "Jonas Weber", HOUR],
+  ["b07a9d4", "5d3f8b6", "Round order totals once, at the end", "Priya Nair", 2 * HOUR],
+  ["7ac4410", "2e91c05", "Extract the webhook sender", "Mina Park", 3 * HOUR],
+  ["2e91c05", "a1160fe", "Return 409 on duplicate order keys", "Jonas Weber", DAY],
+  ["5d3f8b6", "a1160fe", "Cover totals with table tests", "Priya Nair", DAY],
+  ["a1160fe", "0c4be91", "Page orders by cursor", "Jonas Weber", 2 * DAY],
+  ["3bb7d29", "e64f7d8", "Mask tokens in request logs", "Mina Park", 3 * DAY],
+  ["0c4be91", "e64f7d8", "Drop the unused currency helper", "Priya Nair", 4 * DAY],
+  ["e64f7d8", "88b1c3a", "Release 2.3.1", "Jonas Weber", 6 * DAY],
+  ["88b1c3a", "f5a2090", "Close idle database connections", "Mina Park", 8 * DAY],
+  ["f5a2090", "d7719ab", "Log queries slower than 200 ms", "Priya Nair", 9 * DAY],
+  ["d7719ab", "62cc0e4", "Cache product lookups", "Jonas Weber", 12 * DAY],
+  ["62cc0e4", "19ae5f3", "Add the order export endpoint", "Mina Park", 14 * DAY],
+  ["19ae5f3", "", "Split handlers by resource", "Jonas Weber", 15 * DAY],
+];
+
+/** Makes a full hash of a short one. */
+const hash = (short: string) => short.padEnd(40, "0");
+
+export function ordersApi(): DevRepository {
+  // Half a minute more, so that the ages stay the same while a test runs.
+  const now = Date.now() / 1000 - 30;
+  const path = "/code/orders-api";
+  const origin = (branch: string, ahead = 0) => ({
+    remote: "origin",
+    branch,
+    ref: `refs/remotes/origin/${branch}`,
+    gone: false,
+    ahead,
+    behind: 0,
+  });
+  const tag = (name: string, commit: string) => ({ name, objectId: hash(commit), commit: hash(commit) });
+  const worktree = { current: false, prunable: false };
+  return {
+    repo: { name: "orders-api", key: `local:${path}/.git`, host: null, worktreePath: path },
+    commits: COMMITS.map(([short, parents, subject, author, age]) => ({
+      hash: hash(short),
+      parents: parents.split(" ").filter(Boolean).map(hash),
+      subject,
+      author,
+      committedAt: Math.floor(now - age),
+    })),
+    state: {
+      head: { kind: "branch", name: "feature/webhook-retry", commit: hash("9f3c1e2") },
+      branches: [
+        { name: "feature/webhook-retry", commit: hash("9f3c1e2"), upstream: origin("feature/webhook-retry", 2) },
+        { name: "develop", commit: hash("c8e52f1"), upstream: origin("develop") },
+        { name: "fix/order-total", commit: hash("b07a9d4") },
+        { name: "hotfix/mask-tokens", commit: hash("3bb7d29"), upstream: origin("hotfix/mask-tokens", 1) },
+        { name: "main", commit: hash("e64f7d8"), upstream: origin("main") },
+        { name: "spike/pool", commit: hash("88b1c3a") },
+      ],
+      branchesTruncated: false,
+      remoteBranches: [
+        { remote: "origin", branch: "develop", commit: hash("c8e52f1") },
+        { remote: "origin", branch: "feature/webhook-retry", commit: hash("7ac4410") },
+        { remote: "origin", branch: "main", commit: hash("e64f7d8") },
+      ],
+      remoteBranchesTruncated: false,
+      tags: [tag("v2.4.0-rc.1", "2e91c05"), tag("v2.3.1", "e64f7d8"), tag("v2.3.0", "d7719ab")],
+      tagsTruncated: false,
+      worktrees: [
+        { path, branch: "feature/webhook-retry", commit: hash("9f3c1e2"), current: true, prunable: false },
+        { ...worktree, path: "/code/orders-api-totals", branch: "fix/order-total", commit: hash("b07a9d4") },
+        { ...worktree, path: "/code/orders-api-pool", branch: "spike/pool", commit: hash("88b1c3a"), prunable: true },
+      ],
+      remotes: ["origin"],
+      changedFiles: 3,
+    },
+  };
+}
+
+/** `ordersApi` with HEAD on a commit instead of a branch. */
+export function detachedOrdersApi(): DevRepository {
+  const orders = ordersApi();
+  const commit = hash("2e91c05");
+  const worktrees = orders.state.worktrees.map((each) => (each.current ? { ...each, branch: null, commit } : each));
+  return { ...orders, state: { ...orders.state, head: { kind: "detached", commit }, worktrees, changedFiles: 0 } };
+}
+
+export function emptyOrdersApi(): DevRepository {
+  const { repo, state } = ordersApi();
+  return {
+    repo,
+    commits: [],
+    state: {
+      ...state,
+      head: { kind: "unborn", name: "main" },
+      branches: [],
+      remoteBranches: [],
+      tags: [],
+      worktrees: [],
+      changedFiles: 0,
+    },
+  };
+}
+
+/** `ordersApi` on top of enough older commits, with a merged branch now and then, to make `count` in all. */
+export function largeOrdersApi(count: number): DevRepository {
+  const orders = ordersApi();
+  const newest = orders.commits.slice(0, -1);
+  const oldest = orders.commits[orders.commits.length - 1];
+  const older = Array.from({ length: count - newest.length }, (_, index): Commit => {
+    const id = (at: number) => (at === 0 ? oldest.hash : hash(at.toString(16).padStart(7, "0")));
+    // Rows 5, 15, … merge the branch that is the next row and starts two rows further down.
+    const isBranch = index % 10 === 6;
+    const parents = isBranch ? [index + 2] : index % 10 === 5 ? [index + 2, index + 1] : [index + 1];
+    return {
+      ...oldest,
+      hash: id(index),
+      parents: parents.filter((at) => at < count - newest.length).map(id),
+      subject: index === 0 ? oldest.subject : `Older change ${index}`,
+      committedAt: oldest.committedAt - index * HOUR,
+    };
+  });
+  return { ...orders, commits: [...newest, ...older] };
+}

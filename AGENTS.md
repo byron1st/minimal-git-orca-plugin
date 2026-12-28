@@ -2,7 +2,7 @@
 
 Orca sidebar plugin that shows a commit graph and runs the branch, tag, worktree and repository settings actions people use most, for local repositories and repositories on SSH hosts.
 Stack: TypeScript (strict), React 19, Vite 8 (panel and worker bundled separately), system `git` and `ssh`, pnpm 12.30.1, Node 26.
-Status: the worker reads local repositories (`repo.open`, `repo.state`, `repo.check`, `graph.page`). The panel is still a placeholder, and SSH hosts and write actions do not exist yet.
+Status: the panel shows the commit graph of the focused workspace and follows changes, for local repositories. Commit details, search, fetch, SSH hosts, write actions and the settings screen do not exist yet.
 
 ## Key Requirements
 
@@ -32,16 +32,19 @@ Status: the worker reads local repositories (`repo.open`, `repo.state`, `repo.ch
 
 ## Architecture Overview
 
-- `orca-plugin.json`: Manifest: one HTML panel (`graph`), the worker `main`, three capabilities.
+- `orca-plugin.json`: Manifest: one HTML panel (`graph`), the worker `main`, two view settings, three capabilities.
 - `dist/`: Committed build output: `panel/` and `worker/main.mjs`.
 - `src/protocol.ts`: The only panel ↔ worker contract: request names, inputs and outputs.
 - `src/worker/`: Node side. `main.ts` registers request handlers and checks their input; `workspaces.ts` turns a workspace id into a `Repo`; `errors.ts` classifies failures and masks credentials.
 - `src/worker/exec/`: `Runner`, which runs `git` on the machine that holds the repository; `local.ts` spawns it here.
 - `src/worker/git/`: Git commands and their parsers, one file per topic. Reads go through `readGit` in `repo.ts`.
+- `src/graph/layout.ts`: Pure function from commits to lanes and lines. It continues an earlier layout, so rows that are already drawn never move.
 - `src/panel/`: React UI. `host/` is the only layer that touches `window.orca`: `types.ts` (`PanelHost`), `orcaHost.ts`, `devHost.ts` (dev server and E2E).
+- `src/panel/host/devData.ts`: The `orders-api` repository of the design screens. `?scenario=` opens a variant (`detached`, `large`, `remote`, `stale`, …; see `devHost.ts`).
+- `src/panel/state/`: `repository.ts` follows the workspace, reads pages and checks for changes; `labels.ts` and `viewSettings.ts`.
+- `src/panel/styles/tokens.css`: The only file with colors of our own (lanes and warning).
 - `test/`: Vitest setup, the local stand-in for `orca/testing`, and `gitRepo.ts` for real repositories isolated from the user's Git config.
 - `.orca-types/`: Orca typings, copied from what `orca plugin types <dir>` writes to `<dir>/.orca/types`. Refresh them when `engines.orca` goes up; never edit them.
-- Planned in `docs/SPEC.md` and created with the first feature that needs them: `src/graph/`, `src/panel/state/`.
 - Dependency direction: `panel → protocol, graph`; `worker → protocol`. `panel` and `worker` never import each other, `graph` imports nothing, and `worker/git` knows only the `Runner` interface, not whether it runs locally or over SSH.
 
 ## Code Conventions

@@ -26,6 +26,20 @@
         "ui": "html",
         "entry": "dist/panel/index.html"
       }
+    ],
+    "settings": [
+      {
+        "key": "showRemoteBranches",
+        "title": "Show remote branch labels",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showTags",
+        "title": "Show tag labels",
+        "type": "boolean",
+        "default": true
+      }
     ]
   }
 }

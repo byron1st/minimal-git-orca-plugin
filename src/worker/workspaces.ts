@@ -1,13 +1,10 @@
 import { basename, dirname, isAbsolute } from "node:path";
 import type { OrcaWorkerApi } from "orca/worker";
-import type { RepoInfo } from "../protocol";
+import { MIN_GIT, type RepoInfo } from "../protocol";
 import { AppFailure, toDetail } from "./errors";
 import { localRunner } from "./exec/local";
 import type { Runner } from "./exec/runner";
 import { READ_OPTIONS, readGit, type Repo } from "./git/repo";
-
-/** `git worktree list --porcelain -z` needs it. */
-const MIN_GIT = { major: 2, minor: 36 };
 
 export type Workspace = { repo: Repo; host: string | null };
 
@@ -76,7 +73,7 @@ async function requireGit(runner: Runner, signal?: AbortSignal): Promise<void> {
   const [, found, major, minor] = version;
   if (Number(major) < MIN_GIT.major || (Number(major) === MIN_GIT.major && Number(minor) < MIN_GIT.minor)) {
     throw new AppFailure(
-      { code: "git_missing", message: `${required}, but found ${found}.` },
+      { code: "git_missing", message: `${required}, but found ${found}.`, detail: toDetail(stdout) },
       `git version is ${found}`,
     );
   }

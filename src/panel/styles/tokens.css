@@ -1,0 +1,27 @@
+/*
+ * What Orca has no variable for. Colors come from --orca-* everywhere else; the lane colors and the warning color are
+ * the two exceptions, each with a light and a dark value.
+ */
+
+:root {
+  --mg-control-radius: calc(var(--orca-radius) - 2px);
+  --mg-shadow: 0 12px 32px color-mix(in srgb, var(--orca-foreground) 14%, transparent);
+
+  --mg-lane-0: #2563eb;
+  --mg-lane-1: #d97706;
+  --mg-lane-2: #0f766e;
+  --mg-lane-3: #7c3aed;
+  --mg-lane-4: #be123c;
+  --mg-warning-ink: #92400e;
+}
+
+html.dark {
+  --mg-shadow: 0 12px 32px color-mix(in srgb, var(--orca-background) 50%, transparent);
+
+  --mg-lane-0: #3b82f6;
+  --mg-lane-1: #f59e0b;
+  --mg-lane-2: #14b8a6;
+  --mg-lane-3: #8b5cf6;
+  --mg-lane-4: #f43f5e;
+  --mg-warning-ink: #d97706;
+}

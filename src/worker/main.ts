@@ -32,7 +32,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     };
   }
 
-  orca.panels.handle("app.ping", () => ({ ok: true }));
   orca.panels.handle("repo.open", answer("repo.open", parseWorkspace, describeWorkspace));
   orca.panels.handle(
     "repo.state",
