@@ -327,7 +327,7 @@ async function fetchRemote(repo, remote, signal) {
 		signal,
 		timeoutMs: REMOTE_TIMEOUT_MS
 	}, async () => {
-		await runRemoteGit(repo, await fetchCommand(repo, remote, signal), { timeoutMs: timeLeft() }, isOnlyTagClash);
+		for (const argv of await fetchCommands(repo, remote, signal)) await runRemoteGit(repo, argv, { timeoutMs: timeLeft() }, isOnlyTagClash);
 	});
 	const tags = (await runRemoteGit(repo, [
 		"ls-remote",
@@ -351,7 +351,7 @@ async function fetchRemote(repo, remote, signal) {
 		truncated: kept.length < tags.length
 	};
 }
-async function fetchCommand(repo, remote, signal) {
+async function fetchCommands(repo, remote, signal) {
 	if (!(await listRemotes(repo, signal)).includes(remote)) throw new AppFailure({
 		code: "git_failed",
 		message: "This remote does not exist anymore."
@@ -362,26 +362,24 @@ async function fetchCommand(repo, remote, signal) {
 		"--get-all",
 		`remote.${remote}.fetch`
 	], { signal }, ({ exitCode }) => exitCode === 1)).split("\0").filter(Boolean);
-	const options = [
+	const fetch = (prune, tags, ...chosen) => [...[
+		"fetch",
 		"--no-recurse-submodules",
+		prune,
 		"--no-prune-tags",
-		"--tags",
+		tags,
 		"--",
 		remote
-	];
+	], ...chosen];
+	const fetchTags = fetch("--no-prune", "--no-tags", "refs/tags/*:refs/tags/*");
 	const others = refspecs.filter((refspec) => !destination(refspec).startsWith("refs/tags/"));
-	if (others.length === 0 && refspecs.length > 0) return [
-		"fetch",
-		"--no-prune",
-		...options,
-		"refs/tags/*:refs/tags/*"
-	];
-	return [
-		"fetch",
-		others.map(destination).every((ref) => ref === "" || ref.startsWith("refs/remotes/")) ? "--prune" : "--no-prune",
-		...options,
-		...others.length < refspecs.length ? others : []
-	];
+	if (others.length === 0 && refspecs.length > 0) return [fetchTags];
+	if (others.some((refspec) => isPatternForTags(destination(refspec)))) return [fetch("--no-prune", "--no-tags", ...others, "^refs/tags/*"), fetchTags];
+	return [fetch(others.map(destination).every((ref) => ref === "" || ref.startsWith("refs/remotes/")) ? "--prune" : "--no-prune", "--tags", ...others.length < refspecs.length ? others : [])];
+}
+/** Whether a pattern such as `refs/*` takes in `refs/tags/`. */
+function isPatternForTags(ref) {
+	return ref.includes("*") && "refs/tags/".startsWith(ref.slice(0, ref.indexOf("*")));
 }
 /** The local side of a refspec such as `+refs/heads/*:refs/remotes/origin/*`. Empty when it has none. */
 function destination(refspec) {

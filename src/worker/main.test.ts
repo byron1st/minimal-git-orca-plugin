@@ -886,15 +886,24 @@ test("remote.fetch keeps local tags when the remote has no refspec, as in a bare
   expect((await readState(worker)).tags.map(({ name }) => name).sort()).toEqual(["mine", "moved", "same"]);
 });
 
-test("remote.fetch keeps local tags in a mirror clone", async () => {
-  const { bare } = sharedRepo();
+test("remote.fetch keeps tags that are only here or differ in a mirror clone", async () => {
+  const { bare, other } = sharedRepo();
   const mirror = cloneRepo(bare, "--mirror");
   mirror.git("tag", "mine");
+  mirror.git("tag", "-f", "-a", "-m", "note", "moved");
+  const mine = mirror.git("rev-parse", "refs/tags/moved");
   const path = newPath();
   mirror.git("worktree", "add", "--quiet", "--detach", path);
+  const theirs = other.commit("theirs");
+  other.git("tag", "new");
+  other.git("push", "--quiet", "origin", "main", "refs/tags/new");
+
   const worker = await mount(path);
   valueOf(await fetchFrom(worker));
-  expect((await readState(worker)).tags.map(({ name }) => name).sort()).toEqual(["mine", "moved", "same"]);
+  const { branches, tags } = await readState(worker);
+  expect(branches.find(({ name }) => name === "main")?.commit).toBe(theirs);
+  expect(tags.map(({ name }) => name).sort()).toEqual(["mine", "moved", "new", "same"]);
+  expect(mirror.git("rev-parse", "refs/tags/moved")).toBe(mine);
 });
 
 test("remote.fetch keeps a local branch that a refspec of a bare repository covers", async () => {
