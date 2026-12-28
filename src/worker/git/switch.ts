@@ -1,6 +1,6 @@
-import type { AppError, Done, RemoteBranch, Switched, SwitchTarget } from "../../protocol";
+import type { Done, RemoteBranch, Switched, SwitchTarget } from "../../protocol";
 import { AppFailure } from "../errors";
-import { changeFiles, writeGit, type Limits } from "./change";
+import { both, changeFiles, writeGit, type Limits } from "./change";
 import { findRef, fullName, readObjectId, requireNewName, requireValidName } from "./refName";
 import type { Repo } from "./repo";
 import { readPlace, runOnFiles, type Place } from "./workingTree";
@@ -120,12 +120,4 @@ async function follow(repo: Repo, target: RemoteBranch, deadline: number): Promi
       : `Git could not make ${remote}/${branch} the upstream of ${branch}.`;
     return { warning: { ...cause.error, message } };
   }
-}
-
-function both({ warning: first }: Done, { warning: second }: Done): Done {
-  if (!first || !second) return first || second ? { warning: first ?? second } : {};
-  const join = (key: "message" | "detail", separator: string) =>
-    [first[key], second[key]].filter(Boolean).join(separator);
-  const warning: AppError = { ...first, message: join("message", " "), detail: join("detail", "\n\n") };
-  return { warning };
 }

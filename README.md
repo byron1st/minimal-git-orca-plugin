@@ -1,12 +1,18 @@
 # MinimalGit for Orca
 
-MinimalGit will be an Orca sidebar plugin that shows a commit graph and runs the branch, tag, worktree and repository settings actions you use most.
+MinimalGit is an Orca sidebar plugin that shows a commit graph and runs the branch, tag, worktree and repository settings actions you use most.
 
-> **In development.** The plugin shows the commit graph of the repository in the focused Orca workspace, on this machine, on an SSH host or on a paired Orca server, with commit details, search, and a refresh that fetches every remote. Its context menus create, rename and delete branches, and create and delete tags, and push a branch or a tag without checking it out. They also switch to a branch, a tag or a commit, and update a branch from its upstream when that needs no merge. A click on the label of another worktree opens its Orca workspace. Nothing below "Planned" works yet.
+> **Not released yet.** Everything below works in this repository, but there is no published version. To try it, load a working copy as described under "Development".
 
-## Planned
+## What it does
 
-- Editing a repository's user, remote, signing and upstream settings.
+It follows the focused Orca workspace, on this machine, on an SSH host or on a paired Orca server.
+
+- **Graph:** commits with their branches, tags and worktrees, commit details, search, and a refresh that fetches every remote and compares its tags.
+- **Branches and tags:** create, rename and delete branches, create and delete tags, and push a branch or a tag without checking it out. A force push comes only after a list of what it would remove.
+- **Checkout:** switch to a branch, a tag or a commit, and update a branch from its upstream when that needs no merge. Nothing else changes your files.
+- **Worktrees:** a click on the label of another worktree shows its folder and a button that opens its Orca workspace.
+- **Repository settings:** user, signing, remotes, and the upstream of each branch, with where each value comes from. It writes only the config file of the repository, never your global Git settings. Sign-in details in a remote URL stay hidden. A button opens `.git/config` in Orca.
 
 Committing, merging, rebasing, stashing, diffs and pull requests are out of scope. The full requirements are in [docs/SPEC.md](docs/SPEC.md) (in Korean).
 

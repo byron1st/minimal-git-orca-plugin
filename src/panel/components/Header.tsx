@@ -1,8 +1,17 @@
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 import type { RepoInfo, RepoState } from "../../protocol";
-import { updateOf } from "../state/targets";
+import { lacksUpstream, updateOf } from "../state/targets";
 import { capitalize } from "../text";
 import Icon from "./Icon";
+
+/** Opens the settings screen. */
+export function SettingsButton({ ref, onOpen }: { ref: Ref<HTMLButtonElement>; onOpen(): void }) {
+  return (
+    <button ref={ref} type="button" className="icon-button" aria-label="Repository settings" onClick={onOpen}>
+      <Icon name="settings" />
+    </button>
+  );
+}
 
 /** The repository name, the host when it is another machine, and the buttons. */
 export function RepoBar({ repo, children }: { repo: Pick<RepoInfo, "name" | "host">; children?: ReactNode }) {
@@ -28,10 +37,12 @@ type BranchBarProps = {
   onUpdate(): void;
   onPush(): void;
   onCreateBranch(): void;
+  /** Goes to where the upstream of the current branch can be set. */
+  onSetUpstream(): void;
 };
 
 /** Where HEAD is, and how that differs from the remote. */
-export function BranchBar({ state, onUpdate, onPush, onCreateBranch }: BranchBarProps) {
+export function BranchBar({ state, onUpdate, onPush, onCreateBranch, onSetUpstream }: BranchBarProps) {
   const { title, summary } = describeHead(state);
   const noUpdate = state.head.kind === "branch" ? updateOf(state, state.head.name).reason : undefined;
   return (
@@ -43,7 +54,14 @@ export function BranchBar({ state, onUpdate, onPush, onCreateBranch }: BranchBar
             {title}
           </span>
         </div>
-        <div className="branch-summary ellipsis">{summary}</div>
+        <div className="branch-summary">
+          <span className="ellipsis">{summary}</span>
+          {state.head.kind === "branch" && lacksUpstream(state, state.head.name) && (
+            <button type="button" className="link-button" aria-label="Set upstream" onClick={onSetUpstream}>
+              Set
+            </button>
+          )}
+        </div>
       </div>
       {state.head.kind === "detached" && (
         <button type="button" className="button button-outline" onClick={onCreateBranch}>

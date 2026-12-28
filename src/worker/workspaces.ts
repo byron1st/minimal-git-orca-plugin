@@ -1,7 +1,7 @@
 import { basename, dirname } from "node:path";
-import { normalize } from "node:path/posix";
+import { join, normalize } from "node:path/posix";
 import type { OrcaWorkerApi } from "orca/worker";
-import type { OpenedWorktree, RepoInfo } from "../protocol";
+import type { OpenedConfig, OpenedWorktree, RepoInfo } from "../protocol";
 import { AppFailure, hostError, toDetail } from "./errors";
 import { localRunner } from "./exec/local";
 import type { Runner } from "./exec/runner";
@@ -24,6 +24,8 @@ export type Workspaces = {
   find(id: string, signal?: AbortSignal): Promise<Workspace>;
   /** Shows the workspace of another worktree of the same repository in Orca. */
   openWorktree(from: Workspace, path: string, signal?: AbortSignal): Promise<OpenedWorktree>;
+  /** Opens the config file of the repository in Orca. `id` is that of the workspace `from`. */
+  openConfig(from: Workspace, id: string, signal?: AbortSignal): Promise<OpenedConfig>;
   /** Looks everything up again the next time, because a request has failed. */
   forget(id: string): void;
 };
@@ -66,48 +68,83 @@ export function createWorkspaces(orca: OrcaWorkerApi): Workspaces {
     return workspace;
   }
 
-  async function openWorktree(
+  /**
+   * The folders that a worktree of the repository can be listed with, or null when there is no such worktree at `path`.
+   * `top` is its folder as Git names it.
+   */
+  async function findWorktree(
     { repo, machine }: Workspace,
     path: string,
     signal?: AbortSignal,
-  ): Promise<OpenedWorktree> {
+  ): Promise<{ top: string; isFolder(path: string): boolean } | null> {
     // What Git says about its worktrees can be old or wrong, so this looks at the folder itself.
     const target = await openRepo(repo.runner, machine, path, signal).catch((cause: unknown) => {
       if (cause instanceof AppFailure && cause.error.code === "not_a_repo") return null;
       throw cause;
     });
-    if (target?.key !== repo.key) return { kind: "gone" };
+    if (target?.key !== repo.key) return null;
     // A worktree that has lost its `.git` file is only a folder of the worktree around it.
     const prefix = await readGit({ runner: repo.runner, cwd: path }, ["rev-parse", "--show-prefix"], { signal });
-    if (prefix.trim() !== "") return { kind: "gone" };
+    if (prefix.trim() !== "") return null;
     const folders = [path, target.cwd].map(plainPath);
-    const { id: workspaceId, truncated } = await findWorkspaceAt(
-      machine,
-      (each) => folders.includes(plainPath(each)),
-      signal,
-    );
+    return { top: target.cwd, isFolder: (each) => folders.includes(plainPath(each)) };
+  }
+
+  async function openWorktree(from: Workspace, path: string, signal?: AbortSignal): Promise<OpenedWorktree> {
+    const worktree = await findWorktree(from, path, signal);
+    if (!worktree) return { kind: "gone" };
+    const { id: workspaceId, truncated } = await findWorkspaceAt(from.machine, worktree.isFolder, { signal });
     if (workspaceId === null) return { kind: "notListed", ...(truncated && { truncated }) };
     try {
       await orca.host.call("workspace.open", { workspaceId });
     } catch (cause) {
-      const detail = toDetail(cause instanceof Error ? cause.message : String(cause));
       throw new AppFailure(
-        { code: "git_failed", message: "Orca could not open this workspace.", detail },
+        { code: "git_failed", message: "Orca could not open this workspace.", detail: reasonOf(cause) },
         `workspace.open failed for ${workspaceId}`,
       );
     }
     return { kind: "opened" };
   }
 
-  /** The id of the workspace in a folder of a machine, or null. `truncated`: Orca did not list all of its workspaces. */
+  async function openConfig(from: Workspace, id: string, signal?: AbortSignal): Promise<OpenedConfig> {
+    const { commonDir } = from.repo;
+    const path = join(commonDir, "config");
+    // Orca opens only files inside a workspace. The main worktree is the one that has the `.git` folder in it.
+    if (basename(commonDir) !== ".git") return { kind: "outside", path };
+    try {
+      const main = await findWorktree(from, dirname(commonDir), signal);
+      if (!main || join(main.top, ".git") !== commonDir) return { kind: "outside", path };
+      const { id: workspaceId, truncated } = await findWorkspaceAt(from.machine, main.isFolder, {
+        preferred: id,
+        signal,
+      });
+      if (workspaceId === null) return { kind: truncated ? "listTruncated" : "notListed", path };
+      if (workspaceId !== id) await orca.host.call("workspace.open", { workspaceId });
+      await orca.host.call("editor.open", { workspaceId, path: ".git/config" });
+    } catch (cause) {
+      if (signal?.aborted) throw cause;
+      orca.log(`config.open: ${reasonOf(cause)}`);
+      // As after any other failure.
+      remembered.delete(id);
+      const { message, detail } = cause instanceof AppFailure ? cause.error : { detail: reasonOf(cause) };
+      return { kind: "refused", path, detail: [message, detail].filter(Boolean).join("\n") };
+    }
+    return { kind: "opened" };
+  }
+
+  /**
+   * The id of the workspace in a folder of a machine, or null. If there are several, `preferred` comes first.
+   * `truncated`: Orca did not list all of its workspaces.
+   */
   async function findWorkspaceAt(
     machine: string,
     isFolder: (path: string) => boolean,
-    signal?: AbortSignal,
+    { preferred, signal }: { preferred?: string; signal?: AbortSignal },
   ): Promise<{ id: string | null; truncated: boolean }> {
     const { workspaces, truncated } = await orca.host.call("workspace.list");
     const candidates = workspaces.filter(({ path }) => isFolder(path));
-    const listed = candidates.find(({ hostId }) => (hostId ?? THIS_MACHINE.key) === machine);
+    const onMachine = candidates.filter(({ hostId }) => (hostId ?? THIS_MACHINE.key) === machine);
+    const listed = onMachine.find(({ id }) => id === preferred) ?? onMachine[0];
     if (listed) return { id: listed.id, truncated };
     if (machine !== THIS_MACHINE.key) {
       // A paired server is the same machine as the SSH host that Orca reaches it through.
@@ -124,11 +161,15 @@ export function createWorkspaces(orca: OrcaWorkerApi): Workspaces {
 
   return {
     openWorktree,
+    openConfig,
     open: (id, signal) => load(id, true, signal),
     find: async (id, signal) => remembered.get(id) ?? load(id, false, signal),
     forget: (id) => void remembered.delete(id),
   };
 }
+
+/** Why a call to Orca failed. */
+const reasonOf = (cause: unknown) => toDetail(cause instanceof Error ? cause.message : String(cause));
 
 const plainPath = (path: string) => normalize(path).replace(/(?<=.)\/$/, "");
 

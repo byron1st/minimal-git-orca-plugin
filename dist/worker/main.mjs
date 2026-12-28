@@ -1,5 +1,5 @@
-import { dirname, isAbsolute, normalize, resolve } from "node:path/posix";
-import { basename, delimiter, dirname as dirname$1, isAbsolute as isAbsolute$1, join } from "node:path";
+import { dirname, isAbsolute, join, normalize, resolve } from "node:path/posix";
+import { basename, delimiter, dirname as dirname$1, isAbsolute as isAbsolute$1, join as join$1 } from "node:path";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants, homedir, userInfo } from "node:os";
@@ -15,6 +15,35 @@ var MIN_GIT = {
 var MAX_PAGE_COMMITS = 1e3;
 /** The largest `limit` of `graph.search`. */
 var MAX_SEARCH_COMMITS = 5e3;
+/** The settings that can be changed here. */
+var SETTING_KEYS = [
+	"user.name",
+	"user.email",
+	"commit.gpgsign",
+	"gpg.format",
+	"user.signingkey"
+];
+/** What Git knows as `gpg.format`. */
+var SIGNING_FORMATS = [
+	"openpgp",
+	"ssh",
+	"x509"
+];
+/** Why a text cannot be the value of a setting, or null. */
+function textProblem(text) {
+	if (text.trim() === "") return "Enter a value.";
+	if (/\p{Cc}/u.test(text)) return "A value cannot have line breaks or other control characters.";
+	return null;
+}
+/** Why a text cannot be the URL of a remote, or null. Git also takes paths. */
+function urlProblem(url) {
+	if (url === "") return "Enter a URL or a path.";
+	if (url.startsWith("-")) return "A URL cannot start with a dash.";
+	if (/\p{Cc}/u.test(url)) return "A URL cannot have line breaks or other control characters.";
+	if (/(^|[/@])\*\*\*@/.test(url)) return "Enter the sign-in details in the place of ***, or leave them out.";
+	if (/:.*\s.*@/.test(url)) return "Write a space as %20.";
+	return null;
+}
 // src/worker/errors.ts
 var MAX_DETAIL_BYTES = 65536;
 /**
@@ -36,15 +65,34 @@ function hostError(code, message) {
 }
 /**
 * Hides the user info of every URL in `text`. After a `user:` up to the last `@`, because a
-* password can contain a `/` or an `@`. That can hide a part of the path too.
+* password can contain a `/` or an `@`. That can hide a part of the path too. The second step is for `user:secret@host`
+* without a scheme, or with a mistyped one such as `https:/`.
 */
 function maskCredentials(text) {
-	return text.replace(/:\/\/([^\s/:]*:\S*|[^\s/]*)@/g, "://***@");
+	return text.replace(/\S+/g, (word) => upToLastAt(word, (part) => part.replace(/:\/\/([^\s/:]*:\S*|[^\s/]*)@/g, "://***@"))).replace(/(^|[\s'"/@])[^\s'"/@:]*:[^\s'"/]*@/g, "$1***@");
+}
+/**
+* The same for a text that is one URL as a whole, so that a space does not end it. It can have another URL in its path.
+*/
+function maskUrl(url) {
+	return upToLastAt(url, (part) => part.replace(/:\/\/([^/:]*:.*|[^/]*)@/gs, "://***@")).replace(/(^|[/@])[^/@:]*:[^/]*@/g, "$1***@");
+}
+/** What comes after the last `@` has nothing to hide, and to look there for another one takes minutes in a long text. */
+function upToLastAt(text, mask) {
+	const end = text.lastIndexOf("@") + 1;
+	return mask(text.slice(0, end)) + text.slice(end);
 }
 /** Makes what a program printed safe to show and to log: masked first, so that the cut cannot split a URL. */
 function toDetail(output) {
 	const bytes = Buffer.from(maskCredentials(output).trim());
 	return bytes.length <= MAX_DETAIL_BYTES ? bytes.toString() : new TextDecoder().decode(bytes.subarray(0, MAX_DETAIL_BYTES), { stream: true });
+}
+/**
+* The same for the output of a Git command, which can have that of an `ssh` in it. That names the user of the URL when
+* the sign-in fails. `git` is the same for everyone.
+*/
+function toGitDetail(output) {
+	return toDetail(output.replace(/^(?!git@[^\s@]+: )\S+@(?=[^\s@]+: Permission denied)/gm, "***@"));
 }
 /** Git has no machine format for these failures. The texts are those of `LC_ALL=C`. */
 var GIT_FAILURES = [
@@ -54,7 +102,7 @@ var GIT_FAILURES = [
 		message: "This workspace is not in a Git repository."
 	},
 	{
-		pattern: /\.lock': File exists|could not lock config file/,
+		pattern: /\.lock': File exists|could not lock config file (?!.*(Permission denied|Read-only file system))/,
 		code: "repo_locked",
 		message: "Another Git process is using this repository."
 	},
@@ -90,7 +138,7 @@ function classifyGitFailure(stderr) {
 	return {
 		code: known?.code ?? "git_failed",
 		message: known?.message ?? "Git could not complete the request.",
-		detail: toDetail(stderr)
+		detail: toGitDetail(stderr)
 	};
 }
 // src/worker/field.ts
@@ -144,7 +192,7 @@ async function runRemoteGit({ runner, cwd }, argv, options, isSuccess) {
 		cwd
 	}, isSuccess);
 }
-/** For the functions that choose the environment: `readGit`, `runRemoteGit`, `writeGit` and `runOnFiles`. */
+/** For the functions that choose the environment: `readGit`, `runRemoteGit` and `runOnFiles`. */
 async function runGit(runner, argv, options, isSuccess = () => false) {
 	const start = performance.now();
 	const result = await runner.run(argv, options);
@@ -313,17 +361,35 @@ function timeToChange(deadline) {
 		message: "Too little time was left, so the change was not started."
 	}, `${Math.round(left)} ms are left`);
 }
-/** Runs a Git command that changes refs or settings on the machine of the repository, and contacts no remote. */
+/**
+* Runs a Git command that changes refs or settings on the machine of the repository, and contacts no remote. Returns
+* what Git had to say although it worked.
+*/
 async function writeGit({ runner, cwd }, argv, { deadline, stdin }) {
-	await orUnsettled(runGit(runner, argv, {
+	const env = {
+		...BASE_ENV,
+		GIT_NO_LAZY_FETCH: "1"
+	};
+	const start = performance.now();
+	return orUnsettled(runner.run(argv, {
 		cwd,
-		env: {
-			...BASE_ENV,
-			GIT_NO_LAZY_FETCH: "1"
-		},
+		env,
 		stdin,
 		timeoutMs: timeToChange(deadline)
+	}).then((result) => {
+		if (result.exitCode !== 0) throw gitFailure(argv, result, performance.now() - start);
+		return result.stderr;
 	}));
+}
+/** Joins what two steps of a change have left behind. */
+function both({ warning: first }, { warning: second }) {
+	if (!first || !second) return first || second ? { warning: first ?? second } : {};
+	const join = (key, separator) => [first[key], second[key]].filter(Boolean).join(separator);
+	return { warning: {
+		...first,
+		message: join("message", " "),
+		detail: join("detail", "\n\n")
+	} };
 }
 /** For a command that changes something: the error says so when nobody saw the command end. */
 async function orUnsettled(command) {
@@ -557,15 +623,21 @@ async function findCheckout(repo, branch, signal) {
 	return paths.find((path) => path !== repo.cwd) ?? paths[0] ?? null;
 }
 // src/worker/git/remote.ts
-/** Names of the remotes that have a URL. */
+/**
+* The remotes that have a URL, from the keys of the settings. One whose name has user info in it is left out, because
+* the name would have to be shown and sent back.
+*/
+function remoteNames(keys) {
+	const names = keys.flatMap((key) => /^remote\.(.+)\.url$/s.exec(key)?.[1] ?? []);
+	return [...new Set(names)].filter((name) => maskUrl(name) === name);
+}
 async function listRemotes(repo, signal) {
-	const names = (await readGit(repo, [
+	return remoteNames((await readGit(repo, [
 		"config",
 		"--list",
 		"--name-only",
 		"-z"
-	], { signal })).split("\0").flatMap((key) => /^remote\.(.+)\.url$/s.exec(key)?.[1] ?? []);
-	return [...new Set(names)];
+	], { signal })).split("\0"));
 }
 var timeLeft = (deadline) => Math.max(1e3, deadline - performance.now());
 /** Updates what the settings of the remote name. Never overwrites a local tag, nor a local branch that has other commits. */
@@ -765,15 +837,20 @@ async function findRef(repo, ref, signal) {
 		symref
 	} : null;
 }
-/** Rejects a name that is no ref name. */
-async function requireValidName(repo, kind, name, signal) {
-	if (!name.includes("\0")) try {
-		await readGit(repo, ["check-ref-format", fullName(kind, name)], { signal });
-		return;
+/** Whether Git allows this full name for a ref. */
+async function isRefName(repo, ref, signal) {
+	if (ref.includes("\0")) return false;
+	try {
+		await readGit(repo, ["check-ref-format", ref], { signal });
+		return true;
 	} catch (cause) {
 		if (!(cause instanceof AppFailure) || cause.error.code !== "git_failed" || cause.error.detail) throw cause;
+		return false;
 	}
-	throw invalidName(kind);
+}
+/** Rejects a name that is no ref name. */
+async function requireValidName(repo, kind, name, signal) {
+	if (!await isRefName(repo, fullName(kind, name), signal)) throw invalidName(kind);
 }
 /**
 * Rejects a name for a new ref that Git does not allow, or that is taken. With `renamed`, that branch makes room for
@@ -861,12 +938,12 @@ async function pushRef(repo, { kind, remote, name, objectId }, { deadline, signa
 			code: "push_rejected_non_ff",
 			message: `${remote} has commits that ${name} does not have.`,
 			detail
-		}, "git push is no fast-forward");
+		}, `${result.context}: no fast-forward`);
 		throw new AppFailure({
 			code: "tag_exists_remote",
 			message: `${remote} already has a different ${name}. Delete the tag from ${remote} first, then push again.`,
 			detail
-		}, "the remote has another tag");
+		}, `${result.context}: the remote has another tag`);
 	});
 }
 /** Finds out what a remote branch would lose if the local one of the same name took its place. Changes no ref. */
@@ -989,7 +1066,7 @@ async function runPush(repo, { remote, name, ref, source, options }, deadline) {
 		stderr: result.stderr
 	};
 	const failure = gitFailure(argv, result, performance.now() - start);
-	const detail = toDetail(`${result.stderr}\n${result.stdout}`);
+	const detail = toGitDetail(`${result.stderr}\n${result.stdout}`);
 	const rejections = lines.filter((line) => line.startsWith("!"));
 	if (hasChanged || rejections.length > 0 && BROKEN_OFF.test(detail)) throw new AppFailure({
 		code: "git_failed",
@@ -1000,7 +1077,8 @@ async function runPush(repo, { remote, name, ref, source, options }, deadline) {
 	if (rejections.length > 0) return {
 		kind: "rejected",
 		lines: rejections,
-		detail
+		detail,
+		context: failure.message
 	};
 	if (failure.interrupted) throw new AppFailure({
 		...failure.error,
@@ -1033,12 +1111,12 @@ var MOVED_MEANWHILE = /cannot lock ref '.*': (is at \S+ but expected|reference a
 function isElsewhere({ lines, detail }) {
 	return lines.every((line) => /\t\[rejected\] \((fetch first|non-fast-forward|already exists|stale info)\)/.test(line) || /\t\[remote rejected\] \((incorrect old value provided|reference does not exist)\)/.test(line) || MOVED_MEANWHILE.test(line) || /\t\[remote rejected\] \((failed to update ref|reference already exists)\)/.test(line) && MOVED_MEANWHILE.test(detail));
 }
-function stale({ detail }, remote, name) {
+function stale({ detail, context }, remote, name) {
 	return new AppFailure({
 		code: "lease_stale",
 		message: `${name} has changed on ${remote} since you checked it.`,
 		detail
-	}, "the lease of git push is stale");
+	}, `${context}: the lease is stale`);
 }
 /** What the settings name as the upstream of a branch, whether it exists or not. */
 async function readUpstream(repo, name, signal) {
@@ -1067,16 +1145,16 @@ function describeEnd({ hasChanged, stderr }, remote, name) {
 	};
 }
 /** For a rejection without a better explanation: by the server, or by Git itself. */
-function refused({ lines, detail }, message) {
+function refused({ lines, detail, context }, message) {
 	return lines.some((line) => line.includes("	[remote rejected]")) ? new AppFailure({
 		code: "push_rejected_remote",
 		message,
 		detail
-	}, "the remote rejected git push") : new AppFailure({
+	}, `${context}: the remote rejected it`) : new AppFailure({
 		code: "git_failed",
 		message: "Git refused to push this.",
 		detail
-	}, "git push was rejected");
+	}, `${context}: rejected`);
 }
 /** Whether the URL can hold a password or a token. The user name of an SSH address is neither. */
 var hasPassword = (url) => /^https?:\/\/[^/]*@/i.test(url) || /^[^/]+:\/\/[^/]*:.*@/.test(url);
@@ -1479,7 +1557,7 @@ async function readRefs(repo, { track }, signal) {
 var upstreamBranch = (remoteRef) => remoteRef.replace(/^refs\/heads\//, "");
 function parseUpstream(ref, remote, remoteRef, counts) {
 	return {
-		remote,
+		remote: maskUrl(remote),
 		branch: upstreamBranch(remoteRef),
 		ref,
 		gone: counts === "gone",
@@ -1504,6 +1582,416 @@ function splitRemotePath(path, remotes) {
 		remote,
 		branch: path.slice(remote.length + 1)
 	};
+}
+// src/worker/git/config.ts
+async function readEntries(repo, signal) {
+	const read = async (...options) => (await readGit(repo, [
+		"config",
+		...options,
+		"--show-origin",
+		"-z",
+		"--list"
+	], { signal })).split("\0").slice(0, -1);
+	const [all, own] = await Promise.all([read("--show-scope"), read("--local", "--no-includes")]);
+	const [ownFile] = own;
+	const entries = [];
+	for (let index = 0; index + 2 < all.length; index += 3) {
+		const [scope, file, text] = all.slice(index, index + 3);
+		const end = text.indexOf("\n");
+		entries.push({
+			key: end === -1 ? text : text.slice(0, end),
+			value: end === -1 ? null : text.slice(end + 1),
+			origin: originOf(scope, file, ownFile)
+		});
+	}
+	return entries;
+}
+function originOf(scope, file, ownFile) {
+	const path = file.replace(/^file:/, "");
+	switch (scope) {
+		case "local": return file === ownFile ? { scope: "repository" } : {
+			scope: "include",
+			file: path
+		};
+		case "worktree":
+		case "global":
+		case "system": return {
+			scope,
+			file: path
+		};
+		default: return { scope: "command" };
+	}
+}
+function byKeyOf(entries) {
+	const byKey = /* @__PURE__ */ new Map();
+	for (const entry of entries) byKey.set(entry.key, [...byKey.get(entry.key) ?? [], entry]);
+	return byKey;
+}
+var isOwn = ({ origin }) => origin.scope === "repository";
+async function readSettings(repo, signal) {
+	const [entries, refs] = await Promise.all([readEntries(repo, signal), readGit(repo, [
+		"for-each-ref",
+		"--format=%(refname)%00%(upstream)",
+		"refs/heads",
+		"refs/remotes"
+	], { signal })]);
+	const byKey = byKeyOf(entries);
+	const setting = (key) => describeSetting(key, byKey.get(key) ?? []);
+	const settings = {
+		"user.name": setting("user.name"),
+		"user.email": setting("user.email"),
+		"commit.gpgsign": setting("commit.gpgsign"),
+		"gpg.format": setting("gpg.format"),
+		"user.signingkey": setting("user.signingkey")
+	};
+	const remotes = remoteNames([...byKey.keys()]).map((name) => describeRemote(name, byKey));
+	const tracking = new Map(refs.split("\n").flatMap((line) => {
+		const [ref, upstream] = line.split("\0");
+		return ref ? [[ref, upstream]] : [];
+	}));
+	const branches = [...tracking].flatMap(([ref, upstream]) => {
+		if (!ref.startsWith("refs/heads/")) return [];
+		return describeBranch(ref.slice(11), byKey, upstream !== "" && tracking.has(upstream));
+	});
+	const kept = branches.slice(0, fitting(branches, RESPONSE_BUDGET - jsonBytes([settings, remotes])));
+	return {
+		settings,
+		remotes,
+		branches: kept,
+		branchesTruncated: kept.length < branches.length
+	};
+}
+function describeSetting(key, entries) {
+	const last = entries.at(-1);
+	const own = entries.filter(isOwn).map(({ value }) => value);
+	if (!last) return {
+		value: null,
+		origin: null,
+		own,
+		isReadOnly: false,
+		isInvalid: false
+	};
+	const { origin } = last;
+	const value = key === "commit.gpgsign" ? readBoolean(last.value) : last.value;
+	return {
+		value,
+		origin,
+		own,
+		isReadOnly: [
+			"include",
+			"worktree",
+			"command"
+		].includes(origin.scope),
+		isInvalid: !isAllowed(key, value)
+	};
+}
+/** `true` or `false` as Git understands the value, or the value itself when it does not. */
+function readBoolean(value) {
+	if (value === null || /^(true|yes|on)$/i.test(value)) return "true";
+	if (/^(false|no|off|)$/i.test(value)) return "false";
+	const number = /^\s*[+-]?(0x[\da-f]+|\d+)[kmg]?$/i.exec(value);
+	return number ? String(Number(number[1]) !== 0) : value;
+}
+/** Whether Git can use the value. */
+function isAllowed(key, value) {
+	if (key === "commit.gpgsign") return value === "true" || value === "false";
+	return value !== null && (key !== "gpg.format" || SIGNING_FORMATS.some((format) => format === value));
+}
+function describeRemote(name, byKey) {
+	const read = (key) => byKey.get(`remote.${name}.${key}`) ?? [];
+	const [urls, pushUrls] = [read("url"), read("pushurl")].map((entries) => entries.flatMap(({ value }) => value ? [maskUrl(value)] : []));
+	const origin = read("url").find((entry) => !isOwn(entry))?.origin ?? null;
+	return {
+		name,
+		urls,
+		pushUrls,
+		isMasked: read("url").some(({ value }) => value !== null && maskUrl(value) !== value),
+		canChangeUrl: origin === null && read("url").length === 1,
+		origin
+	};
+}
+function describeBranch(name, byKey, isThere) {
+	const [remotes, merges] = ["remote", "merge"].map((key) => byKey.get(`branch.${name}.${key}`) ?? []);
+	const [remote, merge] = [remotes, merges].map((entries) => entries.at(-1)?.value);
+	const upstream = remote && merge ? {
+		remote: maskUrl(remote),
+		branch: upstreamBranch(merge)
+	} : null;
+	const isReadOnly = name === "HEAD" || remotes.length > 1 || merges.length > 1 || ![...remotes, ...merges].every(isOwn);
+	return {
+		name,
+		upstream,
+		isGone: upstream !== null && !isThere,
+		isReadOnly
+	};
+}
+/** Whether two things are the same as far as JSON can tell. Both have to be made in the same way. */
+var isSame = (one, other) => JSON.stringify(one) === JSON.stringify(other);
+/** Sets a value in the config file of the repository, or removes it from there, if that still has what the user saw. */
+async function writeSetting(repo, { key, seen, value }, limits) {
+	return changeRepo(repo, limits, async () => {
+		const { own, isReadOnly } = describeSetting(key, byKeyOf(await readEntries(repo, limits.signal)).get(key) ?? []);
+		if (isReadOnly || !isSame(own, seen)) return { kind: "moved" };
+		const wanted = value === null ? [] : [value];
+		if (isSame(own, wanted)) return { kind: "changed" };
+		return {
+			kind: "changed",
+			...await runSteps(repo, [
+				"config",
+				"--local",
+				...value === null ? ["--unset-all", key] : [
+					"--replace-all",
+					"--",
+					key,
+					value
+				]
+			], limits, { isDone: ({ settings }) => isSame(settings[key].own, wanted) })
+		};
+	});
+}
+/** Makes a local branch follow a remote one, or nothing, if it still follows what the user saw. */
+async function followBranch(repo, { name, seen, upstream }, limits) {
+	const { signal } = limits;
+	return changeRepo(repo, limits, async () => {
+		await requireValidName(repo, "branch", name, signal);
+		const [entries, found] = await Promise.all([readEntries(repo, signal), findRef(repo, `refs/heads/${name}`, signal)]);
+		const branch = describeBranch(name, byKeyOf(entries), true);
+		if (!found || branch.isReadOnly || !isSame(branch.upstream, seen)) return { kind: "moved" };
+		if (upstream === null) {
+			if (seen === null) return { kind: "changed" };
+			return {
+				kind: "changed",
+				...await runSteps(repo, [
+					"branch",
+					"--unset-upstream",
+					"--",
+					name
+				], limits, { isDone: ({ branches }) => branches.find((each) => each.name === name)?.upstream === null })
+			};
+		}
+		const path = `${upstream.remote}/${upstream.branch}`;
+		await requireValidName(repo, "branch", path, signal);
+		if (!await findRef(repo, `refs/remotes/${path}`, signal)) throw new AppFailure({
+			code: "git_failed",
+			message: `${path} does not exist anymore.`
+		}, "no such remote branch");
+		return {
+			kind: "changed",
+			...await runSteps(repo, [
+				"branch",
+				`--set-upstream-to=refs/remotes/${path}`,
+				"--",
+				name
+			], limits, { isDone: () => false })
+		};
+	});
+}
+/**
+* Runs a Git command that can change the settings and remote branches in several steps. When it fails, this finds out
+* what it has done until then. `isDone` tells whether all that matters is done. `url` is one that Git could print with a
+* password in it.
+*/
+async function runSteps(repo, argv, { deadline }, { isDone, url }) {
+	const mask = (text) => toDetail(url === void 0 ? text : text.replaceAll(url, () => maskUrl(url)));
+	const before = await readRaw(repo);
+	try {
+		const notes = await writeGit(repo, argv, { deadline });
+		if (argv[0] === "config" || !/^(warning|error|Note): /m.test(notes)) return {};
+		return { warning: {
+			code: "git_failed",
+			message: "Git did it, but it also printed a message.",
+			detail: mask(notes)
+		} };
+	} catch (cause) {
+		if (!(cause instanceof AppFailure)) throw cause;
+		const { code, message, detail: output, unsettled } = cause.error;
+		const detail = output && mask(output);
+		const error = {
+			...cause.error,
+			detail
+		};
+		const failure = new AppFailure(error, cause.message, cause.interrupted);
+		const now = await Promise.all([readRaw(repo), readSettings(repo)]).catch(() => null);
+		if (!now) throw new AppFailure({
+			...error,
+			unsettled: true
+		}, `${cause.message}, and the settings are unreadable`);
+		const [after, settings] = now;
+		if (unsettled) {
+			if (!isDone(settings)) throw failure;
+			return { warning: {
+				code,
+				message: `Nobody saw how Git ended, but the settings show that it is done. ${message}`,
+				detail
+			} };
+		}
+		if (after === before) throw failure;
+		if (isDone(settings)) return { warning: {
+			...error,
+			message: `Git did not finish all of it. ${error.message}`
+		} };
+		throw new AppFailure({
+			...error,
+			message: `${error.message} It had done a part before that.`
+		}, cause.message);
+	}
+}
+/** The config file and the remote branches, only to compare them. */
+async function readRaw(repo) {
+	return (await Promise.all([readGit(repo, [
+		"config",
+		"--local",
+		"--no-includes",
+		"--list",
+		"-z"
+	]), readGit(repo, ["for-each-ref", "refs/remotes"])])).join("\0\0");
+}
+// src/worker/git/remoteConfig.ts
+/** Adds a remote and contacts nobody. */
+async function addRemote(repo, { name, url }, limits) {
+	return changeRepo(repo, limits, async () => {
+		const { remotes } = await readSettings(repo, limits.signal);
+		await requireNewRemoteName(repo, name, remotes, limits.signal);
+		return orNameTaken(runSteps(repo, [
+			"remote",
+			"add",
+			"--",
+			name,
+			url
+		], limits, {
+			isDone: () => false,
+			url
+		}));
+	});
+}
+/** Renames a remote and replaces its URL, if it is still what the user saw. */
+async function editRemote(repo, { seen, name, url }, limits) {
+	return changeRepo(repo, limits, async () => {
+		const { remotes } = await readSettings(repo, limits.signal);
+		const remote = findSeen(remotes, seen);
+		if (!remote || url !== null && !remote.canChangeUrl) return { kind: "moved" };
+		let renamed = {};
+		if (name !== seen.name) {
+			await requireNewRemoteName(repo, name, remotes, limits.signal, seen.name);
+			renamed = both(await runSteps(repo, [
+				"remote",
+				"rename",
+				"--",
+				seen.name,
+				name
+			], limits, { isDone: () => false }), await findLeftovers(repo, seen.name, remotes));
+		}
+		if (url === null) return {
+			kind: "changed",
+			...renamed
+		};
+		const argv = [
+			"config",
+			"--local",
+			"--replace-all",
+			"--",
+			`remote.${name}.url`,
+			url
+		];
+		try {
+			const replaced = await runSteps(repo, argv, limits, {
+				isDone: (now) => maskUrl(url) === url && isSame(now.remotes.find((each) => each.name === name)?.urls, [url]),
+				url
+			});
+			return {
+				kind: "changed",
+				...both(renamed, replaced)
+			};
+		} catch (cause) {
+			if (name === seen.name || !(cause instanceof AppFailure)) throw cause;
+			const { error } = cause;
+			const outcome = error.unsettled ? "nobody knows yet whether its URL changed" : "its URL is still the old one";
+			const warning = {
+				...error,
+				message: `The remote has its new name, but ${outcome}. ${error.message}`
+			};
+			return {
+				kind: "changed",
+				...both(renamed, { warning })
+			};
+		}
+	});
+}
+/** Removes a remote with its remote branches and the links to them, if it is still what the user saw. */
+async function removeRemote(repo, seen, limits) {
+	return changeRepo(repo, limits, async () => {
+		const { remotes } = await readSettings(repo, limits.signal);
+		if (!findSeen(remotes, seen)) return { kind: "moved" };
+		if (seen.name.startsWith("-")) throw invalidName("remote");
+		return {
+			kind: "changed",
+			...both(await runSteps(repo, [
+				"remote",
+				"remove",
+				seen.name
+			], limits, { isDone: (now) => now.remotes.every(({ name }) => name !== seen.name) }), await findLeftovers(repo, seen.name, remotes))
+		};
+	});
+}
+/**
+* A warning when remote branches of `name` are still there after it was removed or renamed. Git only touches those that
+* `remote.<name>.fetch` names. `remotes` are those from before.
+*/
+async function findLeftovers(repo, name, remotes) {
+	const others = remotes.filter((each) => each.name.startsWith(`${name}/`)).map((each) => `${each.name}/`);
+	try {
+		const left = (await readGit(repo, [
+			"for-each-ref",
+			"--format=%(refname)",
+			`refs/remotes/${name}/`
+		])).split("\n").filter(Boolean).map((ref) => ref.slice(13)).filter((path) => path !== `${name}/HEAD` && !others.some((folder) => path.startsWith(folder)));
+		if (left.length === 0) return {};
+		return { warning: {
+			code: "git_failed",
+			message: `${left.length === 1 ? "1 remote branch is" : `${left.length} remote branches are`} still here under ${name}/. If no other remote uses ${left.length === 1 ? "it" : "them"}, delete ${left.length === 1 ? "it" : "them"} with git branch -dr in a terminal.`,
+			detail: toDetail(left.join("\n"))
+		} };
+	} catch (cause) {
+		if (!(cause instanceof AppFailure)) throw cause;
+		const message = `Could not check whether remote branches are still here under ${name}/. ${cause.error.message}`;
+		return { warning: {
+			...cause.error,
+			message
+		} };
+	}
+}
+function findSeen(remotes, seen) {
+	return remotes.find(({ name, urls, pushUrls, origin }) => origin === null && isSame({
+		name,
+		urls,
+		pushUrls
+	}, seen));
+}
+/** Rejects a name that Git does not allow or that is taken. `renamed` is the remote that gets the name. */
+async function requireNewRemoteName(repo, name, remotes, signal, renamed) {
+	if (name.startsWith("-") || !await isRefName(repo, `refs/remotes/${name}/x`, signal)) throw invalidName("remote");
+	if (remotes.some((remote) => remote.name === name)) throw nameTaken(`A remote named ${name} already exists.`);
+	const isInside = (inner, outer) => inner.startsWith(`${outer}/`);
+	if (renamed !== void 0 && (isInside(name, renamed) || isInside(renamed, name))) throw nameTaken(`Git could mix up the branches of ${renamed} and ${name} while it renames them. Use another name.`);
+	const inTheWay = remotes.find((remote) => isInside(remote.name, name) || isInside(name, remote.name));
+	if (inTheWay) throw nameTaken(`The remote ${inTheWay.name} exists, and Git would mix up its branches with those of ${name}.`);
+	const parts = name.split("/");
+	const outer = parts.map((_, index) => `refs/remotes/${parts.slice(0, index + 1).join("/")}`);
+	const refs = (await readGit(repo, [
+		"for-each-ref",
+		"--format=%(refname)",
+		...outer
+	], { signal })).split("\n");
+	const taken = outer.find((ref) => refs.includes(ref))?.slice(13);
+	if (taken !== void 0) throw nameTaken(`There is a remote branch named ${taken}, and Git cannot keep those of ${name} next to it.`);
+	if (renamed === void 0) return;
+	const inside = remotes.find((remote) => isInside(remote.name, renamed));
+	if (inside) throw nameTaken(`The remote ${inside.name} is inside ${renamed}, and Git would move its branches too.`);
+	if (await readGit(repo, [
+		"for-each-ref",
+		"--count=1",
+		`refs/remotes/${name}`
+	], { signal })) throw nameTaken(`There already are remote branches under ${name}/.`);
 }
 // src/worker/git/status.ts
 /** Reads where HEAD is and how many files of the current worktree have uncommitted changes. */
@@ -1550,8 +2038,8 @@ async function readStatus(repo, signal) {
 }
 // src/worker/git/state.ts
 async function readState(repo, signal) {
-	const [snapshot, remotes] = await Promise.all([readSnapshot(repo, { track: true }, signal), listRemotes(repo, signal)]);
-	const { refs, worktrees, status } = snapshot;
+	const snapshot = await readSnapshot(repo, { track: true }, signal);
+	const { refs, worktrees, status, remotes } = snapshot;
 	const remoteBranches = refs.remoteBranches.map(({ path, commit }) => ({
 		...splitRemotePath(path, remotes),
 		commit
@@ -1632,19 +2120,21 @@ async function readTips(repo, signal) {
 	};
 }
 async function readSnapshot(repo, options, signal) {
-	const [refs, worktrees, status] = await Promise.all([
+	const [refs, worktrees, status, remotes] = await Promise.all([
 		readRefs(repo, options, signal),
 		listWorktrees(repo, signal),
-		readStatus(repo, signal)
+		readStatus(repo, signal),
+		listRemotes(repo, signal)
 	]);
 	return {
 		refs,
 		worktrees,
-		status
+		status,
+		remotes
 	};
 }
 /** Leaves out ahead, behind and gone: they follow from the refs, and a check does not compute them. */
-function fingerprintOf({ refs, worktrees, status }) {
+function fingerprintOf({ refs, worktrees, status, remotes }) {
 	return digest([
 		refs.branches.map(({ name, commit, upstream }) => [
 			name,
@@ -1658,7 +2148,8 @@ function fingerprintOf({ refs, worktrees, status }) {
 		refs.remoteBranches,
 		refs.tags,
 		worktrees,
-		status
+		status,
+		remotes
 	]);
 }
 /** Where the graph starts. Stashes are in none of these. */
@@ -1996,15 +2487,6 @@ async function follow(repo, target, deadline) {
 			message
 		} };
 	}
-}
-function both({ warning: first }, { warning: second }) {
-	if (!first || !second) return first || second ? { warning: first ?? second } : {};
-	const join = (key, separator) => [first[key], second[key]].filter(Boolean).join(separator);
-	return { warning: {
-		...first,
-		message: join("message", " "),
-		detail: join("detail", "\n\n")
-	} };
 }
 // src/worker/git/tag.ts
 /** Makes an annotated tag with the message, or a lightweight one when that is blank. Returns its object id. */
@@ -2354,8 +2836,9 @@ function sshRunner(host) {
 			case "exited": {
 				const { exitCode, stdout, stderr } = outcome;
 				const start = stdout.indexOf(MARKER);
-				if (exitCode === 255 || start === -1 && exitCode > 128) throw lostConnection(host, outcome, name);
-				if (start === -1) throw unreachable(host, "The server did not run the command.", name, `${stdout.toString()}\n${stderr}`);
+				const isOfGit = start !== -1 && commandName(argv) === "config" && /(^|\n)error: could not (lock|write) config file (.*\/)?config(: .*)?\n*$/.test(stderr);
+				if (exitCode === 255 && !isOfGit || start === -1 && exitCode > 128) throw lostConnection(host, outcome, name);
+				if (start === -1) throw unreachable(host, "The server did not run the command.", `${name} exited with ${exitCode}`, `${stdout.toString()}\n${stderr}`);
 				if (exitCode === 127) throw new AppFailure({
 					code: "git_missing",
 					message: "Git is not installed.",
@@ -2418,7 +2901,12 @@ function lostConnection(host, outcome, name) {
 }
 function connectionFailure(host, outcome, name) {
 	switch (outcome.kind) {
-		case "exited": return unreachable(host, explain(outcome.stderr, outcome.stdout.includes(MARKER)), name, outcome.stderr);
+		case "exited": {
+			const { exitCode, stdout, stderr } = outcome;
+			const hasStarted = stdout.includes(MARKER);
+			const output = hasStarted ? toGitDetail(stderr) : stderr;
+			return unreachable(host, explain(stderr, hasStarted), `${name} exited with ${exitCode}`, output);
+		}
 		case "timed out": return unreachable(host, "The server did not answer in time.", `${name} timed out`);
 		case "not started": return unreachable(host, "The ssh program could not be started.", name, outcome.cause.message);
 		default: return outcome;
@@ -2607,13 +3095,13 @@ function searchFolders() {
 	return [
 		...(process.env.PATH ?? "").split(delimiter),
 		"/usr/local/bin",
-		join(homedir(), ".local/bin"),
+		join$1(homedir(), ".local/bin"),
 		"/Applications/Orca.app/Contents/Resources/bin",
-		join(homedir(), "Applications/Orca.app/Contents/Resources/bin")
+		join$1(homedir(), "Applications/Orca.app/Contents/Resources/bin")
 	];
 }
 function findProgram(name, folders) {
-	return folders.filter(isAbsolute$1).map((folder) => join(folder, name)).find((path) => {
+	return folders.filter(isAbsolute$1).map((folder) => join$1(folder, name)).find((path) => {
 		try {
 			accessSync(path, constants$1.X_OK);
 			return statSync(path).isFile();
@@ -2690,18 +3178,30 @@ function createWorkspaces(orca) {
 		else remembered.delete(id);
 		return workspace;
 	}
-	async function openWorktree({ repo, machine }, path, signal) {
+	/**
+	* The folders that a worktree of the repository can be listed with, or null when there is no such worktree at `path`.
+	* `top` is its folder as Git names it.
+	*/
+	async function findWorktree({ repo, machine }, path, signal) {
 		const target = await openRepo(repo.runner, machine, path, signal).catch((cause) => {
 			if (cause instanceof AppFailure && cause.error.code === "not_a_repo") return null;
 			throw cause;
 		});
-		if (target?.key !== repo.key) return { kind: "gone" };
+		if (target?.key !== repo.key) return null;
 		if ((await readGit({
 			runner: repo.runner,
 			cwd: path
-		}, ["rev-parse", "--show-prefix"], { signal })).trim() !== "") return { kind: "gone" };
+		}, ["rev-parse", "--show-prefix"], { signal })).trim() !== "") return null;
 		const folders = [path, target.cwd].map(plainPath);
-		const { id: workspaceId, truncated } = await findWorkspaceAt(machine, (each) => folders.includes(plainPath(each)), signal);
+		return {
+			top: target.cwd,
+			isFolder: (each) => folders.includes(plainPath(each))
+		};
+	}
+	async function openWorktree(from, path, signal) {
+		const worktree = await findWorktree(from, path, signal);
+		if (!worktree) return { kind: "gone" };
+		const { id: workspaceId, truncated } = await findWorkspaceAt(from.machine, worktree.isFolder, { signal });
 		if (workspaceId === null) return {
 			kind: "notListed",
 			...truncated && { truncated }
@@ -2712,16 +3212,59 @@ function createWorkspaces(orca) {
 			throw new AppFailure({
 				code: "git_failed",
 				message: "Orca could not open this workspace.",
-				detail: toDetail(cause instanceof Error ? cause.message : String(cause))
+				detail: reasonOf(cause)
 			}, `workspace.open failed for ${workspaceId}`);
 		}
 		return { kind: "opened" };
 	}
-	/** The id of the workspace in a folder of a machine, or null. `truncated`: Orca did not list all of its workspaces. */
-	async function findWorkspaceAt(machine, isFolder, signal) {
+	async function openConfig(from, id, signal) {
+		const { commonDir } = from.repo;
+		const path = join(commonDir, "config");
+		if (basename(commonDir) !== ".git") return {
+			kind: "outside",
+			path
+		};
+		try {
+			const main = await findWorktree(from, dirname$1(commonDir), signal);
+			if (!main || join(main.top, ".git") !== commonDir) return {
+				kind: "outside",
+				path
+			};
+			const { id: workspaceId, truncated } = await findWorkspaceAt(from.machine, main.isFolder, {
+				preferred: id,
+				signal
+			});
+			if (workspaceId === null) return {
+				kind: truncated ? "listTruncated" : "notListed",
+				path
+			};
+			if (workspaceId !== id) await orca.host.call("workspace.open", { workspaceId });
+			await orca.host.call("editor.open", {
+				workspaceId,
+				path: ".git/config"
+			});
+		} catch (cause) {
+			if (signal?.aborted) throw cause;
+			orca.log(`config.open: ${reasonOf(cause)}`);
+			remembered.delete(id);
+			const { message, detail } = cause instanceof AppFailure ? cause.error : { detail: reasonOf(cause) };
+			return {
+				kind: "refused",
+				path,
+				detail: [message, detail].filter(Boolean).join("\n")
+			};
+		}
+		return { kind: "opened" };
+	}
+	/**
+	* The id of the workspace in a folder of a machine, or null. If there are several, `preferred` comes first.
+	* `truncated`: Orca did not list all of its workspaces.
+	*/
+	async function findWorkspaceAt(machine, isFolder, { preferred, signal }) {
 		const { workspaces, truncated } = await orca.host.call("workspace.list");
 		const candidates = workspaces.filter(({ path }) => isFolder(path));
-		const listed = candidates.find(({ hostId }) => (hostId ?? THIS_MACHINE.key) === machine);
+		const onMachine = candidates.filter(({ hostId }) => (hostId ?? THIS_MACHINE.key) === machine);
+		const listed = onMachine.find(({ id }) => id === preferred) ?? onMachine[0];
 		if (listed) return {
 			id: listed.id,
 			truncated
@@ -2748,11 +3291,14 @@ function createWorkspaces(orca) {
 	}
 	return {
 		openWorktree,
+		openConfig,
 		open: (id, signal) => load(id, true, signal),
 		find: async (id, signal) => remembered.get(id) ?? load(id, false, signal),
 		forget: (id) => void remembered.delete(id)
 	};
 }
+/** Why a call to Orca failed. */
+var reasonOf = (cause) => toDetail(cause instanceof Error ? cause.message : String(cause));
 var plainPath = (path) => normalize(path).replace(/(?<=.)\/$/, "");
 /** `workspace.list` leaves out the workspaces of paired Orca servers. */
 async function locateOnServers(id, context, signal) {
@@ -2868,6 +3414,8 @@ function activate(orca) {
 			const input = parse(rawInput);
 			const result = await settle(name, signal, async () => run(await find(input.workspaceId, signal), input, signal));
 			if (!result.ok) workspaces.forget(input.workspaceId);
+			const warning = result.ok ? field(result.value, "warning") : void 0;
+			if (warning !== void 0) orca.log(`${name}, warning: ${maskCredentials(JSON.stringify(warning))}`);
 			return result;
 		};
 	}
@@ -2936,6 +3484,28 @@ function activate(orca) {
 		deadline,
 		signal
 	}, (run) => settle("ref.delete, local", signal, run))));
+	orca.panels.handle("settings.read", answer("settings.read", parseWorkspace, ({ repo }, _input, signal) => readSettings(repo, signal)));
+	orca.panels.handle("settings.write", answer("settings.write", parseSetting, ({ repo }, { deadline, ...setting }, signal) => writeSetting(repo, setting, {
+		deadline,
+		signal
+	})));
+	orca.panels.handle("remote.add", answer("remote.add", parseNewRemote, ({ repo }, { deadline, ...remote }, signal) => addRemote(repo, remote, {
+		deadline,
+		signal
+	})));
+	orca.panels.handle("remote.edit", answer("remote.edit", parseRemoteEdit, ({ repo }, { deadline, ...edit }, signal) => editRemote(repo, edit, {
+		deadline,
+		signal
+	})));
+	orca.panels.handle("remote.remove", answer("remote.remove", parseSeenRemote, ({ repo }, { deadline, seen }, signal) => removeRemote(repo, seen, {
+		deadline,
+		signal
+	})));
+	orca.panels.handle("branch.follow", answer("branch.follow", parseFollow, ({ repo }, { deadline, ...branch }, signal) => followBranch(repo, branch, {
+		deadline,
+		signal
+	})));
+	orca.panels.handle("config.open", answer("config.open", parseWorkspace, (workspace, { workspaceId }, signal) => workspaces.openConfig(workspace, workspaceId, signal)));
 }
 function parseWorkspace(input) {
 	const workspaceId = field(input, "workspaceId");
@@ -3129,6 +3699,72 @@ function parseRefAt(value) {
 		name: parseText(value, "name"),
 		objectId: parseHash(value, "objectId")
 	};
+}
+function parseSetting(input) {
+	const key = SETTING_KEYS.find((each) => each === field(input, "key"));
+	if (!key) throw invalid("key");
+	const seen = field(input, "seen");
+	if (!isListOf(seen, (each) => each === null || typeof each === "string")) throw invalid("seen");
+	const value = field(input, "value") === null ? null : parseText(input, "value");
+	if (value !== null && (!isAllowed(key, value) || textProblem(value) !== null)) throw invalid("value");
+	return {
+		...parseTimed(input),
+		key,
+		seen,
+		value
+	};
+}
+function parseNewRemote(input) {
+	return {
+		...parseTimed(input),
+		name: parseText(input, "name"),
+		url: parseUrl(input)
+	};
+}
+function parseSeenRemote(input) {
+	const seen = field(input, "seen");
+	const [urls, pushUrls] = [field(seen, "urls"), field(seen, "pushUrls")];
+	const isText = (value) => typeof value === "string";
+	if (!isListOf(urls, isText) || !isListOf(pushUrls, isText)) throw invalid("seen");
+	return {
+		...parseTimed(input),
+		seen: {
+			name: parseText(seen, "name"),
+			urls,
+			pushUrls
+		}
+	};
+}
+function parseRemoteEdit(input) {
+	const url = field(input, "url") === null ? null : parseUrl(input);
+	return {
+		...parseSeenRemote(input),
+		name: parseText(input, "name"),
+		url
+	};
+}
+function parseUrl(input) {
+	const url = parseText(input, "url");
+	if (urlProblem(url) !== null) throw invalid("url");
+	return url;
+}
+function parseFollow(input) {
+	return {
+		...parseTimed(input),
+		name: parseText(input, "name"),
+		seen: parseLink(input, "seen"),
+		upstream: parseLink(input, "upstream")
+	};
+}
+function parseLink(input, name) {
+	const link = field(input, name);
+	return link === null ? null : {
+		remote: parseText(link, "remote"),
+		branch: parseText(link, "branch")
+	};
+}
+function isListOf(value, isItem) {
+	return Array.isArray(value) && value.every(isItem);
 }
 function parseText(input, name) {
 	const text = field(input, name);

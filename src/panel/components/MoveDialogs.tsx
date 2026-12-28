@@ -72,7 +72,7 @@ export function OpenWorktreeDialog({ path, ...context }: MoveContext & { path: s
 }
 
 /** It can be closed: the work goes on, and a message tells how it ended. */
-function Working({ title, text, onClose }: { title: string; text: string; onClose(): void }) {
+export function Working({ title, text, onClose }: { title: string; text: string; onClose(): void }) {
   return (
     <Dialog key="working" title={title} closeLabel="Close" onClose={onClose}>
       <p role="status">{text}</p>

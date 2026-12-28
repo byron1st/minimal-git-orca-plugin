@@ -24,6 +24,8 @@ type Props = {
   onChanged(): void;
   /** Fetches all remotes. */
   onRefresh(): void;
+  /** Goes to where a remote can be added. */
+  onAddRemote(): void;
   /** Something new is known about the tags of a remote. */
   onRemoteTags(remote: string, change: (known?: RemoteTags) => RemoteTags): void;
   say(toast: ToastMessage): void;
@@ -32,7 +34,7 @@ type Props = {
 
 /** The dialog of an action, and the problem that it ran into. */
 export default function RefDialog(props: Props) {
-  const { host, workspaceId, subjectOf, onChanged, onRefresh, onRemoteTags, say, onClose } = props;
+  const { host, workspaceId, subjectOf, onChanged, onRefresh, onAddRemote, onRemoteTags, say, onClose } = props;
   const work = useDialogWork({ onChanged, say, onClose });
   // What the user looks at stays as it is until they review it again, also when the graph behind it changes.
   const [seen, setSeen] = useState({ action: props.action, state: props.state, remoteTags: props.remoteTags });
@@ -78,6 +80,7 @@ export default function RefDialog(props: Props) {
         retry={action.retry}
         onChanged={onChanged}
         onRefresh={onRefresh}
+        onAddRemote={onAddRemote}
         onRemoteTags={onRemoteTags}
       />
     );

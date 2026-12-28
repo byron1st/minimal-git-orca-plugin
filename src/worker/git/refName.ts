@@ -2,6 +2,8 @@ import { AppFailure } from "../errors";
 import { readGit, type Repo } from "./repo";
 
 type Kind = "branch" | "tag";
+/** What can have a name that Git refuses. */
+type Named = Kind | "remote";
 
 /** The full name, which Git cannot take for an option or for another kind of ref. */
 export const fullName = (kind: Kind, name: string) => (kind === "branch" ? `refs/heads/${name}` : `refs/tags/${name}`);
@@ -28,19 +30,23 @@ export async function findRef(
   return objectId ? { objectId, symref } : null;
 }
 
+/** Whether Git allows this full name for a ref. */
+export async function isRefName(repo: Repo, ref: string, signal?: AbortSignal): Promise<boolean> {
+  // No program takes an argument with a NUL.
+  if (ref.includes("\0")) return false;
+  try {
+    await readGit(repo, ["check-ref-format", ref], { signal });
+    return true;
+  } catch (cause) {
+    // Git prints nothing when it only dislikes the name.
+    if (!(cause instanceof AppFailure) || cause.error.code !== "git_failed" || cause.error.detail) throw cause;
+    return false;
+  }
+}
+
 /** Rejects a name that is no ref name. */
 export async function requireValidName(repo: Repo, kind: Kind, name: string, signal?: AbortSignal): Promise<void> {
-  // No program takes an argument with a NUL.
-  if (!name.includes("\0")) {
-    try {
-      await readGit(repo, ["check-ref-format", fullName(kind, name)], { signal });
-      return;
-    } catch (cause) {
-      // Git prints nothing when it only dislikes the name.
-      if (!(cause instanceof AppFailure) || cause.error.code !== "git_failed" || cause.error.detail) throw cause;
-    }
-  }
-  throw invalidName(kind);
+  if (!(await isRefName(repo, fullName(kind, name), signal))) throw invalidName(kind);
 }
 
 /**
@@ -88,13 +94,13 @@ export async function orNameTaken<T>(command: Promise<T>): Promise<T> {
   }
 }
 
-function invalidName(kind: Kind): AppFailure {
+export function invalidName(kind: Named): AppFailure {
   return new AppFailure(
     { code: "invalid_name", message: `Git does not allow this name for a ${kind}.` },
     `not a name for a ${kind}`,
   );
 }
 
-function nameTaken(message: string, detail?: string): AppFailure {
+export function nameTaken(message: string, detail?: string): AppFailure {
   return new AppFailure({ code: "ref_exists", message, detail }, "the name is taken");
 }

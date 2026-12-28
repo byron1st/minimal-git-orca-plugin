@@ -1,7 +1,7 @@
 import { once } from "node:events";
 import { lstatSync, mkdirSync } from "node:fs";
 import { userInfo } from "node:os";
-import { AppFailure, hostError, toDetail } from "../errors";
+import { AppFailure, hostError, toDetail, toGitDetail } from "../errors";
 import { runProcess, type Outcome, type ProcessOptions } from "./process";
 import { commandName, timeoutFailure, type Runner } from "./runner";
 
@@ -30,9 +30,21 @@ export function sshRunner(host: string): Runner {
           const { exitCode, stdout, stderr } = outcome;
           const start = stdout.indexOf(MARKER);
           // Over 128 without the marker: ssh itself was stopped by a signal.
-          if (exitCode === 255 || (start === -1 && exitCode > 128)) throw lostConnection(host, outcome, name);
+          // `git config` ends with 255 too, and then it has written nothing. Other lines, and
+          // those about a `.gitconfig`, can be of the startup files.
+          const isOfGit =
+            start !== -1 &&
+            commandName(argv) === "config" &&
+            /(^|\n)error: could not (lock|write) config file (.*\/)?config(: .*)?\n*$/.test(stderr);
+          const isLost = exitCode === 255 && !isOfGit;
+          if (isLost || (start === -1 && exitCode > 128)) throw lostConnection(host, outcome, name);
           if (start === -1) {
-            throw unreachable(host, "The server did not run the command.", name, `${stdout.toString()}\n${stderr}`);
+            throw unreachable(
+              host,
+              "The server did not run the command.",
+              `${name} exited with ${exitCode}`,
+              `${stdout.toString()}\n${stderr}`,
+            );
           }
           // Of the shell or of `env`; Git itself does not use it.
           if (exitCode === 127) {
@@ -100,8 +112,13 @@ function lostConnection(host: string, outcome: Outcome, name: string): AppFailur
 
 function connectionFailure(host: string, outcome: Outcome, name: string): AppFailure {
   switch (outcome.kind) {
-    case "exited":
-      return unreachable(host, explain(outcome.stderr, outcome.stdout.includes(MARKER)), name, outcome.stderr);
+    case "exited": {
+      const { exitCode, stdout, stderr } = outcome;
+      const hasStarted = stdout.includes(MARKER);
+      // From then on it can be Git that was not let in, by the server of a remote.
+      const output = hasStarted ? toGitDetail(stderr) : stderr;
+      return unreachable(host, explain(stderr, hasStarted), `${name} exited with ${exitCode}`, output);
+    }
     case "timed out":
       return unreachable(host, "The server did not answer in time.", `${name} timed out`);
     case "not started":

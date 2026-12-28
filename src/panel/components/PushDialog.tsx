@@ -48,6 +48,8 @@ type Props = PushContext & {
   onChanged(): void;
   /** Fetches all remotes. */
   onRefresh(): void;
+  /** Goes to where a remote can be added. */
+  onAddRemote(): void;
   onClose(): void;
 };
 
@@ -56,11 +58,17 @@ export default function PushDialog(props: Props) {
   const remote = props.retry?.remote ?? pushRemoteOf(props.target, props.state);
   if (remote !== null) return <PushToRemote {...props} firstRemote={remote} />;
   return (
-    <Dialog title="There is no remote to push to" closeLabel="Close" onClose={props.onClose}>
-      <p>
-        Add a remote to this repository first, for example with <span className="mono">git remote add</span> in a
-        terminal.
-      </p>
+    <Dialog
+      title="There is no remote to push to"
+      closeLabel="Close"
+      buttons={
+        <button type="button" className="button button-primary" onClick={props.onAddRemote}>
+          Open settings
+        </button>
+      }
+      onClose={props.onClose}
+    >
+      <p>Add a remote to this repository first, in its settings.</p>
     </Dialog>
   );
 }

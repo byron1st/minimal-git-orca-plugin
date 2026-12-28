@@ -479,3 +479,107 @@ test("a branch of another worktree asks to go there, and tells the path when Orc
   const dialog = page.getByRole("dialog", { name: "Orca has no workspace for this worktree" });
   await expect(dialog.getByText("/code/orders-api-totals")).toBeVisible();
 });
+
+const settingsOf = async (page: Page, scenario = "") => {
+  await page.goto(`/?scenario=${scenario}`);
+  await page.getByRole("button", { name: "Repository settings" }).click();
+  await expect(page.getByRole("heading", { name: "Upstream branches" })).toBeVisible();
+};
+
+test("the settings cover the graph, which keeps its place", async ({ page }) => {
+  await page.goto("/?scenario=large");
+  const graph = page.getByRole("main", { name: "Commit graph" });
+  await expect(rows(page).first()).toBeVisible();
+  await graph.evaluate((element) => (element.scrollTop = 2_000));
+  await page.getByRole("button", { name: "Repository settings" }).click();
+  await expect(page.getByRole("button", { name: "Back", exact: true })).toBeFocused();
+  // Nothing behind the screen can be reached.
+  await page.keyboard.press("Shift+Tab");
+  expect(await page.evaluate(() => document.activeElement?.closest(".screen") === null)).toBe(true);
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+  expect(await graph.evaluate((element) => element.scrollTop)).toBe(2_000);
+  await expect(page.getByRole("button", { name: "Repository settings" })).toBeFocused();
+});
+
+test("a setting is typed, saved with Enter and removed again", async ({ page }) => {
+  await settingsOf(page);
+  const name = page.getByLabel("Name", { exact: true });
+  await name.fill("Mina at work");
+  await expect(page.getByText("Not saved yet")).toBeVisible();
+  await name.press("Enter");
+  await expect(page.getByText("Not saved yet")).toBeHidden();
+  const user = page.getByRole("region", { name: "User" });
+  await expect(user.getByText("Set in this repository")).toHaveCount(2);
+  await user.getByRole("button", { name: "Use the inherited value" }).first().click();
+  await expect(name).toHaveValue("");
+  await expect(name).toHaveAttribute("placeholder", "Mina Park");
+  await page.getByRole("switch", { name: "Sign commits" }).click();
+  await expect(page.getByRole("switch", { name: "Sign commits" })).not.toBeChecked();
+});
+
+test("a remote is added, renamed and removed, and the graph follows", async ({ page }) => {
+  await settingsOf(page);
+  const dialog = page.getByRole("dialog");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await dialog.getByLabel("Name").fill("fork");
+  await dialog.getByLabel("URL").fill("https://mina:s3cret@git.example/fork.git");
+  await dialog.getByRole("button", { name: "Add" }).click();
+  await expect(page.getByText("https://***@git.example/fork.git")).toBeVisible();
+  expect(await page.content()).not.toContain("s3cret");
+  await page.getByRole("button", { name: "Edit origin" }).click();
+  await dialog.getByLabel("Name").fill("upstream");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByLabel("Upstream of develop", { exact: true })).toHaveValue("upstream/develop");
+  await page.getByRole("button", { name: "Remove upstream" }).click();
+  await expect(dialog).toContainText("4 local branches lose their upstream.");
+  // A dialog ignores the end of a double click on what opened it.
+  await page.waitForTimeout(550);
+  await dialog.getByRole("button", { name: "Remove" }).click();
+  await expect(dialog).toBeHidden();
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+  await expect(rows(page).filter({ hasText: "Release 2.3.1" })).not.toContainText("upstream/main");
+});
+
+test("the hints about a missing remote and upstream lead to their sections", async ({ page }) => {
+  await page.goto("/?scenario=no-remote");
+  await page.getByRole("button", { name: "Push", exact: true }).click();
+  // As above.
+  await page.waitForTimeout(550);
+  await page.getByRole("button", { name: "Open settings" }).click();
+  await expect(page.getByRole("heading", { name: "Remotes" })).toBeFocused();
+  await expect(page.getByRole("heading", { name: "Remotes" })).toBeInViewport();
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+  await page.getByRole("button", { name: "Set upstream" }).click();
+  await expect(page.getByRole("heading", { name: "Upstream branches" })).toBeFocused();
+  await expect(page.getByRole("heading", { name: "Upstream branches" })).toBeInViewport();
+});
+
+test("an upstream is picked from the remote branches", async ({ page }) => {
+  await settingsOf(page);
+  const select = page.getByLabel("Upstream of fix/order-total");
+  await expect(select.locator("option")).toHaveCount(1);
+  await select.focus();
+  await select.selectOption("origin/develop");
+  await expect(select).toBeEnabled();
+  await expect(select).toHaveValue("origin/develop");
+});
+
+test("settings that cannot change here are locked and say why", async ({ page }) => {
+  await settingsOf(page, "settings-read-only");
+  await expect(page.getByLabel("Email")).toHaveJSProperty("readOnly", true);
+  await expect(page.getByText(/^Set in \/home.*read-only here$/).first()).toBeVisible();
+  await expect(page.getByText("Set for this worktree alone, read-only here")).toBeVisible();
+  await expect(page.getByLabel("Format")).toBeDisabled();
+  await page.getByRole("switch", { name: "Sign commits" }).click({ force: true });
+  await expect(page.getByRole("switch", { name: "Sign commits" })).not.toBeChecked();
+  await expect(page.getByRole("button", { name: "Edit shared" })).toHaveCount(0);
+});
+
+test("the settings fit in a narrow sidebar, also with long names", async ({ page }) => {
+  await page.setViewportSize({ width: 280, height: 560 });
+  await settingsOf(page, "settings-long");
+  await expect(page.getByLabel("Upstream of lost")).toHaveText(/\(gone\)$/);
+  await expect(page.getByLabel("Upstream of local")).toHaveText(/develop \(local\)$/);
+  const body = page.locator(".settings-body");
+  expect(await body.evaluate(({ scrollWidth, clientWidth }) => scrollWidth - clientWidth)).toBe(0);
+});

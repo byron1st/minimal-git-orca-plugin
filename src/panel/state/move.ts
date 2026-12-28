@@ -14,13 +14,13 @@ export type MoveContext = {
 };
 
 /**
- * Switches, and ends the dialog when that worked. Returns the problem otherwise, except when only the name of a new
- * branch cannot be used: that goes to `onRefused`.
+ * Switches, and ends the dialog when that worked. Returns the problem otherwise, except when `refuse` has shown it: it
+ * takes those about the name of a new branch.
  */
 export async function switchTo(
   { host, workspaceId, work }: MoveContext,
   target: SwitchTarget,
-  onRefused?: (error: AppError) => void,
+  refuse?: (error: AppError) => boolean,
 ): Promise<Problem | null> {
   const switched = await work.change(host.request("head.switch", { workspaceId, target }));
   if (!switched.ok) {
@@ -30,10 +30,7 @@ export async function switchTo(
         ? inTheWay(nameOfTarget(target), `The branch was not created and no file was changed.`, "try", error)
         : inTheWay(nameOfTarget(target), "No file was changed.", "switch", error);
     }
-    if (onRefused && (error.code === "invalid_name" || error.code === "ref_exists")) {
-      onRefused(error);
-      return null;
-    }
+    if (refuse?.(error)) return null;
     const [action, done] = wordsFor(target);
     return describeFailure(error, { action, done });
   }

@@ -18,5 +18,7 @@ export interface PanelHost {
    */
   onWorkspace(handler: (workspace: FocusedWorkspace | null) => void): () => void;
   readSettings(): Promise<ViewSettings>;
+  /** Calls `handler` when the settings have changed, also here. Returns the function that stops it. */
+  onSettings(handler: () => void): () => void;
   writeSetting(key: keyof ViewSettings, value: boolean): Promise<void>;
 }

@@ -17,7 +17,7 @@ type NameFieldProps = {
   onChange(value: string): void;
 };
 
-function NameField({ label, value, error, hint, onChange }: NameFieldProps) {
+export function NameField({ label, value, error, hint, onChange }: NameFieldProps) {
   const id = useId();
   return (
     <div className="field">
@@ -40,7 +40,7 @@ function NameField({ label, value, error, hint, onChange }: NameFieldProps) {
 }
 
 /** The text in a name field, and why it cannot be used. */
-function useName(initial: string, taken: string[], kind: "branch" | "tag") {
+export function useName(initial: string, taken: string[], kind: "branch" | "tag" | "remote") {
   const [text, setText] = useState(initial);
   /** What Git said about a name when it was sent. */
   const [refusal, setRefusal] = useState<{ name: string; message: string } | null>(null);
@@ -50,7 +50,15 @@ function useName(initial: string, taken: string[], kind: "branch" | "tag") {
     : refusal?.name === name
       ? refusal.message
       : null;
-  return { text, setText, name, error, canSend: name !== "" && name !== initial && error === null, setRefusal };
+
+  /** Shows a failure next to the name, if it is about that. */
+  function refuse(name: string, { code, message }: AppError): boolean {
+    const isAboutName = code === "invalid_name" || code === "ref_exists";
+    if (isAboutName) setRefusal({ name, message });
+    return isAboutName;
+  }
+
+  return { text, setText, name, error, canSend: name !== "" && name !== initial && error === null, refuse };
 }
 
 type CreateProps = {
@@ -85,8 +93,7 @@ export function CreateDialog(props: CreateProps) {
   async function createAndSwitch(): Promise<void> {
     const { name } = field;
     setIsSwitching(true);
-    const refused = (error: AppError) => field.setRefusal({ name, message: error.message });
-    const problem = await switchTo(props, { kind: "newBranch", name, commit }, refused);
+    const problem = await switchTo(props, { kind: "newBranch", name, commit }, (error) => field.refuse(name, error));
     setIsSwitching(false);
     if (problem) work.fail(problem);
   }
@@ -113,9 +120,7 @@ export function CreateDialog(props: CreateProps) {
   }
 
   function refuse(name: string, error: AppError): void {
-    if (error.code === "invalid_name" || error.code === "ref_exists") {
-      return field.setRefusal({ name, message: error.message });
-    }
+    if (field.refuse(name, error)) return;
     work.fail(describeFailure(error, { action: `create ${name}`, done: `created ${name}` }));
   }
 
@@ -205,9 +210,7 @@ export function RenameDialog({ host, workspaceId, state, name, remoteName, work,
     const renamed = await work.change(host.request("branch.rename", { workspaceId, name, newName }));
     if (renamed.ok) return work.finish(`Renamed ${name} to ${newName}`, renamed.value.warning);
     const { error } = renamed;
-    if (error.code === "invalid_name" || error.code === "ref_exists") {
-      return field.setRefusal({ name: newName, message: error.message });
-    }
+    if (field.refuse(newName, error)) return;
     work.fail(describeFailure(error, { action: `rename ${name}`, done: `renamed ${name}` }));
   }
 

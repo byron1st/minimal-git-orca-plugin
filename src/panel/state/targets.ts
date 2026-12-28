@@ -67,6 +67,12 @@ export function worktreeOf({ worktrees }: RepoState, branch: string): Worktree |
 /** Where updates of a branch come from. An upstream on the remote `.` is another local branch. */
 export const sourceOf = ({ remote, branch }: UpdateTarget["upstream"]) => (remote === "." ? branch : remote);
 
+/** Whether a local branch follows nothing, or something that is not there anymore. */
+export function lacksUpstream({ branches }: RepoState, name: string): boolean {
+  const branch = branches.find((each) => each.name === name);
+  return branch !== undefined && (!branch.upstream || branch.upstream.gone);
+}
+
 /** The source of an update, null for nowhere, and the update itself or the reason why there is none. */
 export type UpdateOffer = { source: string | null; note?: string } & (
   { target: UpdateTarget; reason?: undefined } | { target?: undefined; reason: string }

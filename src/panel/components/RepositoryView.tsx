@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type { Worktree } from "../../protocol";
 import type { PanelHost, ViewSettings } from "../host/types";
 import { defaultRemote, labelsByCommit, type Label } from "../state/labels";
@@ -7,6 +8,7 @@ import type { Repository, View } from "../state/repository";
 import { useSearch } from "../state/search";
 import {
   isUnpushed,
+  lacksUpstream,
   nameOf,
   switchTargetOf,
   targetOf,
@@ -17,12 +19,13 @@ import {
 } from "../state/targets";
 import CommitDetail from "./CommitDetail";
 import GraphView from "./GraphView";
-import { BranchBar, RepoBar } from "./Header";
+import { BranchBar, RepoBar, SettingsButton } from "./Header";
 import Icon from "./Icon";
 import type { Point } from "./floating";
 import Menu, { type MenuItem } from "./Menu";
 import { Notice } from "./Notice";
 import RefDialog from "./RefDialog";
+import SettingsView, { type Drafts, type Section } from "./SettingsView";
 import SearchBar, { SearchProgress } from "./SearchBar";
 import StaleStrip, { PageErrorStrip } from "./StaleStrip";
 import Toasts from "./Toast";
@@ -61,6 +64,12 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
   // Another worktree of the same repository is another place to act in.
   if (overlay && overlay.workspaceId !== workspaceId) setOverlay(null);
   const closeOverlay = useCallback(() => setOverlay(null), []);
+  /** The settings screen, the workspace it was opened in, and the section to start with. */
+  const [settingsAt, setSettingsAt] = useState<{ workspaceId: string; section: Section | null } | null>(null);
+  if (settingsAt && settingsAt.workspaceId !== workspaceId) setSettingsAt(null);
+  /** What is typed on the settings screen and not saved. It stays when that is closed. */
+  const [drafts, setDrafts] = useState<Drafts>({});
+  const settingsButton = useRef<HTMLButtonElement>(null);
 
   const query = searchText?.trim() ?? "";
   const { result, retry } = useSearch(host, { workspaceId, state, query, onOutdated: check });
@@ -97,6 +106,11 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
     setSteppedTo(hash);
     setTarget({ kind: "commit", hash });
     if (selected !== null) setSelected(hash);
+  }
+
+  function openSettings(section: Section | null): void {
+    setOverlay(null);
+    setSettingsAt({ workspaceId, section });
   }
 
   const act = (commit: string, action: Action) => setOverlay({ kind: "dialog", workspaceId, commit, action });
@@ -177,6 +191,9 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
         disabled: !update.target || elsewhere?.prunable,
         onSelect: () => update.target && act(commit, { kind: "update", target: update.target }),
       },
+      ...(lacksUpstream(state, name)
+        ? [{ icon: "settings" as const, text: "Set upstream…", onSelect: () => openSettings("upstreams") }]
+        : []),
       ...(state.head.kind === "branch" && state.head.name === name
         ? []
         : [
@@ -192,22 +209,6 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
       { icon: "pencil", text: "Rename…", onSelect: () => act(commit, { kind: "rename", name }) },
       remove,
     ];
-  }
-
-  if (graph.commits.length === 0) {
-    return (
-      <>
-        <div className="divided">
-          <RepoBar repo={repo} />
-        </div>
-        {stale && <StaleStrip stale={stale} host={repo.host} onRetry={check} />}
-        <Notice
-          icon="branch"
-          title="No commits yet"
-          text={`The graph starts with the first commit${state.head.kind === "unborn" ? ` on ${state.head.name}` : ""}.`}
-        />
-      </>
-    );
   }
 
   /** The current branch as the bar shows it. */
@@ -229,7 +230,22 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
   }
 
   const isSearching = searchText !== null;
-  return (
+  const emptyScreen = (
+    <>
+      <div className="divided">
+        <RepoBar repo={repo}>
+          <SettingsButton ref={settingsButton} onOpen={() => openSettings(null)} />
+        </RepoBar>
+      </div>
+      {stale && <StaleStrip stale={stale} host={repo.host} onRetry={check} />}
+      <Notice
+        icon="branch"
+        title="No commits yet"
+        text={`The graph starts with the first commit${state.head.kind === "unborn" ? ` on ${state.head.name}` : ""}. Settings are ready to use.`}
+      />
+    </>
+  );
+  const graphScreen = (
     <>
       <RepoBar repo={repo}>
         <button
@@ -251,6 +267,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
         >
           <Icon name="refresh" />
         </button>
+        <SettingsButton ref={settingsButton} onOpen={() => openSettings(null)} />
       </RepoBar>
       {isSearching ? (
         <SearchBar
@@ -266,6 +283,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           state={state}
           onUpdate={updateCurrent}
           onPush={pushCurrent}
+          onSetUpstream={() => openSettings("upstreams")}
           onCreateBranch={() => {
             if (state.head.kind !== "detached") return;
             act(state.head.commit, { kind: "createBranch", commit: state.head.commit });
@@ -320,6 +338,35 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           }}
         />
       )}
+    </>
+  );
+
+  return (
+    <>
+      {/* It keeps its place behind the settings, out of reach. */}
+      <div className="screen" inert={settingsAt !== null}>
+        {graph.commits.length === 0 ? emptyScreen : graphScreen}
+      </div>
+      <SettingsView
+        key={workspaceId}
+        host={host}
+        workspaceId={workspaceId}
+        isOpen={settingsAt !== null}
+        repo={repo}
+        state={state}
+        section={settingsAt?.section ?? null}
+        drafts={drafts}
+        onDraft={(key, draft, of) => setDrafts((all) => (of && all[key] !== of ? all : { ...all, [key]: draft }))}
+        canRefresh={graph.commits.length > 0}
+        onRemoteChanged={(name) => refresh.forgetTags(repo.key, name)}
+        onChanged={check}
+        say={(toast) => refresh.say(repo.key, toast)}
+        onClose={() => {
+          // Nothing behind the settings takes the focus before they are gone.
+          flushSync(() => setSettingsAt(null));
+          settingsButton.current?.focus();
+        }}
+      />
       {overlay?.kind === "menu" && (
         <Menu
           title={overlay.target ? nameOf(overlay.target) : overlay.commit.slice(0, 7)}
@@ -347,6 +394,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           subjectOf={(hash) => graph.commits.find((commit) => commit.hash === hash)?.subject}
           onChanged={check}
           onRefresh={() => refresh.start({ workspaceId, repo, remotes: state.remotes })}
+          onAddRemote={() => openSettings("remotes")}
           onRemoteTags={(remote, change) => refresh.updateTags(repo.key, remote, change)}
           say={(toast) => refresh.say(repo.key, toast)}
           onClose={closeOverlay}

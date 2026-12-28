@@ -52,7 +52,7 @@ export async function runRemoteGit(
   return runGit(runner, argv, { ...options, env: BASE_ENV, cwd }, isSuccess);
 }
 
-/** For the functions that choose the environment: `readGit`, `runRemoteGit`, `writeGit` and `runOnFiles`. */
+/** For the functions that choose the environment: `readGit`, `runRemoteGit` and `runOnFiles`. */
 export async function runGit(
   runner: Runner,
   argv: string[],

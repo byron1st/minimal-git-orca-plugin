@@ -1,5 +1,5 @@
 import type { ForcePushReview, Pushed, RefAt } from "../../protocol";
-import { AppFailure, classifyGitFailure, toDetail } from "../errors";
+import { AppFailure, classifyGitFailure, toGitDetail } from "../errors";
 import { readCommitList } from "./log";
 import { changeRepo, orUnsettled, timeToChange, type Limits } from "./change";
 import { fetchCommit, isTrackedByLocalRef, readRemoteRefs, requireRemote } from "./remote";
@@ -46,10 +46,13 @@ export async function pushRef(
     const detail = result.lines.join("\n").replaceAll("\t", " ");
     if (kind === "branch") {
       const message = `${remote} has commits that ${name} does not have.`;
-      throw new AppFailure({ code: "push_rejected_non_ff", message, detail }, "git push is no fast-forward");
+      throw new AppFailure({ code: "push_rejected_non_ff", message, detail }, `${result.context}: no fast-forward`);
     }
     const message = `${remote} already has a different ${name}. Delete the tag from ${remote} first, then push again.`;
-    throw new AppFailure({ code: "tag_exists_remote", message, detail }, "the remote has another tag");
+    throw new AppFailure(
+      { code: "tag_exists_remote", message, detail },
+      `${result.context}: the remote has another tag`,
+    );
   });
 }
 
@@ -133,8 +136,8 @@ type Push = {
 
 /** Every address has it as it was asked for. */
 type Ended = { kind: "ended"; hasChanged: boolean; stderr: string };
-/** No address took anything. `lines` tell why. */
-type Rejected = { kind: "rejected"; lines: string[]; detail: string };
+/** No address took anything. `lines` tell why, and `context` how Git ended, for the log. */
+type Rejected = { kind: "rejected"; lines: string[]; detail: string; context: string };
 
 /** Runs `git push` for one ref. Rejects with `unsettled` when the remote may have changed without a clear answer. */
 async function runPush(
@@ -165,14 +168,14 @@ async function runPush(
   if (result.exitCode === 0) return { kind: "ended", hasChanged, stderr: result.stderr };
 
   const failure = gitFailure(argv, result, performance.now() - start);
-  const detail = toDetail(`${result.stderr}\n${result.stdout}`);
+  const detail = toGitDetail(`${result.stderr}\n${result.stdout}`);
   const rejections = lines.filter((line) => line.startsWith("!"));
   // A remote can have several addresses to push to, and each can end in its own way.
   if (hasChanged || (rejections.length > 0 && BROKEN_OFF.test(detail))) {
     const message = `${remote} did not say for sure that it ${source ? "took" : "deleted"} ${name}.`;
     throw new AppFailure({ code: "git_failed", message, detail, unsettled: true }, failure.message);
   }
-  if (rejections.length > 0) return { kind: "rejected", lines: rejections, detail };
+  if (rejections.length > 0) return { kind: "rejected", lines: rejections, detail, context: failure.message };
   if (failure.interrupted) throw new AppFailure({ ...failure.error, detail, unsettled: true }, failure.message);
   // Git ends so, and not with 128, when it has reached the remote but told it nothing. All else that was printed can be
   // of the hook, whatever it looks like.
@@ -210,9 +213,9 @@ function isElsewhere({ lines, detail }: Rejected): boolean {
   );
 }
 
-function stale({ detail }: Rejected, remote: string, name: string): AppFailure {
+function stale({ detail, context }: Rejected, remote: string, name: string): AppFailure {
   const message = `${name} has changed on ${remote} since you checked it.`;
-  return new AppFailure({ code: "lease_stale", message, detail }, "the lease of git push is stale");
+  return new AppFailure({ code: "lease_stale", message, detail }, `${context}: the lease is stale`);
 }
 
 /** What the settings name as the upstream of a branch, whether it exists or not. */
@@ -242,11 +245,11 @@ function describeEnd({ hasChanged, stderr }: Ended, remote: string, name: string
 }
 
 /** For a rejection without a better explanation: by the server, or by Git itself. */
-function refused({ lines, detail }: Rejected, message: string): AppFailure {
+function refused({ lines, detail, context }: Rejected, message: string): AppFailure {
   const isByRemote = lines.some((line) => line.includes("\t[remote rejected]"));
   return isByRemote
-    ? new AppFailure({ code: "push_rejected_remote", message, detail }, "the remote rejected git push")
-    : new AppFailure({ code: "git_failed", message: "Git refused to push this.", detail }, "git push was rejected");
+    ? new AppFailure({ code: "push_rejected_remote", message, detail }, `${context}: the remote rejected it`)
+    : new AppFailure({ code: "git_failed", message: "Git refused to push this.", detail }, `${context}: rejected`);
 }
 
 /** Whether the URL can hold a password or a token. The user name of an SSH address is neither. */

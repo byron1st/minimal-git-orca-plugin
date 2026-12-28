@@ -1,5 +1,5 @@
 import type { RemoteTags } from "../../protocol";
-import { AppFailure } from "../errors";
+import { AppFailure, maskUrl } from "../errors";
 import type { RunResult } from "../exec/runner";
 import { fitting, RESPONSE_BUDGET } from "./budget";
 import { REQUEST_TIMEOUT_MS } from "./change";
@@ -7,11 +7,18 @@ import { readGit, runRemoteGit, type Repo } from "./repo";
 import { listCheckouts } from "./worktree";
 import { withWriteLock } from "./writeLock";
 
-/** Names of the remotes that have a URL. */
+/**
+ * The remotes that have a URL, from the keys of the settings. One whose name has user info in it is left out, because
+ * the name would have to be shown and sent back.
+ */
+export function remoteNames(keys: string[]): string[] {
+  const names = keys.flatMap((key) => /^remote\.(.+)\.url$/s.exec(key)?.[1] ?? []);
+  return [...new Set(names)].filter((name) => maskUrl(name) === name);
+}
+
 export async function listRemotes(repo: Repo, signal?: AbortSignal): Promise<string[]> {
   const output = await readGit(repo, ["config", "--list", "--name-only", "-z"], { signal });
-  const names = output.split("\0").flatMap((key) => /^remote\.(.+)\.url$/s.exec(key)?.[1] ?? []);
-  return [...new Set(names)];
+  return remoteNames(output.split("\0"));
 }
 
 const timeLeft = (deadline: number) => Math.max(1_000, deadline - performance.now());

@@ -1,4 +1,5 @@
 import type { LocalBranch, Tag, Upstream } from "../../protocol";
+import { maskUrl } from "../errors";
 import { readGit, type Repo } from "./repo";
 
 export type Refs = {
@@ -66,7 +67,8 @@ export const upstreamBranch = (remoteRef: string) => remoteRef.replace(/^refs\/h
 
 function parseUpstream(ref: string, remote: string, remoteRef: string, counts: string): Upstream {
   return {
-    remote,
+    // It can be the name of a remote that `remoteNames` leaves out.
+    remote: maskUrl(remote),
     branch: upstreamBranch(remoteRef),
     ref,
     gone: counts === "gone",

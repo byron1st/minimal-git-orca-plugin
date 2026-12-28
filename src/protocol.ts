@@ -302,6 +302,103 @@ export type OpenedWorktree =
   /** The folder is not there anymore, or is no worktree of this repository. */
   | { kind: "gone" };
 
+/** The settings that can be changed here. */
+export const SETTING_KEYS = ["user.name", "user.email", "commit.gpgsign", "gpg.format", "user.signingkey"] as const;
+export type SettingKey = (typeof SETTING_KEYS)[number];
+/** What Git knows as `gpg.format`. */
+export const SIGNING_FORMATS = ["openpgp", "ssh", "x509"] as const;
+
+/**
+ * Where a value is set. `include` is a file that the config file of the repository names, `worktree` the settings of
+ * this worktree alone, and `command` the environment that Git runs in.
+ */
+export type Origin = {
+  scope: "repository" | "include" | "worktree" | "global" | "system" | "command";
+  /** As Git names it. Missing for `repository` and `command`. */
+  file?: string;
+};
+
+export type Setting = {
+  /**
+   * What counts now: `true` or `false` for `commit.gpgsign`, null when nothing sets it. Null with an `origin` stands
+   * for a key without a value.
+   */
+  value: string | null;
+  origin: Origin | null;
+  /** All values in the config file of the repository; the last one counts. Null is a key without a value. */
+  own: (string | null)[];
+  /** `value` comes from a place above the config file of the repository, or from one that it includes. */
+  isReadOnly: boolean;
+  /** Git cannot use the value. */
+  isInvalid: boolean;
+};
+
+/** A remote as the user saw it, with `***` in the place of the user info of every URL. */
+export type SeenRemote = {
+  name: string;
+  /** Git fetches from the first one. Without `pushUrls`, a push goes to all of them. */
+  urls: string[];
+  pushUrls: string[];
+};
+
+export type RemoteSettings = SeenRemote & {
+  /** Something in `urls` is hidden. */
+  isMasked: boolean;
+  /** There is one URL, and it can be replaced. */
+  canChangeUrl: boolean;
+  /** Another place than the config file of the repository that sets a URL. The remote is read-only then. */
+  origin: Origin | null;
+};
+
+/** What a local branch follows. A `remote` of `.` is this repository. It can also be a URL, with `***` as above. */
+export type Link = Pick<Upstream, "remote" | "branch">;
+
+export type BranchSettings = {
+  name: string;
+  upstream: Link | null;
+  /** There is no such branch, or no such remote. */
+  isGone: boolean;
+  /** Another place than the config file of the repository sets it, it is set more than once, or the name is `HEAD`. */
+  isReadOnly: boolean;
+};
+
+export type RepoSettings = {
+  settings: Record<SettingKey, Setting>;
+  remotes: RemoteSettings[];
+  /** By name. */
+  branches: BranchSettings[];
+  /** The last ones did not fit in the response. */
+  branchesTruncated: boolean;
+};
+
+/** `moved`: the settings are no longer what the user saw, and nothing was changed. */
+export type Changed = ({ kind: "changed" } & Done) | { kind: "moved" };
+
+/** Why a text cannot be the value of a setting, or null. */
+export function textProblem(text: string): string | null {
+  if (text.trim() === "") return "Enter a value.";
+  if (/\p{Cc}/u.test(text)) return "A value cannot have line breaks or other control characters.";
+  return null;
+}
+
+/** Why a text cannot be the URL of a remote, or null. Git also takes paths. */
+export function urlProblem(url: string): string | null {
+  if (url === "") return "Enter a URL or a path.";
+  if (url.startsWith("-")) return "A URL cannot start with a dash.";
+  if (/\p{Cc}/u.test(url)) return "A URL cannot have line breaks or other control characters.";
+  if (/(^|[/@])\*\*\*@/.test(url)) return "Enter the sign-in details in the place of ***, or leave them out.";
+  // Nothing could tell where the hidden part ends in what Git prints.
+  if (/:.*\s.*@/.test(url)) return "Write a space as %20.";
+  return null;
+}
+
+export type OpenedConfig =
+  | { kind: "opened" }
+  /** `outside`: the file is in no worktree, as for a submodule. The other two are about the main worktree. */
+  | { kind: "outside" | "notListed" | "listTruncated"; path: string }
+  /** Something went wrong after the path was known. `detail` is the reason. */
+  | { kind: "refused"; path: string; detail: string };
+
 /** What came of the second half of `remote.fetch`, when the fetch itself has worked. */
 export type FetchedRemote = { remoteTags: Result<RemoteTags> };
 
@@ -309,7 +406,7 @@ declare module "orca" {
   interface PluginRequests {
     "repo.open": { input: WorkspaceInput; output: Result<RepoInfo> };
     "repo.state": { input: WorkspaceInput; output: Result<RepoState> };
-    /** Whether HEAD, a ref, an upstream, a worktree or the number of changed files differs from `fingerprint`. */
+    /** Whether HEAD, a ref, an upstream, a worktree, a remote or the number of changed files differs from `fingerprint`. */
     "repo.check": { input: WorkspaceInput & { fingerprint: string }; output: Result<{ changed: boolean }> };
     "graph.page": { input: WorkspaceInput & { skip: number; limit: number }; output: Result<GraphPage> };
     "graph.search": { input: SearchInput; output: Result<SearchPart> };
@@ -341,5 +438,27 @@ declare module "orca" {
     /** Never overwrites anything on the remote. */
     "ref.push": { input: PushInput & { kind: "branch" | "tag" }; output: Result<Pushed> };
     "ref.delete": { input: DeleteInput; output: Result<Deletion> };
+    "settings.read": { input: WorkspaceInput; output: Result<RepoSettings> };
+    /** Replaces what the config file of the repository has in `seen`. Without a `value`, nothing is left there. */
+    "settings.write": {
+      input: WorkspaceInput & { key: SettingKey; seen: Setting["own"]; value: string | null };
+      output: Result<Changed>;
+    };
+    /** Does not fetch. */
+    "remote.add": { input: WorkspaceInput & { name: string; url: string }; output: Result<Done> };
+    /** Without a `url` that stays as it is. */
+    "remote.edit": {
+      input: WorkspaceInput & { seen: SeenRemote; name: string; url: string | null };
+      output: Result<Changed>;
+    };
+    /** Its remote branches go too, and no branch follows them anymore. */
+    "remote.remove": { input: WorkspaceInput & { seen: SeenRemote }; output: Result<Changed> };
+    /** Without an `upstream` the branch follows nothing anymore. */
+    "branch.follow": {
+      input: WorkspaceInput & { name: string; seen: Link | null; upstream: Link | null };
+      output: Result<Changed>;
+    };
+    /** Opens the config file of the repository in the editor of Orca. */
+    "config.open": { input: WorkspaceInput; output: Result<OpenedConfig> };
   }
 }

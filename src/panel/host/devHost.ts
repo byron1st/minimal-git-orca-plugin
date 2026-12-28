@@ -13,6 +13,7 @@ import {
   type DevRepository,
   type ServedRepository,
 } from "./devData";
+import { designSettings, readOnlySettings, settingsAnswers } from "./devSettings";
 import "./devTheme.css";
 import type { PanelHost, RequestName, ViewSettings } from "./types";
 
@@ -163,6 +164,53 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
     "worktree.open": async () => ok({ kind: "notListed" }),
   }),
   "worktree-gone": () => ({ ...serve(ordersApi()), "worktree.open": async () => ok({ kind: "gone" }) }),
+  "no-remote": () => {
+    const { repo, commits, state } = ordersApi();
+    const branches = state.branches.map(({ name, commit }) => ({ name, commit }));
+    const settings = { ...designSettings(), remotes: [] };
+    return serve({ repo, commits, state: { ...state, branches, remoteBranches: [], remotes: [] } }, settings);
+  },
+  "settings-read-only": () => serve(ordersApi(), readOnlySettings()),
+  /** An editor is faster than the user. */
+  "settings-moved": () => {
+    const isLate = async () => ok({ kind: "moved" as const });
+    return {
+      ...serve(ordersApi()),
+      "settings.write": isLate,
+      "remote.edit": isLate,
+      "remote.remove": isLate,
+      "branch.follow": isLate,
+    };
+  },
+  "settings-locked": () => {
+    const refuse = fail({
+      code: "repo_locked",
+      message: "Another Git process is using this repository.",
+      detail: "error: could not lock config file .git/config: File exists",
+    });
+    return { ...serve(ordersApi()), "settings.write": refuse, "remote.edit": refuse, "remote.remove": refuse };
+  },
+  "settings-unreadable": () => ({
+    ...serve(ordersApi()),
+    "settings.read": fail({
+      code: "git_failed",
+      message: "Git could not complete the request.",
+      detail: "fatal: bad config line 12 in file .git/config",
+    }),
+  }),
+  "settings-long": () => {
+    const orders = ordersApi();
+    const { state } = orders;
+    const long = "feature/a-very-long-branch-name-that-does-not-fit-in-a-narrow-sidebar";
+    const branches = Array.from({ length: 300 }, (_, index) => ({ ...state.branches[2], name: `${long}-${index}` }));
+    const lost = { ...state.branches[1], name: "lost", upstream: { ...state.branches[1].upstream!, branch: long } };
+    const local = { ...lost, name: "local", upstream: { ...lost.upstream, remote: ".", branch: "develop" } };
+    return serve({ ...orders, state: { ...state, branches: [...state.branches, lost, local, ...branches] } });
+  },
+  "config-unlisted": () => ({
+    ...serve(ordersApi()),
+    "config.open": async () => ok({ kind: "notListed", path: "/code/orders-api/.git/config" }),
+  }),
   loading: () => ({ ...serve(remoteOrdersApi()), "repo.state": () => new Promise(() => undefined) }),
   remote: () => serve(remoteOrdersApi()),
   /** The search never gets past its first part. */
@@ -219,6 +267,7 @@ export function createDevHost(): PanelHost {
       return () => undefined;
     },
     readSettings: async () => settings,
+    onSettings: () => () => undefined,
     async writeSetting(key, value) {
       settings = { ...settings, [key]: value };
     },
@@ -226,7 +275,7 @@ export function createDevHost(): PanelHost {
 }
 
 /** Answers like the worker would for this repository. */
-function serve(initial: DevRepository): Handlers {
+function serve(initial: DevRepository, settings = designSettings()): Handlers {
   const repository: ServedRepository = { ...initial, fingerprint: "1", tips: "1" };
   const remoteTags = originTags();
   return {
@@ -245,6 +294,7 @@ function serve(initial: DevRepository): Handlers {
     "remote.fetch": async ({ remote }) =>
       ok({ remoteTags: ok(remote === "origin" ? { ...remoteTags } : { tags: [], truncated: false }) }),
     ...refAnswers(repository, remoteTags),
+    ...settingsAnswers(repository, settings),
   };
 }
 

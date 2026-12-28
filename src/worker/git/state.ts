@@ -9,11 +9,8 @@ import { readStatus } from "./status";
 import { listWorktrees } from "./worktree";
 
 export async function readState(repo: Repo, signal?: AbortSignal): Promise<RepoState> {
-  const [snapshot, remotes] = await Promise.all([
-    readSnapshot(repo, { track: true }, signal),
-    listRemotes(repo, signal),
-  ]);
-  const { refs, worktrees, status } = snapshot;
+  const snapshot = await readSnapshot(repo, { track: true }, signal);
+  const { refs, worktrees, status, remotes } = snapshot;
   const remoteBranches = refs.remoteBranches
     .map(({ path, commit }) => ({ ...splitRemotePath(path, remotes), commit }))
     .filter(isBranch);
@@ -87,25 +84,31 @@ async function readTips(repo: Repo, signal?: AbortSignal): Promise<{ refs: Refs;
   return { refs, tips: tipCommits(refs, worktrees) };
 }
 
-type Snapshot = { refs: Refs; worktrees: Worktree[]; status: Awaited<ReturnType<typeof readStatus>> };
+type Snapshot = {
+  refs: Refs;
+  worktrees: Worktree[];
+  status: Awaited<ReturnType<typeof readStatus>>;
+  remotes: string[];
+};
 
 async function readSnapshot(repo: Repo, options: { track: boolean }, signal?: AbortSignal): Promise<Snapshot> {
-  const [refs, worktrees, status] = await Promise.all([
+  const [refs, worktrees, status, remotes] = await Promise.all([
     readRefs(repo, options, signal),
     listWorktrees(repo, signal),
     readStatus(repo, signal),
+    listRemotes(repo, signal),
   ]);
-  return { refs, worktrees, status };
+  return { refs, worktrees, status, remotes };
 }
 
 /** Leaves out ahead, behind and gone: they follow from the refs, and a check does not compute them. */
-function fingerprintOf({ refs, worktrees, status }: Snapshot): string {
+function fingerprintOf({ refs, worktrees, status, remotes }: Snapshot): string {
   const branches = refs.branches.map(({ name, commit, upstream }) => [
     name,
     commit,
     upstream && [upstream.remote, upstream.branch, upstream.ref],
   ]);
-  return digest([branches, refs.remoteBranches, refs.tags, worktrees, status]);
+  return digest([branches, refs.remoteBranches, refs.tags, worktrees, status, remotes]);
 }
 
 /** Where the graph starts. Stashes are in none of these. */

@@ -16,6 +16,7 @@ import {
   type DevRepository,
   type ServedRepository,
 } from "../host/devData";
+import { designSettings, readOnlySettings, settingsAnswers, type DevSettings } from "../host/devSettings";
 import type { FocusedWorkspace, PanelHost, RequestName, ViewSettings } from "../host/types";
 import App from "./App";
 
@@ -26,6 +27,7 @@ type FakeRepository = ServedRepository;
 
 beforeEach(() => {
   vi.useFakeTimers();
+  HTMLElement.prototype.scrollIntoView = () => undefined;
   // jsdom has no layout. This is the size of the design screens.
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(380);
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(660);
@@ -59,10 +61,12 @@ function fakeHost(repositories: Record<string, FakeRepository>) {
     "remote.fetch": async () => ok({ remoteTags: ok(originTags()) }),
     // Only the first repository can be changed.
     ...refAnswers(Object.values(repositories)[0]),
+    ...settingsAnswers(Object.values(repositories)[0]),
   };
   const requests: { name: RequestName; input: unknown }[] = [];
   const settings: ViewSettings = { showRemoteBranches: true, showTags: true };
   let handler: (workspace: FocusedWorkspace | null) => void = () => undefined;
+  let onSettings: () => void = () => undefined;
   const host: PanelHost = {
     request(name, input) {
       requests.push({ name, input });
@@ -75,8 +79,15 @@ function fakeHost(repositories: Record<string, FakeRepository>) {
       };
     },
     readSettings: async () => ({ ...settings }),
+    onSettings(next) {
+      onSettings = next;
+      return () => {
+        onSettings = () => undefined;
+      };
+    },
     async writeSetting(key, value) {
       settings[key] = value;
+      onSettings();
     },
   };
   return {
@@ -84,6 +95,13 @@ function fakeHost(repositories: Record<string, FakeRepository>) {
     answers,
     /** The names of the requests since the last call. */
     takeRequests: () => requests.splice(0).map(({ name }) => name),
+    /** What the requests with this name asked for. */
+    inputsOf: (wanted: RequestName) => requests.filter(({ name }) => name === wanted).map(({ input }) => input),
+    /** Changes a view setting as the settings screen of Orca does. */
+    async setElsewhere(key: keyof ViewSettings, value: boolean) {
+      await act(() => host.writeSetting(key, value));
+      await settle();
+    },
     async focus(id: string | null) {
       await act(async () => handler(id === null ? null : { id, name: `workspace ${id}` }));
       await settle();
@@ -605,7 +623,7 @@ test("a repository without commits waits for the first one", async () => {
   await open(repository);
   expect(title()).toBe("orders-api");
   expect(screen.getByText("No commits yet")).toBeTruthy();
-  expect(screen.getByText("The graph starts with the first commit on main.")).toBeTruthy();
+  expect(screen.getByText("The graph starts with the first commit on main. Settings are ready to use.")).toBeTruthy();
   Object.assign(repository, fakeRepository(ordersApi()), { fingerprint: "f2", tips: "t2" });
   await wait(3_000);
   expect(rowOf("Release 2.3.1")).toBeTruthy();
@@ -1352,7 +1370,8 @@ function failOnce(
     | "worktree.open"
     | "tag.create"
     | "ref.push"
-    | "branch.forcePush",
+    | "branch.forcePush"
+    | "settings.read",
   error: AppError | null,
 ): unknown[] {
   const inputs: unknown[] = [];
@@ -1378,6 +1397,7 @@ test("a right click opens the menu of a commit, a branch, a remote branch and a 
   expect(menuTexts()).toEqual([
     "Push to originNo checkout needed",
     "UpdateIt has no upstream branch",
+    "Set upstream…",
     "Switch to this branchOpen in another worktree",
     "Create branch from here…",
     "Rename…",
@@ -2204,9 +2224,12 @@ test("without a remote the push says that one has to be added", async () => {
   takeRequests();
   await click(button("Push"));
   expect(heading()).toBe("There is no remote to push to");
-  expect(dialogButtons()).toEqual(["Close"]);
+  expect(dialogButtons()).toEqual(["Close", "Open settings"]);
   expect(takeRequests()).toEqual([]);
-  await click(button("Close"));
+  await click(button("Open settings"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement?.textContent).toBe("Remotes");
+  await click(button("Back"));
   await choose(rowOf("Page orders by cursor").querySelector("button")!, "Create tag…");
   expect(dialogButtons()).toEqual(["Cancel", "Create"]);
 });
@@ -3193,4 +3216,713 @@ test("a request that breaks off is told, and the dialog can be closed", async ()
     await click(button("Close"));
     expect(screen.queryByRole("dialog")).toBeNull();
   }
+});
+
+test("the view settings follow a change in the settings of Orca", async () => {
+  const { setElsewhere } = await open(fakeRepository(ordersApi()));
+  await click(screen.getByRole("checkbox", { name: "Tags", hidden: true }));
+  expect(screen.queryByText("v2.3.1")).toBeNull();
+  await setElsewhere("showTags", true);
+  expect(screen.getByText("v2.3.1")).toBeTruthy();
+  await setElsewhere("showRemoteBranches", false);
+  expect(screen.queryByText("origin/main")).toBeNull();
+});
+
+const settingsScreen = () => screen.queryByRole("main", { name: "Repository settings" });
+/** In the dialog, if there is one. */
+const field = (label: string) =>
+  within(screen.queryByRole("dialog") ?? document.body).getByLabelText<HTMLInputElement>(label);
+const noteOf = (label: string) => document.getElementById(field(label).getAttribute("aria-describedby")!)!.textContent;
+const inheritButtons = () => screen.queryAllByRole("button", { name: "Use the inherited value" });
+
+async function openSettings(repository = fakeRepository(ordersApi())) {
+  const fake = await open(repository);
+  await click(button("Repository settings"));
+  return fake;
+}
+
+async function enter(label: string, value: string): Promise<void> {
+  fireEvent.change(field(label), { target: { value } });
+  await settle();
+}
+
+async function submit(label: string): Promise<void> {
+  fireEvent.submit(field(label).closest("form")!);
+  await settle();
+}
+
+test("the settings show each value and where it comes from", async () => {
+  await openSettings();
+  expect([field("Name").value, field("Name").placeholder, noteOf("Name")]).toEqual([
+    "",
+    "Mina Park",
+    "Inherited from global",
+  ]);
+  expect([field("Email").value, noteOf("Email")]).toEqual(["mina@orders.example", "Set in this repository"]);
+  expect([field("Sign commits").checked, noteOf("Sign commits")]).toEqual([true, "Inherited from global: on"]);
+  expect([field("Format").value, noteOf("Format")]).toEqual(["ssh", "Inherited from global"]);
+  expect(inheritButtons()).toHaveLength(2);
+  expect(screen.getByText("https://***@git.example/orders-api.git")).toBeTruthy();
+  expect(field("Upstream of develop").value).toBe("origin/develop");
+  await click(button("Back"));
+  expect(settingsScreen()).toBeNull();
+  expect(document.activeElement).toBe(button("Repository settings"));
+});
+
+test("a text is saved only on request, and removed to inherit again", async () => {
+  const { inputsOf } = await openSettings();
+  await enter("Name", " Mina P. ");
+  expect(noteOf("Name")).toBe("Not saved yet");
+  expect(inputsOf("settings.write")).toEqual([]);
+  await submit("Name");
+  await submit("Name");
+  expect(inputsOf("settings.write")).toEqual([{ workspaceId: "a", key: "user.name", seen: [], value: "Mina P." }]);
+  expect([field("Name").value, noteOf("Name")]).toEqual(["Mina P.", "Set in this repository"]);
+  await click(inheritButtons()[0]);
+  expect([field("Name").value, field("Name").placeholder]).toEqual(["", "Mina Park"]);
+  expect(document.activeElement).toBe(field("Name"));
+  await enter("Email", "  ");
+  await submit("Email");
+  expect(inputsOf("settings.write")).toHaveLength(2);
+  fireEvent.keyDown(field("Email"), { key: "Escape" });
+  expect(field("Email").value).toBe("mina@orders.example");
+});
+
+test("what is typed survives a new read and a way back to the graph", async () => {
+  const repository = fakeRepository(ordersApi());
+  await openSettings(repository);
+  await enter("Name", "Half");
+  repository.fingerprint = "f2";
+  await wait(3_000);
+  expect(field("Name").value).toBe("Half");
+  await click(button("Back"));
+  await click(button("Repository settings"));
+  expect([field("Name").value, noteOf("Name")]).toEqual(["Half", "Not saved yet"]);
+});
+
+test("a second click waits for the first one, and a late read does not bring an old value back", async () => {
+  const { answers, inputsOf } = await openSettings();
+  const written = deferred<PluginRequestOutput<"settings.write">>();
+  const write = answers["settings.write"];
+  answers["settings.write"] = async (input) => {
+    const result = await write(input);
+    await written.promise;
+    return result;
+  };
+  await click(field("Sign commits"));
+  await click(field("Sign commits"));
+  expect(field("Sign commits").checked).toBe(false);
+  expect(inputsOf("settings.write")).toHaveLength(1);
+  written.resolve({ ok: true, value: { kind: "changed" } });
+  await settle();
+  expect([field("Sign commits").checked, noteOf("Sign commits")]).toEqual([false, "Set in this repository"]);
+});
+
+test("a value that changed in the meantime is shown and what was typed stays", async () => {
+  const { answers } = await openSettings();
+  answers["settings.write"] = async () => ({ ok: true, value: { kind: "moved" } });
+  await enter("Email", "new@example.com");
+  await submit("Email");
+  expect(screen.getByText("Something else has changed the user email")).toBeTruthy();
+  expect(field("Email").value).toBe("new@example.com");
+  const error: AppError = { code: "timeout", message: "Git took too long.", unsettled: true };
+  answers["settings.write"] = async () => ({ ok: false, error });
+  await submit("Email");
+  expect(screen.getByText(/may still have changed the user email.*Look at the settings/)).toBeTruthy();
+});
+
+test("the screen belongs to its workspace, and a late answer still tells how it ended", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi(), "one"), b: fakeRepository(ordersApi(), "one") });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  await click(button("Repository settings"));
+  const late = deferred<PluginRequestOutput<"remote.remove">>();
+  fake.answers["remote.remove"] = () => late.promise;
+  await click(button("Remove mirror"));
+  await click(within(dialog()).getByRole("button", { name: "Remove" }));
+  await fake.focus("b");
+  expect(settingsScreen()).toBeNull();
+  late.resolve({ ok: true, value: { kind: "changed" } });
+  await settle();
+  expect(screen.getByText("Removed mirror")).toBeTruthy();
+});
+
+test("editing a remote never shows or sends what is hidden in its URL", async () => {
+  const { inputsOf } = await openSettings();
+  const seen = {
+    name: "mirror",
+    urls: ["https://***@git.example/orders-api.git"],
+    pushUrls: ["ssh://***@push.git.example/orders-api.git"],
+  };
+  await click(button("Edit mirror"));
+  expect(heading()).toBe("Edit mirror");
+  expect(field("New URL").value).toBe("");
+  const save = () => within(dialog()).getByRole("button", { name: "Save" });
+  expect(save().getAttribute("aria-disabled")).toBe("true");
+  await enter("New URL", "https://***@git.example/other.git");
+  expect(save().getAttribute("aria-disabled")).toBe("true");
+  await enter("New URL", "");
+  await enter("Name", "backup");
+  await submit("Name");
+  expect(inputsOf("remote.edit")).toEqual([{ workspaceId: "a", seen, name: "backup", url: null }]);
+  expect(button("Edit backup")).toBeTruthy();
+  await click(button("Edit origin"));
+  expect(field("URL").value).toBe("git@github.com:acme/orders-api.git");
+});
+
+test("adds a remote, and shows what is wrong with its name", async () => {
+  const { inputsOf } = await openSettings();
+  await click(button("Add"));
+  await enter("Name", "origin");
+  await enter("URL", "/srv/fork.git");
+  expect(screen.getByText("A remote named origin already exists.")).toBeTruthy();
+  await enter("Name", "a..b");
+  await submit("Name");
+  expect(screen.getByText("Git does not allow this name for a remote.")).toBeTruthy();
+  await enter("Name", "fork");
+  await submit("Name");
+  expect(inputsOf("remote.add").at(-1)).toEqual({ workspaceId: "a", name: "fork", url: "/srv/fork.git" });
+  expect(screen.getByText("Added fork. Refresh to get its branches")).toBeTruthy();
+  expect(button("Edit fork")).toBeTruthy();
+});
+
+test("the hint about a missing upstream leads to its section, where it can be set", async () => {
+  const { inputsOf } = await open(
+    ordersWith(({ branches }) => ({ branches: branches.map(({ name, commit }) => ({ name, commit })) })),
+  );
+  await click(button("Set upstream"));
+  expect(document.activeElement?.textContent).toBe("Upstream branches");
+  const select = field("Upstream of develop");
+  expect(select.textContent).toBe("None");
+  fireEvent.focus(select);
+  await enter("Upstream of develop", "origin/develop");
+  const upstream = { remote: "origin", branch: "develop" };
+  expect(inputsOf("branch.follow")).toEqual([{ workspaceId: "a", name: "develop", seen: null, upstream }]);
+  expect(field("Upstream of develop").value).toBe("origin/develop");
+});
+
+test.each([
+  ["outside", "Orca cannot open the config file"],
+  ["notListed", "Orca has no workspace for the main worktree"],
+  ["listTruncated", "Could not find the workspace of the main worktree"],
+  ["refused", "Orca could not open the config file"],
+] as const)("a config file that is %s is shown by its path", async (kind, title) => {
+  const { answers } = await openSettings();
+  const path = "/code/orders-api/.git/config";
+  answers["config.open"] = async () => ({ ok: true, value: { kind, path, detail: "Not here" } });
+  await click(button("Open .git/config"));
+  expect(heading()).toBe(title);
+  expect(within(dialog()).getByText(path)).toBeTruthy();
+});
+
+test("settings that cannot be read offer another try", async () => {
+  const fake = await open(fakeRepository(emptyOrdersApi()));
+  failOnce(fake.answers, "settings.read", offline);
+  await click(button("Repository settings"));
+  expect(screen.getByRole("alert").textContent).toContain("Could not read the settings");
+  await click(button("Try again"));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("No local branches yet")).toBeTruthy();
+});
+
+/** Opens the settings of a repository whose config file a test can change as an editor does. */
+async function openSettingsOf(settings: DevSettings, repository = fakeRepository(ordersApi())) {
+  const fake = await open(repository);
+  Object.assign(fake.answers, settingsAnswers(repository, settings));
+  await click(button("Repository settings"));
+  /** Lets the panel notice the change. */
+  const notice = async () => {
+    repository.fingerprint += "+";
+    await wait(3_000);
+  };
+  return { ...fake, settings, notice };
+}
+
+const inDialog = (name: string) => within(dialog()).getByRole("button", { name });
+const isOff = (element: HTMLElement) => element.getAttribute("aria-disabled") === "true";
+
+test("a text does not overwrite a value that has changed since the user began to type", async () => {
+  const { answers, settings, notice } = await openSettingsOf(designSettings());
+  await enter("Email", "mine@example.com");
+  settings.own["user.email"] = ["editor@example.com"];
+  // The panel reads the settings in the background, and the field goes on showing what was typed.
+  await notice();
+  expect(field("Email").value).toBe("mine@example.com");
+  await submit("Email");
+  const saved = await answers["settings.read"]({ workspaceId: "a" });
+  expect(saved.ok && saved.value.settings["user.email"].value).toBe("editor@example.com");
+  expect(screen.getByText("Something else has changed the user email")).toBeTruthy();
+});
+
+test("a value that changed while the user typed is shown, and only then a save replaces it", async () => {
+  const { settings, notice } = await openSettingsOf(designSettings());
+  await enter("Email", "mine@example.com");
+  settings.own["user.email"] = ["editor@example.com"];
+  await click(button("Back"));
+  await click(button("Repository settings"));
+  const note = "Not saved yet. The saved value is now editor@example.com";
+  expect([field("Email").value, noteOf("Email")]).toEqual(["mine@example.com", note]);
+  await submit("Email");
+  expect([settings.own["user.email"], noteOf("Email")]).toEqual([["editor@example.com"], note]);
+  // Once more, before the second save.
+  settings.own["user.email"] = [];
+  await notice();
+  expect(noteOf("Email")).toBe("Not saved yet. The saved value is gone");
+  await submit("Email");
+  expect(settings.own["user.email"]).toEqual([]);
+  await submit("Email");
+  expect([settings.own["user.email"], noteOf("Email")]).toEqual([["mine@example.com"], "Set in this repository"]);
+});
+
+test("a text that is typed back to the saved one is no draft", async () => {
+  const { settings, notice } = await openSettingsOf(designSettings());
+  await enter("Email", "x");
+  await enter("Email", "mina@orders.example");
+  settings.own["user.email"] = ["editor@example.com"];
+  await notice();
+  expect([field("Email").value, noteOf("Email")]).toEqual(["editor@example.com", "Set in this repository"]);
+});
+
+test("a text that cannot be saved says why", async () => {
+  await openSettings();
+  await enter("Email", " ");
+  expect(field("Email").getAttribute("aria-invalid")).toBe("true");
+  expect(noteOf("Email")).toBe("Not saved yet. Enter a value, or press the X to use the inherited one.");
+  // This one has no value to remove.
+  await enter("Name", " ");
+  expect(noteOf("Name")).toBe("Not saved yet. Enter a value.");
+  await enter("Name", "a\tb");
+  expect(noteOf("Name")).toContain("line breaks or other control characters");
+  expect(isOff(screen.getAllByRole("button", { name: "Save" })[0])).toBe(true);
+});
+
+test("a change shows as soon as a read that began after it is there, also while a newer one still runs", async () => {
+  const { answers, notice } = await openSettingsOf(designSettings());
+  const read = answers["settings.read"];
+  const mine = deferred<void>();
+  let count = 0;
+  answers["settings.read"] = async (input) => {
+    if (++count > 1) return new Promise(() => undefined);
+    await mine.promise;
+    return read(input);
+  };
+  await click(field("Sign commits"));
+  await notice();
+  expect(count).toBe(2);
+  mine.resolve();
+  await settle();
+  expect([field("Sign commits").checked, noteOf("Sign commits")]).toEqual([false, "Set in this repository"]);
+});
+
+test("what is known about the tags of a remote goes when that has another URL", async () => {
+  await open(fakeRepository(ordersApi()));
+  await click(button("Fetch all remotes"));
+  expect(tagTexts()).toContain("Tag, same on the remote: v2.3.1");
+  await click(button("Repository settings"));
+  await click(button("Edit origin"));
+  await enter("URL", "/srv/other.git");
+  await submit("URL");
+  await click(button("Back"));
+  expect(tagTexts()).toContain("Tag, remote not read yet: v2.3.1?");
+});
+
+test("a refresh that was running when its remote changed tells nothing about the new one", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const fetch = answers["remote.fetch"];
+  const old = deferred<void>();
+  answers["remote.fetch"] = async (input) => {
+    await old.promise;
+    return fetch(input);
+  };
+  await click(button("Fetch all remotes"));
+  await click(button("Repository settings"));
+  await click(button("Edit origin"));
+  await enter("URL", "/srv/other.git");
+  await submit("URL");
+  await click(button("Back"));
+  old.resolve();
+  await settle();
+  expect(tagTexts()).toContain("Tag, remote not read yet: v2.3.1?");
+});
+
+test("a save goes on while the settings are closed, and they show it when they open again", async () => {
+  const { answers, settings } = await openSettingsOf(designSettings());
+  const write = answers["settings.write"];
+  const slow = deferred<void>();
+  answers["settings.write"] = async (input) => {
+    await slow.promise;
+    return write(input);
+  };
+  await enter("Email", "first@example.com");
+  await submit("Email");
+  await click(field("Sign commits"));
+  await click(button("Back"));
+  await click(button("Repository settings"));
+  expect([noteOf("Email"), field("Email").readOnly, field("Sign commits").checked]).toEqual(["Saving…", true, false]);
+  slow.resolve();
+  await settle();
+  expect(settings.own["user.email"]).toEqual(["first@example.com"]);
+  expect([field("Email").value, noteOf("Email")]).toEqual(["first@example.com", "Set in this repository"]);
+  expect(field("Sign commits").checked).toBe(false);
+});
+
+test("a value that cannot be read after it has moved is not said to be there", async () => {
+  const { answers, settings } = await openSettingsOf(designSettings());
+  await enter("Email", "mine@example.com");
+  settings.own["user.email"] = ["editor@example.com"];
+  answers["settings.read"] = async () => ({ ok: false, error: { code: "git_failed", message: "Odd." } });
+  await submit("Email");
+  expect(screen.getByText("Nothing was saved.")).toBeTruthy();
+  expect(noteOf("Email")).toBe("Not saved yet");
+});
+
+test("a new remote of a repository without commits is fetched in a terminal", async () => {
+  await openSettings(fakeRepository(emptyOrdersApi()));
+  await click(button("Add"));
+  await enter("Name", "fork");
+  await enter("URL", "/srv/fork.git");
+  await submit("URL");
+  expect(screen.getByText("Added fork. Run git fetch fork in a terminal to get its branches")).toBeTruthy();
+});
+
+test("a branch that is read-only says why, and a list that is cut off counts at least", async () => {
+  const { answers } = await openSettings();
+  const read = answers["settings.read"];
+  const upstream = { remote: "origin", branch: "main" };
+  answers["settings.read"] = async (input) => {
+    const result = await read(input);
+    if (!result.ok) return result;
+    const branches = ["HEAD", "twice"].map((name) => ({ name, upstream, isGone: false, isReadOnly: true }));
+    return { ok: true, value: { ...result.value, branches, branchesTruncated: true } };
+  };
+  await click(button("Back"));
+  await click(button("Repository settings"));
+  expect(noteOf("Upstream of HEAD")).toBe("Git takes this name for the current branch, read-only here");
+  expect(noteOf("Upstream of twice")).toBe("Set more than once or in another file, read-only here");
+  await click(button("Remove origin"));
+  expect(dialog().textContent).toContain("At least 2 local branches lose their upstream.");
+});
+
+test("a value that an editor changes shows up, also when the settings are opened again", async () => {
+  const { settings, notice } = await openSettingsOf(designSettings());
+  settings.own["user.email"] = ["editor@example.com"];
+  await notice();
+  expect(field("Email").value).toBe("editor@example.com");
+  await click(button("Back"));
+  settings.own["user.email"] = [];
+  await click(button("Repository settings"));
+  expect([field("Email").value, field("Email").placeholder]).toEqual(["", "mina@home.example"]);
+});
+
+test("saving one text keeps what is typed into the other ones", async () => {
+  await openSettings();
+  await enter("Name", "Half");
+  await enter("Signing key", "~/new.pub");
+  await enter("Email", "new@example.com");
+  await submit("Email");
+  expect(noteOf("Email")).toBe("Set in this repository");
+  expect([field("Name").value, field("Signing key").value]).toEqual(["Half", "~/new.pub"]);
+  await click(screen.getAllByRole("button", { name: "Undo" })[0]);
+  expect([field("Name").value, field("Signing key").value]).toEqual(["", "~/new.pub"]);
+});
+
+test("while a text is saved it cannot change, and a failure keeps it", async () => {
+  const { answers, inputsOf } = await openSettings();
+  const late = deferred<PluginRequestOutput<"settings.write">>();
+  answers["settings.write"] = () => late.promise;
+  await enter("Email", "new@example.com");
+  await submit("Email");
+  expect([field("Email").readOnly, noteOf("Email")]).toEqual([true, "Saving…"]);
+  await submit("Email");
+  fireEvent.keyDown(field("Email"), { key: "Escape" });
+  await click(button("Undo"));
+  await click(inheritButtons()[0]);
+  expect(inputsOf("settings.write")).toHaveLength(1);
+  late.resolve({ ok: false, error: { code: "repo_locked", message: "Another Git process is at work." } });
+  await settle();
+  expect(screen.getByText("Could not change the user email")).toBeTruthy();
+  expect([field("Email").readOnly, field("Email").value, noteOf("Email")]).toEqual([
+    false,
+    "new@example.com",
+    "Not saved yet",
+  ]);
+});
+
+test("what is typed for one repository never shows in another one", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi(), "one"), b: fakeRepository(ordersApi(), "two") });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  await click(button("Repository settings"));
+  await enter("Email", "half");
+  await fake.focus("b");
+  expect(settingsScreen()).toBeNull();
+  await click(button("Repository settings"));
+  expect(field("Email").value).toBe("mina@orders.example");
+  await submit("Email");
+  expect(fake.inputsOf("settings.write")).toEqual([]);
+  expect(fake.inputsOf("settings.read").at(-1)).toEqual({ workspaceId: "b" });
+});
+
+test("a save that ends after the way to another worktree is told, and the text is not left as unsaved", async () => {
+  const one = fakeRepository(ordersApi(), "one");
+  const fake = fakeHost({ a: one, b: one });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  await click(button("Repository settings"));
+  const late = deferred<void>();
+  const write = fake.answers["settings.write"];
+  fake.answers["settings.write"] = async (input) => {
+    await late.promise;
+    await write(input);
+    return { ok: true, value: { kind: "changed", warning: { code: "git_failed", message: "Something is left." } } };
+  };
+  await enter("Email", "new@example.com");
+  await submit("Email");
+  await fake.focus("b");
+  expect(settingsScreen()).toBeNull();
+  late.resolve();
+  await settle();
+  expect(screen.getByText("Changed the user email")).toBeTruthy();
+  expect(screen.getByText("Something is left.")).toBeTruthy();
+  await click(button("Repository settings"));
+  expect([field("Email").value, noteOf("Email")]).toEqual(["new@example.com", "Set in this repository"]);
+});
+
+test("a slow read does not replace a newer one", async () => {
+  const { answers, settings, notice } = await openSettingsOf(designSettings());
+  const read = answers["settings.read"];
+  const old = await read({ workspaceId: "a" });
+  const slow = deferred<typeof old>();
+  answers["settings.read"] = () => slow.promise;
+  await notice();
+  answers["settings.read"] = read;
+  settings.own["user.email"] = ["newest@example.com"];
+  await notice();
+  slow.resolve(old);
+  await settle();
+  expect(field("Email").value).toBe("newest@example.com");
+});
+
+test("settings that were read stay when a later read fails, next to the reason", async () => {
+  const { answers, notice } = await openSettingsOf(designSettings());
+  failOnce(answers, "settings.read", { ...offline, detail: "fatal: bad config line 9" });
+  await enter("Name", "Half");
+  await notice();
+  expect(screen.getByRole("alert").textContent).toContain("fatal: bad config line 9");
+  expect([field("Name").value, field("Email").value]).toEqual(["Half", "mina@orders.example"]);
+  await click(button("Try again"));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(field("Name").value).toBe("Half");
+});
+
+test("nothing that comes from another place can be changed", async () => {
+  const { inputsOf } = await openSettingsOf(readOnlySettings());
+  await click(field("Sign commits"));
+  await submit("Email");
+  expect(field("Email").readOnly).toBe(true);
+  expect(field("Format").disabled).toBe(true);
+  expect(noteOf("Format")).toBe("Set in the environment of Git, read-only here");
+  expect(inputsOf("settings.write")).toEqual([]);
+  // Only the signing key is a value of the repository that counts.
+  expect(inheritButtons()).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "Remove shared" })).toBeNull();
+  await click(button("Edit origin"));
+  expect(within(dialog()).queryByLabelText("URL")).toBeNull();
+  expect(dialog().textContent).toContain("It has 2 URLs");
+  await enter("Name", "backup");
+  await submit("Name");
+  expect(inputsOf("remote.edit")).toMatchObject([{ name: "backup", url: null }]);
+});
+
+test("the switch and the format save at once, and inherit again", async () => {
+  const { inputsOf } = await openSettings();
+  await click(field("Sign commits"));
+  await enter("Format", "x509");
+  expect([noteOf("Sign commits"), noteOf("Format")]).toEqual(["Set in this repository", "Set in this repository"]);
+  const signing = screen.getByRole("region", { name: "Signing" });
+  const inherit = () => within(signing).getAllByRole("button", { name: "Use the inherited value" });
+  await click(inherit()[0]);
+  await click(inherit()[0]);
+  expect([field("Sign commits").checked, field("Format").value]).toEqual([true, "ssh"]);
+  expect(inputsOf("settings.write")).toEqual([
+    { workspaceId: "a", key: "commit.gpgsign", seen: [], value: "false" },
+    { workspaceId: "a", key: "gpg.format", seen: [], value: "x509" },
+    { workspaceId: "a", key: "commit.gpgsign", seen: ["false"], value: null },
+    { workspaceId: "a", key: "gpg.format", seen: ["x509"], value: null },
+  ]);
+});
+
+test("a remote that changed while its dialog was open is left as it is", async () => {
+  const { answers, settings, notice, inputsOf } = await openSettingsOf(designSettings());
+  await click(button("Edit origin"));
+  settings.remotes = settings.remotes.map((each) => (each.name === "origin" ? { ...each, urls: ["/editor"] } : each));
+  await notice();
+  await enter("URL", "/mine");
+  await submit("URL");
+  expect(inputsOf("remote.edit")).toMatchObject([{ seen: { urls: ["git@github.com:acme/orders-api.git"] } }]);
+  expect(heading()).toBe("Something else has changed origin");
+  await click(inDialog("Close"));
+  expect(screen.getByText("/editor")).toBeTruthy();
+
+  await click(button("Remove origin"));
+  answers["remote.remove"] = async () => ({ ok: true, value: { kind: "moved" } });
+  await click(inDialog("Remove"));
+  expect(heading()).toBe("Something else has changed origin");
+  await click(inDialog("Close"));
+  expect(button("Remove origin")).toBeTruthy();
+});
+
+test("a remote is removed once, and the dialog says which branches lose their upstream", async () => {
+  const { answers, inputsOf } = await openSettings();
+  const late = deferred<PluginRequestOutput<"remote.remove">>();
+  answers["remote.remove"] = () => late.promise;
+  await click(button("Remove mirror"));
+  expect(dialog().textContent).not.toContain("upstream");
+  await click(inDialog("Cancel"));
+  await click(button("Remove origin"));
+  expect(dialog().textContent).toContain("4 local branches lose their upstream.");
+  await click(inDialog("Remove"));
+  await click(inDialog("Removing…"));
+  await click(inDialog("Cancel"));
+  expect(heading()).toBe("Remove origin?");
+  expect(inputsOf("remote.remove")).toHaveLength(1);
+  late.resolve({ ok: false, error: { code: "timeout", message: "Git took too long.", unsettled: true } });
+  await settle();
+  expect(heading()).toBe("The result is not known");
+  expect(dialog().textContent).toMatch(/may still have removed origin.*Look at the settings/);
+});
+
+test("adding a remote is sent once, and what is left behind is told", async () => {
+  const { answers, inputsOf } = await openSettings();
+  const late = deferred<PluginRequestOutput<"remote.add">>();
+  answers["remote.add"] = () => late.promise;
+  await click(button("Add"));
+  for (const url of ["-x", "https://***@git.example/x", "https://a b@git.example/x"]) {
+    await enter("Name", "fork");
+    await enter("URL", url);
+    expect(isOff(inDialog("Add")), url).toBe(true);
+    await submit("URL");
+  }
+  expect(inputsOf("remote.add")).toEqual([]);
+  await enter("URL", " https://ada:s3cret@git.example/x ");
+  await submit("URL");
+  await submit("URL");
+  expect(inputsOf("remote.add")).toEqual([{ workspaceId: "a", name: "fork", url: "https://ada:s3cret@git.example/x" }]);
+  const warning: AppError = { code: "git_failed", message: "Git left a part as it was.", detail: "warning: x" };
+  late.resolve({ ok: true, value: { warning } });
+  await settle();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByText("Git left a part as it was.")).toBeTruthy();
+  expect(document.body.innerHTML).not.toContain("s3cret");
+});
+
+test("an upstream is removed as the user saw it, also one that is gone or local", async () => {
+  const { inputsOf } = await openSettings(
+    ordersWith(({ branches }) => ({
+      branches: branches.map(({ name, commit }) => {
+        if (name === "develop") return { name, commit, upstream: { ...upstreamOf("origin", "old"), gone: true } };
+        return name === "main" ? { name, commit, upstream: upstreamOf(".", "develop") } : { name, commit };
+      }),
+    })),
+  );
+  expect(field("Upstream of develop").textContent).toContain("origin/old (gone)");
+  expect(field("Upstream of main").textContent).toContain("develop (local)");
+  for (const name of ["develop", "main"]) {
+    await enter(`Upstream of ${name}`, "");
+    expect(field(`Upstream of ${name}`).value).toBe("");
+  }
+  expect(inputsOf("branch.follow")).toEqual([
+    { workspaceId: "a", name: "develop", seen: { remote: "origin", branch: "old" }, upstream: null },
+    { workspaceId: "a", name: "main", seen: { remote: ".", branch: "develop" }, upstream: null },
+  ]);
+});
+
+test("an upstream that could not be set shows the one that is there", async () => {
+  const { answers } = await openSettings();
+  const late = deferred<PluginRequestOutput<"branch.follow">>();
+  answers["branch.follow"] = () => late.promise;
+  const select = () => field("Upstream of develop");
+  fireEvent.focus(select());
+  await enter("Upstream of develop", "origin/main");
+  expect(select().value).toBe("origin/main");
+  late.resolve({ ok: false, error: { code: "git_failed", message: "origin/main does not exist anymore." } });
+  await settle();
+  expect(select().value).toBe("origin/develop");
+  expect(screen.getByText("Could not change the upstream of develop")).toBeTruthy();
+  expect(screen.getByText("origin/main does not exist anymore.")).toBeTruthy();
+});
+
+test("the menu of a branch leads to its upstream only where that is missing", async () => {
+  await open(fakeRepository(ordersApi()));
+  fireEvent.contextMenu(labelOf("develop"));
+  expect(menuTexts()).not.toContain("Set upstream…");
+  await choose(labelOf("fix/order-total"), "Set upstream…");
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(document.activeElement?.textContent).toBe("Upstream branches");
+});
+
+test("a push without a remote leads to the remotes, and closes its dialog", async () => {
+  const repository = ordersWith(({ branches }) => ({
+    remotes: [],
+    remoteBranches: [],
+    branches: branches.map(({ name, commit }) => ({ name, commit })),
+  }));
+  const { inputsOf } = await open(repository);
+  await click(button("Push"));
+  expect(heading()).toBe("There is no remote to push to");
+  await click(inDialog("Open settings"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement?.textContent).toBe("Remotes");
+  expect(inputsOf("ref.push")).toEqual([]);
+});
+
+test("a repository without commits says that its settings are ready, and saves them", async () => {
+  const { inputsOf } = await open(fakeRepository(emptyOrdersApi()));
+  expect(screen.getByText(/Settings are ready to use\.$/)).toBeTruthy();
+  await click(button("Repository settings"));
+  await enter("Name", "First");
+  await submit("Name");
+  expect(noteOf("Name")).toBe("Set in this repository");
+  expect(inputsOf("settings.write")).toHaveLength(1);
+  await click(button("Back"));
+  expect(document.activeElement).toBe(button("Repository settings"));
+});
+
+test("opening the config file reads the settings again, and tells a late refusal after the dialog was closed", async () => {
+  const { answers, takeRequests } = await openSettings();
+  takeRequests();
+  await click(button("Open .git/config"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByText("Opened .git/config")).toBeTruthy();
+  expect(takeRequests()).toEqual(expect.arrayContaining(["config.open", "settings.read"]));
+
+  const late = deferred<PluginRequestOutput<"config.open">>();
+  answers["config.open"] = () => late.promise;
+  await click(button("Open .git/config"));
+  await click(inDialog("Close"));
+  const path = "/code/orders-api/.git/config";
+  late.resolve({ ok: true, value: { kind: "notListed", path } });
+  await settle();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByText(new RegExp(path))).toBeTruthy();
+});
+
+test("a change elsewhere does not undo a click that is still being saved", async () => {
+  const { host, setElsewhere } = await open(fakeRepository(ordersApi()));
+  const save = host.writeSetting;
+  const slow = deferred<void>();
+  host.writeSetting = async (key, value) => {
+    await slow.promise;
+    await save(key, value);
+  };
+  await click(screen.getByRole("checkbox", { name: "Tags", hidden: true }));
+  host.writeSetting = save;
+  await setElsewhere("showRemoteBranches", false);
+  expect(screen.queryByText("origin/main")).toBeNull();
+  expect(screen.queryByText("v2.3.1")).toBeNull();
+  slow.resolve();
+  await settle();
+  expect(screen.queryByText("v2.3.1")).toBeNull();
+  await setElsewhere("showTags", true);
+  expect(screen.getByText("v2.3.1")).toBeTruthy();
 });
