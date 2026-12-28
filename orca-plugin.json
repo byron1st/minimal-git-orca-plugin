@@ -1,0 +1,31 @@
+{
+  "manifestVersion": 2,
+  "id": "minimal-git",
+  "name": "MinimalGit",
+  "version": "0.0.0",
+  "description": "A commit graph in the sidebar, with the branch, tag, worktree and repository settings actions you use most. In development.",
+  "author": {
+    "name": "byron1st",
+    "url": "https://github.com/byron1st"
+  },
+  "repository": "https://github.com/byron1st/minimal-git-orca-plugin",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "dist/worker/main.mjs",
+  "capabilities": [{ "kind": "workspace:read" }, { "kind": "workspace:write" }, { "kind": "settings:own" }],
+  "contributes": {
+    "panels": [
+      {
+        "id": "graph",
+        "title": "MinimalGit",
+        "icon": "branch",
+        "ui": "html",
+        "entry": "dist/panel/index.html"
+      }
+    ]
+  }
+}

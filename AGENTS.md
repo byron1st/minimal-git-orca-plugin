@@ -1,0 +1,88 @@
+# MinimalGit for Orca
+
+Orca sidebar plugin that shows a commit graph and runs the branch, tag, worktree and repository settings actions people use most, for local repositories and repositories on SSH hosts.
+Stack: TypeScript (strict), React 19, Vite 8 (panel and worker bundled separately), system `git` and `ssh`, pnpm 12.30.1, Node 26.
+Status: scaffold only. The panel shows a placeholder and the worker answers `app.ping`; no feature of `docs/SPEC.md` exists yet.
+
+## Key Requirements
+
+- Minimal Dependencies: Prefer the standard library over external ones. `react` and `react-dom` are the only runtime packages.
+- User-Driven Checkout: Working files change only when the user picks checkout or "update current branch". Push, tag and branch actions never need a checkout.
+- Git-Native Only: Offer only what Git supports. Never imitate a missing operation (moving a tag, renaming a remote branch) with several commands.
+- Small Scope: Commit, merge, rebase, stash, diff, PR/MR and CI views are out of scope.
+- Fast Graph: With 10,000 commits, first view within 1s locally and 3s over an open SSH connection; lane layout within 100ms.
+- Stateless Worker: Orca stops an idle worker and restarts it on the next request, so losing its memory must be harmless.
+- Install Size: Stay inside Orca limits (2000 files, 50 MiB total); `postbuild` enforces this.
+
+## Core Commands
+
+- `pnpm format`: Format every file with Prettier.
+- `pnpm format:check`: Check formatting without writing (CI).
+- `pnpm lint`: Run ESLint.
+- `pnpm typecheck`: Run `tsc --noEmit`.
+- `pnpm check`: `format` + `lint` + `typecheck`. Run after every TS/React change.
+- `pnpm test`: Run Vitest (projects `panel` in jsdom, `node` for everything else).
+- `pnpm test-e2e`: Run Playwright (Chromium) against the Vite dev server with `devHost`.
+- `pnpm coverage`: Vitest with coverage.
+- `pnpm build`: Typecheck, build `dist/`, regenerate `THIRD_PARTY_NOTICES.md`, then check plugin size.
+- `pnpm dev`: Start the panel on the Vite dev server (in-memory `devHost`, no Orca needed).
+- `pnpm plugin-validate`: Validate `orca-plugin.json` with the Orca CLI.
+- `pnpm plugin-load`: Load this repo into Orca as a dev plugin. Needs the owner's approval; never run it for them.
+- `pnpm plugin-logs`: Print the logs of the installed plugin.
+
+## Architecture Overview
+
+- `orca-plugin.json`: Manifest: one HTML panel (`graph`), the worker `main`, three capabilities.
+- `dist/`: Committed build output: `panel/` and `worker/main.mjs`.
+- `src/protocol.ts`: The only panel ↔ worker contract: request names, inputs and outputs.
+- `src/worker/`: Node side. `main.ts` only registers request handlers.
+- `src/panel/`: React UI. `host/` is the only layer that touches `window.orca`: `types.ts` (`PanelHost`), `orcaHost.ts`, `devHost.ts` (dev server and E2E).
+- `test/`: Vitest setup and the local stand-in for `orca/testing`.
+- `.orca-types/`: Orca typings, copied from what `orca plugin types <dir>` writes to `<dir>/.orca/types`. Refresh them when `engines.orca` goes up; never edit them.
+- Planned in `docs/SPEC.md` and created with the first feature that needs them: `src/graph/`, `src/worker/{git,exec}/`, `src/panel/state/`.
+- Dependency direction: `panel → protocol, graph`; `worker → protocol`. `panel` and `worker` never import each other, `graph` imports nothing, and `worker/git` knows only the `Runner` interface, not whether it runs locally or over SSH.
+
+## Code Conventions
+
+- No `any`, tests included. Take unknown values as `unknown` and narrow them.
+- Never swallow errors. Turn Git and SSH failures into the error codes of `docs/SPEC.md`; treat unknown ones as `git_failed`. Orca reduces a thrown error to a host error code, so do not rely on throwing to carry a custom code or `detail` to the panel.
+- Read Git output only from machine formats (`--porcelain`, `--format`, `-z`), and run Git with `LC_ALL=C` and `GIT_TERMINAL_PROMPT=0`.
+- Pass full ref names (`refs/heads/…`, `refs/tags/…`) to Git and check user input with `git check-ref-format`.
+- Colors, radius and fonts use `--orca-*` variables only. Graph lane colors are the one exception.
+- UI text, code and this file are in English; `docs/SPEC.md` is in Korean.
+- Naming: components `PascalCase.tsx`, everything else `camelCase.ts`.
+- Source changes ship with a fresh `pnpm build`: commit `dist/` and `THIRD_PARTY_NOTICES.md` in the same commit.
+- Vendored files: when you edit code listed in `docs/VENDORED.md`, update its row in the same commit.
+
+## Testing
+
+- Unit, component and worker: Vitest + Testing Library, `*.test.ts(x)` next to the source. Mock with Vitest `vi`; mount the worker with `mountWorker` from `orca/testing`.
+- `orca/testing` ships with the Orca CLI, not npm, so Vitest maps it to `test/orcaTesting.ts`. Extend that file when a test needs more of it.
+- Git behavior: test against real repositories and bare remotes in a temp folder, isolated from the user's global Git config.
+- E2E: Playwright specs in `e2e/`, against the dev server with `devHost`, with zero requests outside localhost.
+- Before commit: `pnpm check && pnpm test` (add `pnpm test-e2e` for UI workflow changes).
+
+## Boundaries
+
+- NEVER run `git push --force`; use `--force-with-lease=<ref>:<sha>` after a rejected push and a confirmation.
+- NEVER build commands as shell strings; spawn with an argument array. Only the SSH remote command is a string, with every argument POSIX-quoted.
+- NEVER let the panel ask for an arbitrary Git command; add a named request to `src/protocol.ts` and validate its input in the worker.
+- NEVER show or log credentials in a remote URL; mask user info as `***` in the UI, logs and error messages.
+- NEVER ask for, read or store credentials; rely on the SSH keys and credential helpers of the machine that runs Git.
+- NEVER log the output of `orca environment list`; it holds pairing data, so read only the fields you need.
+- NEVER copy code from git-control; it ships no license file, so use it only to learn the approach.
+- NEVER delete a Git lock file; report `repo_locked`.
+- NEVER edit global Git config; write with `git config --local`.
+- NEVER insert commit messages, authors or ref names as HTML; render them as React text.
+- NEVER call the GitHub or GitLab API, `gh` or `glab` from the plugin; treat them as plain Git remotes.
+- NEVER add capabilities beyond `workspace:read`, `workspace:write` and `settings:own`; change `docs/SPEC.md` first.
+- NEVER bundle an npm package into the worker; use Node built-ins (the worker build fails otherwise).
+- NEVER add Windows or WSL code paths; the plugin targets macOS, and macOS or Linux SSH hosts.
+- NEVER rename the CI jobs `Check` and `Test`; they are required status checks.
+- NEVER squash or rebase when merging; use merge commits. Feature branches go to `develop`, releases to `main`, both through PRs.
+- NEVER gitignore or leave `dist/` stale; rebuild and commit it with the source change.
+
+## References
+
+- [docs/SPEC.md](docs/SPEC.md): Requirements, architecture and decision log (Korean). The owner maintains it.
+- [docs/VENDORED.md](docs/VENDORED.md): Origin and intended differences of copied code (Korean).

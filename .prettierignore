@@ -1,0 +1,9 @@
+# Generated files
+dist/
+pnpm-lock.yaml
+THIRD_PARTY_NOTICES.md
+.orca-types/
+.codegraph/
+
+# Owner-maintained document
+docs/SPEC.md

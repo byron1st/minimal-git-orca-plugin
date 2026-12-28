@@ -1,0 +1,43 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE / editors
+.idea/
+.vscode/
+.zed/
+*.swp
+*.swo
+
+# Local agent settings. Project skills travel with the repository.
+.claude/*
+!.claude/skills
+
+# Env / secrets
+.env
+.env.local
+.env.*.local
+
+# Logs
+*.log
+
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# TypeScript / Vite caches
+*.tsbuildinfo
+.vite/
+.eslintcache
+
+# Orca dev files (typings, shots) written by `orca plugin dev`
+.orca/
+
+# Test / coverage outputs
+coverage/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# NOTE: dist/ is the committed build output (Orca installs without a build step). Do not ignore it.

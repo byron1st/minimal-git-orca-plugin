@@ -1,0 +1,29 @@
+/* Colors, radius and fonts come only from the --orca-* variables Orca injects; they update in place on a theme switch. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font: 400 13px/18px var(--orca-font-sans);
+  color: var(--orca-foreground);
+  background: var(--orca-background);
+}
+
+.placeholder {
+  padding: 16px;
+}
+
+.placeholder h1 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.placeholder p {
+  margin: 0 0 4px;
+  color: var(--orca-muted-foreground);
+}
