@@ -3,15 +3,24 @@ import {
   MAX_PAGE_COMMITS,
   MAX_QUERY_LENGTH,
   MAX_SEARCH_COMMITS,
+  type DeleteInput,
+  type LostInput,
+  type RefAt,
+  type RemoteBranch,
   type Result,
   type SearchInput,
   type WorkspaceInput,
 } from "../protocol";
 import { AppFailure, hostError, maskCredentials } from "./errors";
 import { field } from "./field";
+import { createBranch, readLostCommits, renameBranch } from "./git/branch";
+import { requestDeadline } from "./git/change";
 import { readCommit } from "./git/commit";
-import { fetchRemote, readRemoteTags, remoteDeadline } from "./git/remote";
+import { deleteRef } from "./git/deleteRef";
+import { fullName, requireValidName } from "./git/refName";
+import { fetchRemote, readRemoteRefs, readRemoteTags, requireRemote } from "./git/remote";
 import { readFingerprint, readGraphPage, readState, searchGraph } from "./git/state";
+import { createTag } from "./git/tag";
 import { createWorkspaces, describeWorkspace, type Workspace } from "./workspaces";
 
 /** Git reads `--skip` as a 32-bit number. */
@@ -86,6 +95,45 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { remoteTags: await settle("remote.fetch, tags", signal, readTags) };
     }),
   );
+  orca.panels.handle(
+    "remote.tag",
+    answer("remote.tag", parseRemoteTag, async ({ repo }, { remote, name, deadline }, signal) => {
+      await requireValidName(repo, "tag", name, signal);
+      await requireRemote(repo, remote, signal);
+      const [found] = await readRemoteRefs(repo, remote, [fullName("tag", name)], { deadline, signal });
+      return { objectId: found?.objectId ?? null };
+    }),
+  );
+  orca.panels.handle(
+    "branch.create",
+    answer("branch.create", parseNewRef, async ({ repo }, { deadline, ...branch }, signal) => {
+      await createBranch(repo, branch, { deadline, signal });
+      return null;
+    }),
+  );
+  orca.panels.handle(
+    "branch.rename",
+    answer("branch.rename", parseRename, ({ repo }, { deadline, ...names }, signal) =>
+      renameBranch(repo, names, { deadline, signal }),
+    ),
+  );
+  orca.panels.handle(
+    "branch.lost",
+    answer("branch.lost", parseLost, ({ repo }, input, signal) => readLostCommits(repo, input, signal)),
+  );
+  orca.panels.handle(
+    "tag.create",
+    answer("tag.create", parseNewTag, async ({ repo }, { deadline, ...tag }, signal) => {
+      await createTag(repo, tag, { deadline, signal });
+      return null;
+    }),
+  );
+  orca.panels.handle(
+    "ref.delete",
+    answer("ref.delete", parseDelete, ({ repo }, { deadline, ...refs }, signal) =>
+      deleteRef(repo, refs, { deadline, signal }, (run) => settle("ref.delete, local", signal, run)),
+    ),
+  );
 }
 
 function parseWorkspace(input: unknown): WorkspaceInput {
@@ -115,16 +163,85 @@ function parseSearch(input: unknown): SearchInput {
 }
 
 function parseCommit(input: unknown): WorkspaceInput & { hash: string } {
-  const hash = field(input, "hash");
-  if (!isHash(hash)) throw invalid("hash");
-  return { ...parseWorkspace(input), hash };
+  return { ...parseWorkspace(input), hash: parseHash(input, "hash") };
+}
+
+function parseHash(input: unknown, name: string): string {
+  const hash = field(input, name);
+  if (!isHash(hash)) throw invalid(name);
+  return hash;
 }
 
 /** `deadline` counts from here, because finding the workspace takes a part of the time that Orca gives a request. */
-function parseRemote(input: unknown): WorkspaceInput & { remote: string; deadline: number } {
+type Timed = WorkspaceInput & { deadline: number };
+
+function parseTimed(input: unknown): Timed {
+  return { ...parseWorkspace(input), deadline: requestDeadline() };
+}
+
+function parseRemote(input: unknown): Timed & { remote: string } {
+  return { ...parseTimed(input), remote: parseText(input, "remote") };
+}
+
+function parseRemoteTag(input: unknown): Timed & { remote: string; name: string } {
+  return { ...parseRemote(input), name: parseText(input, "name") };
+}
+
+function parseNewRef(input: unknown): Timed & { name: string; commit: string } {
+  return { ...parseTimed(input), name: parseText(input, "name"), commit: parseHash(input, "commit") };
+}
+
+function parseNewTag(input: unknown): Timed & { name: string; commit: string; message: string } {
+  const message = field(input, "message");
+  if (typeof message !== "string") throw invalid("message");
+  return { ...parseNewRef(input), message };
+}
+
+function parseRename(input: unknown): Timed & { name: string; newName: string } {
+  return { ...parseTimed(input), name: parseText(input, "name"), newName: parseText(input, "newName") };
+}
+
+function parseLost(input: unknown): LostInput {
+  const local = field(input, "local");
+  const remoteBranch = field(input, "remoteBranch");
+  if (local === null && remoteBranch === null) throw invalid("local and remoteBranch");
+  return {
+    ...parseWorkspace(input),
+    local: local === null ? null : parseRefAt(local),
+    remoteBranch: remoteBranch === null ? null : parseRemoteBranch(remoteBranch),
+  };
+}
+
+function parseRemoteBranch(value: unknown): RemoteBranch {
+  return {
+    remote: parseText(value, "remote"),
+    branch: parseText(value, "branch"),
+    commit: parseHash(value, "commit"),
+  };
+}
+
+function parseDelete(input: unknown): Timed & DeleteInput {
+  const kind = field(input, "kind");
+  if (kind !== "branch" && kind !== "tag") throw invalid("kind");
+  const local = field(input, "local");
   const remote = field(input, "remote");
-  if (typeof remote !== "string" || remote === "") throw invalid("remote");
-  return { ...parseWorkspace(input), remote, deadline: remoteDeadline() };
+  if (local === null && remote === null) throw invalid("local and remote");
+  return {
+    ...parseTimed(input),
+    kind,
+    local: local === null ? null : parseRefAt(local),
+    remote: remote === null ? null : { ...parseRefAt(remote), remote: parseText(remote, "remote") },
+  };
+}
+
+function parseRefAt(value: unknown): RefAt {
+  return { name: parseText(value, "name"), objectId: parseHash(value, "objectId") };
+}
+
+function parseText(input: unknown, name: string): string {
+  const text = field(input, name);
+  if (typeof text !== "string" || text === "") throw invalid(name);
+  return text;
 }
 
 /** A full SHA-1 or SHA-256 hash. */

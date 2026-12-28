@@ -2,6 +2,7 @@ import type { RemoteTags } from "../../protocol";
 import { AppFailure } from "../errors";
 import type { RunResult } from "../exec/runner";
 import { fitting, RESPONSE_BUDGET } from "./budget";
+import { REQUEST_TIMEOUT_MS } from "./change";
 import { readGit, runRemoteGit, type Repo } from "./repo";
 import { withWriteLock } from "./writeLock";
 
@@ -12,15 +13,10 @@ export async function listRemotes(repo: Repo, signal?: AbortSignal): Promise<str
   return [...new Set(names)];
 }
 
-const REMOTE_TIMEOUT_MS = 110_000;
-
-/** When one request to a remote has to be over, on the clock of `performance.now()`. */
-export const remoteDeadline = () => performance.now() + REMOTE_TIMEOUT_MS;
-
 const timeLeft = (deadline: number) => Math.max(1_000, deadline - performance.now());
 
 export async function fetchRemote(repo: Repo, remote: string, deadline: number, signal?: AbortSignal): Promise<void> {
-  await withWriteLock(repo.key, { signal, timeoutMs: REMOTE_TIMEOUT_MS }, async () => {
+  await withWriteLock(repo.key, { signal, timeoutMs: REQUEST_TIMEOUT_MS }, async () => {
     for (const argv of await fetchCommands(repo, remote, signal)) {
       // Without `signal`: a fetch that has started runs to its end.
       await runRemoteGit(repo, argv, { timeoutMs: timeLeft(deadline) }, isOnlyTagClash);
@@ -35,25 +31,44 @@ export async function readRemoteTags(
   deadline: number,
   signal?: AbortSignal,
 ): Promise<RemoteTags> {
-  const output = await runRemoteGit(repo, ["ls-remote", "--tags", "--refs", "--", remote], {
-    timeoutMs: timeLeft(deadline),
-    signal,
-  });
-  const tags = output
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => {
-      const [objectId, ref] = line.split("\t");
-      return { name: ref.slice("refs/tags/".length), objectId };
-    });
+  const refs = await readRemoteRefs(repo, remote, null, { deadline, signal });
+  const tags = refs.map(({ ref, objectId }) => ({ name: ref.slice("refs/tags/".length), objectId }));
   const kept = tags.slice(0, fitting(tags, RESPONSE_BUDGET));
   return { tags: kept, truncated: kept.length < tags.length };
 }
 
+/** Asks a remote, given by its name or address, where these refs are, by their full names, or all of its tags. Leaves out those it lacks. */
+export async function readRemoteRefs(
+  repo: Repo,
+  remote: string,
+  refs: string[] | null,
+  { deadline, signal }: { deadline: number; signal?: AbortSignal },
+): Promise<{ ref: string; objectId: string }[]> {
+  const output = await runRemoteGit(
+    repo,
+    ["ls-remote", ...(refs ? [] : ["--tags"]), "--refs", "--", remote, ...(refs ?? [])],
+    { timeoutMs: timeLeft(deadline), signal },
+  );
+  return (
+    output
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        const [objectId, ref] = line.split("\t");
+        return { ref, objectId };
+      })
+      // Git also finds longer names that end with the one asked for.
+      .filter(({ ref }) => refs === null || refs.includes(ref))
+  );
+}
+
+export async function requireRemote(repo: Repo, remote: string, signal?: AbortSignal): Promise<void> {
+  if ((await listRemotes(repo, signal)).includes(remote)) return;
+  throw new AppFailure({ code: "git_failed", message: "This remote does not exist anymore." }, "unknown remote");
+}
+
 async function fetchCommands(repo: Repo, remote: string, signal?: AbortSignal): Promise<string[][]> {
-  if (!(await listRemotes(repo, signal)).includes(remote)) {
-    throw new AppFailure({ code: "git_failed", message: "This remote does not exist anymore." }, "unknown remote");
-  }
+  await requireRemote(repo, remote, signal);
   const output = await readGit(
     repo,
     ["config", "-z", "--get-all", `remote.${remote}.fetch`],

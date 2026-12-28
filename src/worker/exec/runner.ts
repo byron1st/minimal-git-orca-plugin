@@ -30,5 +30,6 @@ export function timeoutFailure(argv: string[], timeoutMs: number): AppFailure {
   return new AppFailure(
     { code: "timeout", message: `Git did not finish within ${Math.ceil(timeoutMs / 1000)} seconds.` },
     `git ${commandName(argv)} timed out after ${timeoutMs} ms`,
+    true,
   );
 }

@@ -18,6 +18,8 @@ export type AppError = {
   command?: string;
   /** The version that is too old; only for `git_missing`. */
   gitVersion?: string;
+  /** Nobody knows whether the change was made, or still will be: the time was up, or the connection broke. */
+  unsettled?: true;
 };
 
 export type ErrorCode =
@@ -201,6 +203,41 @@ export type RemoteTags = {
   truncated: boolean;
 };
 
+/** A branch or a tag, and where it was when the user looked at it. */
+export type RefAt = { name: string; objectId: string };
+
+/** Deletes nothing that is no longer at its `objectId`. At least one of `local` and `remote` is there. */
+export type DeleteInput = WorkspaceInput & {
+  kind: "branch" | "tag";
+  local: RefAt | null;
+  /** The name can differ from the local one. */
+  remote: (RefAt & { remote: string }) | null;
+};
+
+/** The change was made. `warning` tells what Git left as it was, such as the settings of the branch. */
+export type Done = { warning?: AppError };
+
+export type Deletion =
+  | ({ kind: "deleted" } & Done)
+  /** The remote has no such ref, and nothing was deleted here either. */
+  | { kind: "notOnRemote" }
+  /** The remote has deleted it, but here that failed. */
+  | { kind: "keptHere"; error: AppError };
+
+/** The most commits in `LostCommits`. */
+export const MAX_LOST_COMMITS = 100;
+
+/** The branches that would go. At least one of the two is there. */
+export type LostInput = WorkspaceInput & { local: RefAt | null; remoteBranch: RemoteBranch | null };
+
+/** The commits that no branch, remote branch or tag reaches once these branches are deleted. */
+export type LostCommits = {
+  /** Newest first. */
+  commits: Pick<Commit, "hash" | "subject" | "author">[];
+  /** Of all, not only those in `commits`. */
+  total: number;
+};
+
 /** What came of the second half of `remote.fetch`, when the fetch itself has worked. */
 export type FetchedRemote = { remoteTags: Result<RemoteTags> };
 
@@ -213,7 +250,18 @@ declare module "orca" {
     "graph.page": { input: WorkspaceInput & { skip: number; limit: number }; output: Result<GraphPage> };
     "graph.search": { input: SearchInput; output: Result<SearchPart> };
     "commit.details": { input: WorkspaceInput & { hash: string }; output: Result<CommitDetails> };
-    /** Fetches from one remote, then reads its tags. The only request that contacts a remote. */
+    /** Fetches from one remote, then reads its tags. */
     "remote.fetch": { input: WorkspaceInput & { remote: string }; output: Result<FetchedRemote> };
+    /** Asks a remote for one tag. */
+    "remote.tag": {
+      input: WorkspaceInput & { remote: string; name: string };
+      output: Result<{ objectId: string | null }>;
+    };
+    "branch.create": { input: WorkspaceInput & { name: string; commit: string }; output: Result<null> };
+    "branch.rename": { input: WorkspaceInput & { name: string; newName: string }; output: Result<Done> };
+    "branch.lost": { input: LostInput; output: Result<LostCommits> };
+    /** With a blank `message` the tag is lightweight, otherwise annotated. */
+    "tag.create": { input: WorkspaceInput & { name: string; commit: string; message: string }; output: Result<null> };
+    "ref.delete": { input: DeleteInput; output: Result<Deletion> };
   }
 }

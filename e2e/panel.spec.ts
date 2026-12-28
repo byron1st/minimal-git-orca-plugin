@@ -165,3 +165,174 @@ test("an unreachable host shows a command to copy and a button to try again", as
   // The new screen, not the one before.
   await expect(page.getByText("Copied")).toBeHidden();
 });
+
+const menuItem = (page: Page, name: string) => page.getByRole("menuitem", { name, exact: true });
+const row = (page: Page, text: string) => rows(page).filter({ hasText: text });
+/** With separate steps for the mouse button, because on macOS the menu opens while it is down. */
+async function rightClick(page: Page, title: string) {
+  await page.getByTitle(title, { exact: true }).hover();
+  await page.mouse.down({ button: "right" });
+  await page.mouse.up({ button: "right" });
+}
+
+test("the keyboard alone creates a branch and gets back to its row", async ({ page }) => {
+  await page.goto("/");
+  const target = row(page, "Page orders by cursor").getByRole("button");
+  await target.focus();
+  await page.keyboard.press("Shift+F10");
+  await expect(menuItem(page, "Create branch…")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(target).toBeFocused();
+
+  await page.keyboard.press("Shift+F10");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("dialog", { name: "Create branch" })).toBeVisible();
+  await expect(page.getByLabel("Name")).toBeFocused();
+  await page.keyboard.type("develop");
+  await expect(page.getByText("A branch named develop already exists.")).toBeVisible();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.keyboard.type("-2");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await expect(target).toBeFocused();
+  await expect(row(page, "Page orders by cursor")).toContainText("develop-2");
+});
+
+test("the menus open in the window, and close on a click outside", async ({ page }) => {
+  await page.setViewportSize({ width: 280, height: 560 });
+  await page.goto("/");
+  for (const title of ["Checked out here: feature/webhook-retry", "Local branch: hotfix/mask-tokens"]) {
+    await rightClick(page, title);
+    const box = (await page.getByRole("menu").boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(8);
+    expect(box.x + box.width).toBeLessThanOrEqual(272);
+    expect(box.y + box.height).toBeLessThanOrEqual(552);
+    await page.getByRole("heading", { name: "orders-api" }).click();
+    await expect(page.getByRole("menu")).toBeHidden();
+  }
+});
+
+/** A dialog ignores clicks that come sooner than a person can have read it. */
+async function confirm(page: Page, name: string) {
+  await expect(button(page, name)).toBeVisible();
+  await page.waitForTimeout(600);
+  await button(page, name).click();
+}
+
+test("a double click does not confirm what the dialog says only after the first click", async ({ page }) => {
+  await page.goto("/");
+  const label = page.getByTitle(/^Tag.*: v2\.3\.0$/);
+  await label.click({ button: "right" });
+  await menuItem(page, "Delete…").click();
+  await page.getByRole("radio", { name: /^Both/ }).check();
+  await page.waitForTimeout(600);
+  await button(page, "Delete tag").dblclick({ delay: 40 });
+  await expect(page.getByRole("alert")).toContainText("not the same as here");
+  // Neither does another one in the same place right after that.
+  await button(page, "Delete tag").click();
+  await page.waitForTimeout(300);
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(label).toBeVisible();
+  await confirm(page, "Delete tag");
+  await expect(label).toBeHidden();
+});
+
+test("holding Enter on Delete… stops at the confirmation", async ({ page }) => {
+  await page.goto("/");
+  await rightClick(page, "Local branch: hotfix/mask-tokens");
+  await menuItem(page, "Delete…").click();
+  await button(page, "Delete…").focus();
+  // Playwright marks every further `down` as a repeat.
+  for (let index = 0; index < 5; index++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  const dialog = page.getByRole("dialog", { name: "1 commit is only on this branch" });
+  await expect(dialog).toBeVisible();
+  await expect(row(page, "Mask tokens in request logs")).toBeVisible();
+});
+
+test("commits that only the remote branch has are listed before it goes", async ({ page }) => {
+  await page.goto("/");
+  await rightClick(page, "Local branch: develop");
+  await menuItem(page, "Delete…").click();
+  await confirm(page, "Delete…");
+  await expect(page.getByText("Deleted develop")).toBeVisible();
+  await rightClick(page, "Remote branch: origin/develop");
+  await menuItem(page, "Delete from origin…").click();
+  await confirm(page, "Delete from origin");
+  await expect(page.getByRole("dialog")).toContainText("Only on origin/develop");
+  await confirm(page, "Delete from origin");
+  await expect(page.getByTitle("Remote branch: origin/develop")).toBeHidden();
+});
+
+test("deleting a branch shows the commits that only it has", async ({ page }) => {
+  await page.goto("/");
+  await rightClick(page, "Local branch: hotfix/mask-tokens");
+  await menuItem(page, "Delete…").click();
+  await confirm(page, "Delete…");
+  const dialog = page.getByRole("dialog", { name: "1 commit is only on this branch" });
+  await expect(dialog).toContainText("Mask tokens in request logs");
+  await expect(button(page, "Cancel")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await expect(row(page, "Mask tokens in request logs")).toBeVisible();
+
+  await rightClick(page, "Local branch: hotfix/mask-tokens");
+  await menuItem(page, "Delete…").click();
+  await confirm(page, "Delete…");
+  await confirm(page, "Delete branch and commit");
+  await expect(page.getByText("Deleted hotfix/mask-tokens")).toBeVisible();
+  await expect(row(page, "Mask tokens in request logs")).toBeHidden();
+});
+
+test("a remote branch that changed in the meantime is reviewed again before it is deleted", async ({ page }) => {
+  await page.goto("/?scenario=lease-stale");
+  await rightClick(page, "Remote branch: origin/feature/webhook-retry");
+  await menuItem(page, "Delete from origin…").click();
+  await confirm(page, "Delete from origin");
+  await expect(page.getByRole("dialog", { name: "origin changed while you were reviewing" })).toBeVisible();
+  await confirm(page, "Review again");
+  await expect(page.getByRole("dialog", { name: "Delete this branch from origin?" })).toBeVisible();
+  await confirm(page, "Delete from origin");
+  await expect(page.getByText("Deleted feature/webhook-retry from origin")).toBeVisible();
+  await expect(page.getByTitle("Remote branch: origin/feature/webhook-retry")).toBeHidden();
+});
+
+test("the details make a tag, and delete it from the menu of its label", async ({ page }) => {
+  await page.goto("/");
+  await row(page, "Page orders by cursor").click();
+  await button(page, "Tag…").click();
+  await page.getByLabel("Name").fill("v3");
+  await page.getByLabel("Message (optional)").fill("Third");
+  await button(page, "Create").click();
+  const details = page.getByRole("region", { name: "Commit details" });
+  await expect(details).toContainText("v3");
+  await button(page, "More actions for v3").click();
+  await menuItem(page, "Delete…").click();
+  await confirm(page, "Delete tag");
+  await expect(details).not.toContainText("v3");
+});
+
+test("a branch is renamed, and then deleted from the remote and here", async ({ page }) => {
+  await page.goto("/");
+  await rightClick(page, "Local branch: develop");
+  await menuItem(page, "Rename…").click();
+  await expect(page.getByRole("dialog", { name: "Rename develop" })).toContainText("origin/develop keeps its name");
+  await page.getByLabel("New name").fill("trunk");
+  await page.keyboard.press("Enter");
+  await expect(page.getByText("Renamed develop to trunk")).toBeVisible();
+  await expect(page.getByTitle("Remote branch: origin/develop")).toBeVisible();
+
+  await rightClick(page, "Local branch: trunk");
+  await menuItem(page, "Rename…").click();
+  await page.getByLabel("New name").fill("develop");
+  await button(page, "Rename").click();
+  await rightClick(page, "Local branch: develop");
+  await menuItem(page, "Delete…").click();
+  await page.getByRole("radio", { name: /^Both/ }).check();
+  await confirm(page, "Delete…");
+  await confirm(page, "Delete from origin and here");
+  await expect(page.getByText("Deleted develop here and from origin")).toBeVisible();
+  await expect(page.getByTitle("Local branch: develop")).toBeHidden();
+  await expect(page.getByTitle("Remote branch: origin/develop")).toBeHidden();
+});

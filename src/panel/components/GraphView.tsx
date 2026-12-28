@@ -1,10 +1,20 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type RefObject,
+} from "react";
 import { MAX_PAGE_COMMITS, type RepoState, type SearchPart } from "../../protocol";
 import type { Label } from "../state/labels";
 import type { Graph } from "../state/repository";
 import CommitRow from "./CommitRow";
 import { gutterWidth, ROW_HEIGHT } from "./geometry";
 import GraphLines from "./GraphLines";
+import type { Point } from "./Menu";
 
 /** Rows drawn above and below the visible ones. */
 const OVERSCAN_ROWS = 10;
@@ -17,6 +27,8 @@ type Props = {
   state: RepoState;
   labels: Map<string, Label[]>;
   selected: string | null;
+  /** The commit that a menu or a dialog is about. */
+  marked: string | null;
   /** Marked in the subjects. */
   query: string;
   /** The rows that stay clear while the others fade; null when nothing is searched. */
@@ -29,11 +41,13 @@ type Props = {
   scroller: RefObject<HTMLElement | null>;
   onLoadMore(limit?: number): void;
   onSelect(hash: string): void;
+  /** Opens the menu of a commit, or of one of its labels. */
+  onMenu(at: Point, hash: string, label: Label | null): void;
 };
 
 export default function GraphView(props: Props) {
-  const { graph, state, labels, selected, query, matches, target, targetHash, paused } = props;
-  const { scroller, onLoadMore, onSelect } = props;
+  const { graph, state, labels, selected, marked, query, matches, target, targetHash, paused } = props;
+  const { scroller, onLoadMore, onSelect, onMenu } = props;
   /** The last `target` that was scrolled to. */
   const reached = useRef<object>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -84,6 +98,20 @@ export default function GraphView(props: Props) {
   const gutter = gutterWidth(layout.laneEnds.length);
   const head = state.head.kind === "unborn" ? null : state.head.commit;
 
+  function openMenu(event: MouseEvent, hash: string, label: Label | null): void {
+    event.preventDefault();
+    // The label is inside the row, which has a menu too.
+    event.stopPropagation();
+    onMenu({ x: event.clientX, y: event.clientY }, hash, label);
+  }
+
+  function onRowKeyDown(event: KeyboardEvent, hash: string): void {
+    if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
+    event.preventDefault();
+    const { left, bottom } = event.currentTarget.getBoundingClientRect();
+    onMenu({ x: left + gutter, y: bottom }, hash, null);
+  }
+
   const items = [];
   for (let row = start; row < end; row++) {
     const commit = commits[row - firstCommitRow];
@@ -92,7 +120,7 @@ export default function GraphView(props: Props) {
     items.push(
       <li
         key={commit?.hash ?? "uncommitted"}
-        className={`row${isSelected ? " row-selected" : ""}${isFaded ? " row-faded" : ""}`}
+        className={`row${isSelected || (commit && commit.hash === marked) ? " row-selected" : ""}${isFaded ? " row-faded" : ""}`}
         aria-posinset={row + 1}
         aria-setsize={done ? rows : -1}
       >
@@ -102,7 +130,10 @@ export default function GraphView(props: Props) {
             className="row-content"
             style={{ paddingLeft: gutter }}
             aria-current={isSelected || undefined}
+            aria-keyshortcuts="Shift+F10"
             onClick={() => onSelect(commit.hash)}
+            onContextMenu={(event) => openMenu(event, commit.hash, null)}
+            onKeyDown={(event) => onRowKeyDown(event, commit.hash)}
           >
             <CommitRow
               commit={commit}
@@ -111,6 +142,7 @@ export default function GraphView(props: Props) {
               current={commit.hash === head}
               width={size.width - gutter - ROW_PADDING_RIGHT}
               now={now}
+              onLabelMenu={(event, label) => openMenu(event, commit.hash, label)}
             />
           </button>
         ) : (

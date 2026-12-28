@@ -3,11 +3,15 @@ import type { AppError, ErrorCode } from "../protocol";
 
 const MAX_DETAIL_BYTES = 64 * 1024;
 
-/** An expected failure on its way to the panel. `message` is for the log: which command failed and how. */
+/**
+ * An expected failure on its way to the panel. `message` is for the log: which command failed and how. `interrupted`
+ * tells that Git was started and nobody saw it end, so it can have done its work, or still do it.
+ */
 export class AppFailure extends Error {
   constructor(
     readonly error: AppError,
     context: string,
+    readonly interrupted = false,
   ) {
     super(context);
   }
@@ -42,7 +46,7 @@ const GIT_FAILURES: { pattern: RegExp; code: ErrorCode; message: string }[] = [
     message: "This workspace is not in a Git repository.",
   },
   {
-    pattern: /\.lock': File exists/,
+    pattern: /\.lock': File exists|could not lock config file/,
     code: "repo_locked",
     message: "Another Git process is using this repository.",
   },
@@ -56,6 +60,16 @@ const GIT_FAILURES: { pattern: RegExp; code: ErrorCode; message: string }[] = [
       /Could not resolve host|Failed to connect|Connection (refused|timed out)|Operation timed out|Network is unreachable|No route to host/,
     code: "git_failed",
     message: "The remote could not be reached.",
+  },
+  {
+    pattern: /unable to sign the tag|failed to sign/,
+    code: "git_failed",
+    message: "Git could not sign the tag, so there is no new tag.",
+  },
+  {
+    pattern: /Please tell me who you are|empty ident name|auto-detect email/,
+    code: "git_failed",
+    message: "Git needs a user name and an email for this repository.",
   },
 ];
 

@@ -5,6 +5,7 @@ import { useCommit } from "../state/commit";
 import type { Label, TagStatus } from "../state/labels";
 import CopyText from "./CopyText";
 import Icon from "./Icon";
+import type { Point } from "./Menu";
 import RefLabel, { kindOf } from "./RefLabel";
 import { dateTime } from "./time";
 
@@ -18,10 +19,15 @@ type Props = {
   /** The remote that tags are compared with. */
   remote: string | null;
   onSelect(hash: string): void;
+  onCreate(kind: "createBranch" | "createTag"): void;
+  /** Whether the label stands for a branch or a tag, and not for a detached HEAD. */
+  hasMenu(label: Label): boolean;
+  onMenu(at: Point, label: Label): void;
   onClose(): void;
 };
 
-export default function CommitDetail({ host, workspaceId, hash, commit, labels, remote, onSelect, onClose }: Props) {
+export default function CommitDetail(props: Props) {
+  const { host, workspaceId, hash, commit, labels, remote, onSelect, onCreate, hasMenu, onMenu, onClose } = props;
   const { result, retry } = useCommit(host, workspaceId, hash);
   const section = useRef<HTMLElement>(null);
   const details = result?.ok ? result.value : null;
@@ -36,12 +42,36 @@ export default function CommitDetail({ host, workspaceId, hash, commit, labels, 
       </div>
       <div key={hash} className="detail-body">
         {details?.body && <p className="detail-message">{details.body}</p>}
+        <div className="detail-actions">
+          <button type="button" className="button button-outline" onClick={() => onCreate("createBranch")}>
+            <Icon name="branch" size={14} />
+            Branch…
+          </button>
+          <button type="button" className="button button-outline" onClick={() => onCreate("createTag")}>
+            <Icon name="tag" size={14} />
+            Tag…
+          </button>
+        </div>
         {labels.length > 0 && (
           <ul className="detail-refs">
             {labels.map((label, index) => (
               <li key={index}>
                 <RefLabel label={label.status ? { ...label, note: undefined } : label} />
                 <span className="ellipsis">{describeRef(label, remote)}</span>
+                {hasMenu(label) && (
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label={`More actions for ${label.name}`}
+                    aria-haspopup="menu"
+                    onClick={({ currentTarget }) => {
+                      const { right, bottom } = currentTarget.getBoundingClientRect();
+                      onMenu({ x: right, y: bottom }, label);
+                    }}
+                  >
+                    <Icon name="more" />
+                  </button>
+                )}
               </li>
             ))}
           </ul>

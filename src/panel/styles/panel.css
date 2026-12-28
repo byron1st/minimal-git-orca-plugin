@@ -315,6 +315,303 @@ mark {
   background: color-mix(in srgb, var(--mg-warning) 30%, transparent);
 }
 
+/* Menus */
+
+.menu {
+  position: fixed;
+  z-index: 1;
+  min-width: 220px;
+  max-width: min(268px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  padding: 4px;
+  overflow-y: auto;
+  border-radius: var(--orca-radius);
+  background: var(--orca-popover);
+  box-shadow:
+    0 0 0 1px var(--orca-border),
+    var(--mg-shadow);
+}
+
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 32px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--mg-control-radius);
+  text-align: left;
+  overflow-wrap: anywhere;
+  background: transparent;
+}
+
+.menu-item .icon {
+  color: var(--orca-muted-foreground);
+}
+
+.menu-item-danger,
+.menu-item-danger .icon {
+  color: var(--orca-destructive);
+}
+
+.menu-item-separated {
+  position: relative;
+  margin-top: 13px;
+}
+
+.menu-item-separated::before {
+  position: absolute;
+  top: -7px;
+  right: 4px;
+  left: 4px;
+  height: 1px;
+  background: var(--orca-border);
+  content: "";
+}
+
+.menu-item:hover,
+.menu-item:focus-visible {
+  background: var(--orca-muted);
+  box-shadow: none;
+}
+
+/* Dialogs */
+
+.dialog {
+  width: calc(100% - 32px);
+  max-width: 440px;
+  max-height: calc(100% - 32px);
+  padding: 20px;
+  border: 1px solid var(--orca-border);
+  border-radius: calc(var(--orca-radius) + 6px);
+  color: var(--orca-foreground);
+  background: var(--orca-popover);
+  box-shadow: var(--mg-shadow);
+}
+
+.dialog::backdrop {
+  background: var(--mg-scrim);
+}
+
+.dialog > * {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dialog h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 24px;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.dialog p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.dialog .dialog-note {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+}
+
+.dialog .dialog-warning {
+  color: var(--mg-warning-ink);
+}
+
+.dialog-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+/* Only there to see their clicks first. */
+.dialog-actions {
+  display: contents;
+}
+
+.dialog-buttons .button {
+  height: 32px;
+  padding: 0 14px;
+}
+
+.dialog-buttons .button-primary,
+.dialog-buttons .button-danger {
+  padding: 0 16px;
+}
+
+.button-danger {
+  border: 0;
+  font-weight: 600;
+  color: var(--orca-background);
+  background: var(--orca-destructive);
+}
+
+.button-danger:focus-visible {
+  box-shadow:
+    0 0 0 2px var(--orca-background),
+    0 0 0 4px var(--orca-ring);
+}
+
+.dialog-buttons .button[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field label,
+.scope legend {
+  font-weight: 500;
+}
+
+.field input,
+.field textarea {
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--orca-input);
+  border-radius: var(--mg-control-radius);
+  font: inherit;
+  color: inherit;
+  background: var(--orca-background);
+}
+
+.field textarea {
+  height: auto;
+  padding: 6px 8px;
+  resize: none;
+}
+
+.field input[aria-invalid="true"] {
+  border-color: var(--orca-destructive);
+}
+
+.field-note {
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+  color: var(--orca-muted-foreground);
+}
+
+.field-note:empty {
+  display: none;
+}
+
+.field-error {
+  color: var(--orca-destructive);
+}
+
+.scope {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  margin: 0 -8px;
+  padding: 0;
+  border: 0;
+}
+
+.scope legend {
+  padding: 0 8px 4px;
+}
+
+.scope .option {
+  padding: 6px 8px;
+  overflow-wrap: anywhere;
+}
+
+.scope .option:has(:disabled) {
+  color: var(--orca-muted-foreground);
+  cursor: default;
+}
+
+.option-note {
+  display: block;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+}
+
+.commit-chip {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--mg-control-radius);
+  background: var(--orca-muted);
+}
+
+.commit-chip .mono,
+.commit-list .mono {
+  flex: none;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.commit-list {
+  overflow: hidden;
+  border: 1px solid var(--orca-border);
+  border-radius: var(--orca-radius);
+}
+
+.commit-list h3 {
+  margin: 0;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  background: var(--orca-muted);
+}
+
+.commit-list ul {
+  max-height: 160px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.commit-list ul:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--orca-ring);
+}
+
+.commit-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--orca-border);
+}
+
+.commit-list-subject {
+  flex: 1;
+}
+
+.commit-list .muted {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.commit-list span.muted {
+  max-width: 35%;
+}
+
 /* View options */
 
 .popover {
@@ -611,6 +908,12 @@ button.row-content:hover {
   color: var(--orca-muted-foreground);
 }
 
+.detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .detail-refs {
   margin: 0;
   padding: 2px 0;
@@ -732,7 +1035,8 @@ button.row-content:hover {
   margin: 0 0 8px;
 }
 
-.detail-body .button-outline {
+.detail-error + .button-outline,
+.detail-error + .git-output + .button-outline {
   margin-top: 8px;
 }
 
@@ -768,6 +1072,17 @@ button.row-content:hover {
   background: color-mix(in srgb, var(--orca-destructive) 10%, var(--orca-background));
 }
 
+.toast-warning {
+  color: var(--orca-foreground);
+  background: var(--orca-background);
+  border: 1px solid var(--orca-border);
+}
+
+.toast-warning > .icon {
+  color: var(--mg-warning);
+}
+
+.toast-warning .toast-title,
 .toast-failed .toast-title {
   font-weight: 600;
 }

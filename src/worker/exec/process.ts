@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { constants } from "node:os";
 import { hostError } from "../errors";
 
 export type ProcessOptions = {
@@ -69,7 +70,8 @@ export function runProcess(command: string, args: string[], options: ProcessOpti
         settle(() =>
           resolve({
             kind: "exited",
-            exitCode: exitCode ?? 128,
+            // As a shell reports it, which is how it comes back from an SSH host.
+            exitCode: exitCode ?? 128 + (killedBy ? constants.signals[killedBy] : 0),
             stdout: Buffer.concat(stdout),
             stderr: Buffer.concat(stderr).toString() || (killedBy ? `${command} was stopped by ${killedBy}` : ""),
           }),

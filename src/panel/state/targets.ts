@@ -1,0 +1,112 @@
+import type { RemoteBranch, RepoState, Tag, Upstream } from "../../protocol";
+import { defaultRemote, type Label } from "./labels";
+
+/** The branch or tag of a label, as it was when its menu was opened. */
+export type RefTarget =
+  | { kind: "branch"; name: string; commit: string }
+  | ({ kind: "remoteBranch" } & RemoteBranch)
+  | ({ kind: "tag" } & Pick<Tag, "name" | "objectId">);
+
+/** What a dialog is about to do. */
+export type Action =
+  | { kind: "createBranch" | "createTag"; commit: string }
+  | { kind: "rename"; name: string }
+  | { kind: "delete"; target: RefTarget };
+
+/** null for the label of a detached HEAD, which stands for no ref. */
+export function targetOf(label: Label, commit: string, state: RepoState): RefTarget | null {
+  const { kind, name } = label;
+  switch (kind) {
+    case "tag": {
+      const tag = state.tags.find((each) => each.name === name);
+      return tag ? { kind: "tag", name, objectId: tag.objectId } : null;
+    }
+    case "remote": {
+      const found = state.remoteBranches.find(({ remote, branch }) => `${remote}/${branch}` === name);
+      return found ? { kind: "remoteBranch", ...found } : null;
+    }
+    case "current":
+      return state.head.kind === "branch" ? { kind: "branch", name, commit } : null;
+    case "worktree":
+    case "missingWorktree":
+      // Without a branch, the name is that of the folder.
+      return state.worktrees.some((worktree) => worktree.branch === name) ? { kind: "branch", name, commit } : null;
+    case "branch":
+      return { kind: "branch", name, commit };
+    default: {
+      const _exhaustive: never = kind;
+      return _exhaustive;
+    }
+  }
+}
+
+export function nameOf(target: RefTarget): string {
+  return target.kind === "remoteBranch" ? `${target.remote}/${target.branch}` : target.name;
+}
+
+/** The same branch or tag as it is in `state`; null when that has none. */
+export function findAgain(target: RefTarget, state: RepoState): RefTarget | null {
+  switch (target.kind) {
+    case "branch": {
+      const found = state.branches.find(({ name }) => name === target.name);
+      return found ? { ...target, commit: found.commit } : null;
+    }
+    case "remoteBranch": {
+      const found = state.remoteBranches.find(
+        ({ remote, branch }) => remote === target.remote && branch === target.branch,
+      );
+      return found ? { ...target, commit: found.commit } : null;
+    }
+    case "tag": {
+      const found = state.tags.find(({ name }) => name === target.name);
+      return found ? { ...target, objectId: found.objectId } : null;
+    }
+    default: {
+      const _exhaustive: never = target;
+      return _exhaustive;
+    }
+  }
+}
+
+/** Whether the list that `target` would be in is not complete. */
+export function isListCut({ kind }: RefTarget, state: RepoState): boolean {
+  const cut = {
+    branch: state.branchesTruncated,
+    remoteBranch: state.remoteBranchesTruncated,
+    tag: state.tagsTruncated,
+  };
+  return cut[kind];
+}
+
+/** The remote that takes part in deleting `target`, or can; null when there is none. */
+export function remoteOf(target: RefTarget, state: RepoState): string | null {
+  switch (target.kind) {
+    case "branch":
+      return remoteBranchOf(state, target.name)?.remote ?? null;
+    case "remoteBranch":
+      return target.remote;
+    case "tag":
+      return defaultRemote(state);
+    default: {
+      const _exhaustive: never = target;
+      return _exhaustive;
+    }
+  }
+}
+
+/** The upstream of a local branch if that is on a remote and still there. */
+export function liveUpstream({ branches }: RepoState, name: string): Upstream | null {
+  const upstream = branches.find((branch) => branch.name === name)?.upstream;
+  // `.` is this repository: the upstream is another local branch.
+  return upstream && !upstream.gone && upstream.remote !== "." ? upstream : null;
+}
+
+/**
+ * The remote branch with the name of a local one, on the remote of its upstream, or on the default remote when it has
+ * no upstream. Never an upstream with another name: others use that for something else.
+ */
+export function remoteBranchOf(state: RepoState, name: string): RemoteBranch | null {
+  const upstream = state.branches.find((branch) => branch.name === name)?.upstream;
+  const remote = upstream && upstream.remote !== "." ? upstream.remote : defaultRemote(state);
+  return state.remoteBranches.find((each) => each.remote === remote && each.branch === name) ?? null;
+}

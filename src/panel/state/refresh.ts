@@ -3,10 +3,10 @@ import type { AppError, RemoteTags, RepoInfo } from "../../protocol";
 import type { PanelHost } from "../host/types";
 import { ask } from "./ask";
 
-/** `detail` is what Git printed. */
-export type ToastMessage = { kind: "done" | "failed"; title: string; text?: string; detail?: string };
+/** `warning`: it is done, but not all of it. `detail` is what Git printed. */
+export type ToastMessage = { kind: "done" | "warning" | "failed"; title: string; text?: string; detail?: string };
 
-/** What refreshing one repository has brought so far. Lives only as long as the panel. */
+/** What refreshing one repository has brought so far, and the last message about it. Lives only as long as the panel. */
 export type RefreshState = {
   running: boolean;
   /** By remote. A failed refresh keeps the tags of the one before. */
@@ -21,6 +21,10 @@ export type Refresh = {
   stateOf(repoKey: string): RefreshState;
   /** Fetches the remotes one after the other. Goes on when the focus moves to another workspace. */
   start(target: { workspaceId: string; repo: RepoInfo; remotes: string[] }): void;
+  /** Notes what another request has found out about the tags of a remote. `known` is what was known before. */
+  updateTags(repoKey: string, remote: string, change: (known?: RemoteTags) => RemoteTags): void;
+  /** Shows a message of another action in the place of the last one. */
+  say(repoKey: string, toast: ToastMessage): void;
   dismiss(repoKey: string): void;
 };
 
@@ -36,6 +40,17 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
     });
   }
 
+  function say(repoKey: string, toast: ToastMessage): void {
+    update(repoKey, () => ({ toast }));
+    if (toast.kind === "done") {
+      setTimeout(() => update(repoKey, (state) => (state.toast === toast ? { toast: null } : {})), DONE_TOAST_MS);
+    }
+  }
+
+  function updateTags(repoKey: string, remote: string, change: (known?: RemoteTags) => RemoteTags): void {
+    update(repoKey, ({ tags }) => ({ tags: new Map(tags).set(remote, change(tags.get(remote))) }));
+  }
+
   async function run({ workspaceId, repo, remotes }: Parameters<Refresh["start"]>[0]): Promise<void> {
     const repoKey = repo.key;
     update(repoKey, () => ({ running: true, toast: null }));
@@ -48,7 +63,7 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
       }
       const fetched = await ask(host.request("remote.fetch", { workspaceId, remote }));
       const read = fetched.ok ? fetched.value.remoteTags : fetched;
-      if (read.ok) update(repoKey, ({ tags }) => ({ tags: new Map(tags).set(remote, read.value) }));
+      if (read.ok) updateTags(repoKey, remote, () => read.value);
       else {
         failures.push({ remote, error: read.error, isFetched: fetched.ok });
         // The other remotes are reached from the same host.
@@ -56,11 +71,8 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
       }
     }
     onEnd();
-    const toast = summarize(remotes, failures, repo.host ?? "this machine");
-    update(repoKey, () => ({ running: false, toast }));
-    if (toast.kind === "done") {
-      setTimeout(() => update(repoKey, (state) => (state.toast === toast ? { toast: null } : {})), DONE_TOAST_MS);
-    }
+    update(repoKey, () => ({ running: false }));
+    say(repoKey, summarize(remotes, failures, repo.host ?? "this machine"));
   }
 
   return {
@@ -68,8 +80,18 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
     start(target) {
       if (!stateOf(target.repo.key).running) void run(target);
     },
+    updateTags,
+    say,
     dismiss: (repoKey) => update(repoKey, () => ({ toast: null })),
   };
+}
+
+/** `known` with the tag `name` at `objectId`, or without it when that is null. */
+export function withTag(known: RemoteTags | undefined, name: string, objectId: string | null): RemoteTags {
+  // Of a remote that was not read yet, this is the only tag that is known.
+  const { tags, truncated } = known ?? { tags: [], truncated: true };
+  const others = tags.filter((tag) => tag.name !== name);
+  return { tags: objectId === null ? others : [...others, { name, objectId }], truncated };
 }
 
 /** `isFetched` tells that only the tags could not be read afterwards. */
