@@ -97,7 +97,6 @@ Orca 오른쪽 사이드바에 커밋 그래프를 보여주고, 그 위에서 �
 orca-plugin.json          # manifest (panel, main, settings, capabilities)
 dist/                     # 빌드 결과물 (커밋): panel/, worker/main.mjs
 docs/SPEC.md              # 이 문서
-scripts/                  # 설치 용량 검사 등
 src/
   protocol.ts             # 패널 ↔ 워커 요청·응답 타입 (유일한 계약)
   worker/
@@ -372,3 +371,4 @@ src/
 - 2026-12-28: 초안의 가정(커밋 300개 단위 불러오기, 자동 확인 간격, Git 2.36 이상, 삭제 순서, 성능 목표 등)을 확정한다.
 - 2026-12-28: `main`·`develop` 보호 규칙과 merge commit 전용 정책을 정한다.
 - 2026-12-28: 워커는 예상한 실패를 던지지 않고 `{ ok: false, error }` 응답으로 돌려준다. Orca가 플러그인 고유 오류 코드를 전달하지 않는다.
+- 2026-12-28: 다른 레포의 코드를 복사해 두지 않는다. 설치 용량 검사는 필요 없어 제거한다.

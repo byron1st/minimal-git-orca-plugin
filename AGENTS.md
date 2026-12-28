@@ -12,7 +12,7 @@ Status: scaffold only. The panel shows a placeholder and the worker answers `app
 - Small Scope: Commit, merge, rebase, stash, diff, PR/MR and CI views are out of scope.
 - Fast Graph: With 10,000 commits, first view within 1s locally and 3s over an open SSH connection; lane layout within 100ms.
 - Stateless Worker: Orca stops an idle worker and restarts it on the next request, so losing its memory must be harmless.
-- Install Size: Stay inside Orca limits (2000 files, 50 MiB total); `postbuild` enforces this.
+- Install Size: Stay inside Orca limits (2000 files, 50 MiB total).
 
 ## Core Commands
 
@@ -24,7 +24,7 @@ Status: scaffold only. The panel shows a placeholder and the worker answers `app
 - `pnpm test`: Run Vitest (projects `panel` in jsdom, `node` for everything else).
 - `pnpm test-e2e`: Run Playwright (Chromium) against the Vite dev server with `devHost`.
 - `pnpm coverage`: Vitest with coverage.
-- `pnpm build`: Typecheck, build `dist/`, regenerate `THIRD_PARTY_NOTICES.md`, then check plugin size.
+- `pnpm build`: Typecheck, build `dist/`, then regenerate `THIRD_PARTY_NOTICES.md`.
 - `pnpm dev`: Start the panel on the Vite dev server (in-memory `devHost`, no Orca needed).
 - `pnpm plugin-validate`: Validate `orca-plugin.json` with the Orca CLI.
 - `pnpm plugin-load`: Load this repo into Orca as a dev plugin. Needs the owner's approval; never run it for them.
@@ -52,7 +52,6 @@ Status: scaffold only. The panel shows a placeholder and the worker answers `app
 - UI text, code and this file are in English; `docs/SPEC.md` is in Korean.
 - Naming: components `PascalCase.tsx`, everything else `camelCase.ts`.
 - Source changes ship with a fresh `pnpm build`: commit `dist/` and `THIRD_PARTY_NOTICES.md` in the same commit.
-- Vendored files: when you edit code listed in `docs/VENDORED.md`, update its row in the same commit.
 
 ## Testing
 
@@ -70,7 +69,7 @@ Status: scaffold only. The panel shows a placeholder and the worker answers `app
 - NEVER show or log credentials in a remote URL; mask user info as `***` in the UI, logs and error messages.
 - NEVER ask for, read or store credentials; rely on the SSH keys and credential helpers of the machine that runs Git.
 - NEVER log the output of `orca environment list`; it holds pairing data, so read only the fields you need.
-- NEVER copy code from git-control; it ships no license file, so use it only to learn the approach.
+- NEVER copy code from another repository, git-control included (it ships no license file); use them only to learn the approach.
 - NEVER delete a Git lock file; report `repo_locked`.
 - NEVER edit global Git config; write with `git config --local`.
 - NEVER insert commit messages, authors or ref names as HTML; render them as React text.
@@ -85,4 +84,3 @@ Status: scaffold only. The panel shows a placeholder and the worker answers `app
 ## References
 
 - [docs/SPEC.md](docs/SPEC.md): Requirements, architecture and decision log (Korean). The owner maintains it.
-- [docs/VENDORED.md](docs/VENDORED.md): Origin and intended differences of copied code (Korean).
