@@ -19,7 +19,7 @@ Orca 오른쪽 사이드바에 커밋 그래프를 보여주고, 그 위에서 �
 - Database: 없음
 - Messaging: 없음
 - Testing: Vitest + Testing Library(단위·컴포넌트·워커), Playwright(Chromium, dev host 대상 E2E)
-- Mocking: Vitest `vi`, `orca/testing`의 `mountWorker`·`mockHost`
+- Mocking: Vitest `vi`, `orca/testing`의 `mountWorker`·`mockHost`. 실행 코드가 Orca CLI에만 있어 Vitest에서는 `test/orcaTesting.ts` 대역으로 연결한다
 - CI: GitHub Actions. `Check`(포맷 검사, lint, typecheck)와 `Test`(단위 테스트) 두 job이고, 구성은 DiagramPad의 `ci.yml`을 따른다
 - License: MIT, 공개 레포 `byron1st/minimal-git-orca-plugin`
 
@@ -121,18 +121,21 @@ src/
 ## Conventions
 
 - TypeScript `strict`, `any` 금지(테스트 포함). 모르는 값은 `unknown`으로 받아 좁힌다.
-- Error handling: 예외를 삼키지 않는다. 워커는 실패를 아래 형태로 바꿔 던지고, 패널은 `message`를 토스트나 확인 창에 보여주며 Git 원문은 펼쳐 볼 수 있게 한다. 모르는 실패는 `git_failed`로 다룬다.
+- Error handling: 예외를 삼키지 않는다. 워커는 예상한 실패를 던지지 않고 아래 형태의 정상 응답으로 돌려준다. Orca는 던진 오류의 `code`가 자기 코드가 아니면 `action_failed`로 바꾸고 `detail`도 전달하지 않기 때문이다. 성공은 `{ "ok": true, "value": … }`이다. 패널은 `message`를 토스트나 확인 창에 보여주며 Git 원문은 펼쳐 볼 수 있게 한다. 모르는 실패는 `git_failed`로 다룬다.
 
   ```json
   {
-    "code": "push_rejected_non_ff",
-    "message": "origin has commits that feature-x does not have.",
-    "detail": "! refs/heads/feature-x:refs/heads/feature-x [rejected] (non-fast-forward)"
+    "ok": false,
+    "error": {
+      "code": "push_rejected_non_ff",
+      "message": "origin has commits that feature-x does not have.",
+      "detail": "! refs/heads/feature-x:refs/heads/feature-x [rejected] (non-fast-forward)"
+    }
   }
   ```
 
 - 오류 코드: `not_a_repo`, `git_missing`, `host_unreachable`, `host_unsupported`, `auth_failed`, `timeout`, `invalid_name`, `ref_exists`, `ref_checked_out`, `dirty_conflict`, `push_rejected_non_ff`, `push_rejected_remote`, `lease_stale`, `tag_exists_remote`, `repo_locked`, `git_failed`
-- Logging: 워커는 `orca.log`, 패널은 `console.error`. `orca plugin logs byron1st.minimal-git`으로 본다. 로깅 라이브러리는 쓰지 않는다.
+- Logging: 워커는 `orca.log`, 패널은 `console.error`. `orca plugin logs byron1st.minimal-git`(개발용으로 불러왔을 때는 `local.minimal-git`)으로 본다. 로깅 라이브러리는 쓰지 않는다.
 - 비밀 정보: remote URL에 든 사용자 정보(`https://user:token@…`)는 화면, 로그, 오류 메시지에서 항상 `***`로 가린다.
 - ref 이름: 사용자가 넣은 이름은 `git check-ref-format`으로 검사한다. Git에 넘길 때는 `refs/heads/…`, `refs/tags/…` 전체 이름을 쓰고, 짧은 이름을 받는 명령에는 `--`를 붙이거나 `-`로 시작하는 이름을 거부한다.
 - Git 출력은 `--porcelain`, `--format`, `-z`처럼 기계가 읽는 형식으로만 해석한다. 사람용 문구는 판단 근거로 쓰지 않는다. 형식이 없는 실패(`git switch`, `git fetch`)만 예외이고, 이때는 `LC_ALL=C`를 전제로 한다.
@@ -341,7 +344,7 @@ src/
 - `orca` CLI: `host list`, `environment list`, `worktree list --environment`(실행 중), `plugin validate|dev|shot|logs`(개발)
 - 시스템 프로그램: `git`(이 Mac과 각 SSH 서버), `ssh`
 - 런타임 라이브러리: `react`, `react-dom`만 쓴다
-- 개발: `vite`, `@vitejs/plugin-react`, `typescript`, `vitest`, `@testing-library/react`, `jsdom`, `@playwright/test`, `eslint`, `typescript-eslint`. 버전은 DiagramPad와 맞춘다
+- 개발: `vite`, `@vitejs/plugin-react`, `typescript`, `vitest`, `@testing-library/react`, `jsdom`, `@playwright/test`, `eslint`, `typescript-eslint`, `prettier`(포맷 검사). 버전은 DiagramPad와 맞춘다
 - 참고 구현: DiagramPad(레포 구조, 빌드, CI, `AGENTS.md`), git-control 0.27.1(SSH 실행과 호스트 찾기 방식). git-control은 manifest에 MIT라고 적혀 있지만 라이선스 파일이 없으므로 코드를 복사하지 않고 방식만 참고한다
 
 ## Open Questions
@@ -368,3 +371,4 @@ src/
 - 2026-12-28: 이름은 MinimalGit, id는 `minimal-git`이다.
 - 2026-12-28: 초안의 가정(커밋 300개 단위 불러오기, 자동 확인 간격, Git 2.36 이상, 삭제 순서, 성능 목표 등)을 확정한다.
 - 2026-12-28: `main`·`develop` 보호 규칙과 merge commit 전용 정책을 정한다.
+- 2026-12-28: 워커는 예상한 실패를 던지지 않고 `{ ok: false, error }` 응답으로 돌려준다. Orca가 플러그인 고유 오류 코드를 전달하지 않는다.

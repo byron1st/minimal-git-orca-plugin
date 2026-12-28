@@ -45,7 +45,7 @@ Status: scaffold only. The panel shows a placeholder and the worker answers `app
 ## Code Conventions
 
 - No `any`, tests included. Take unknown values as `unknown` and narrow them.
-- Never swallow errors. Turn Git and SSH failures into the error codes of `docs/SPEC.md`; treat unknown ones as `git_failed`. Orca reduces a thrown error to a host error code, so do not rely on throwing to carry a custom code or `detail` to the panel.
+- Never swallow errors. Turn Git and SSH failures into the error codes of `docs/SPEC.md`; treat unknown ones as `git_failed`. Return them from the worker as `{ ok: false, error: { code, message, detail } }`; do not throw them, because Orca turns unknown codes into `action_failed`.
 - Read Git output only from machine formats (`--porcelain`, `--format`, `-z`), and run Git with `LC_ALL=C` and `GIT_TERMINAL_PROMPT=0`.
 - Pass full ref names (`refs/heads/…`, `refs/tags/…`) to Git and check user input with `git check-ref-format`.
 - Colors, radius and fonts use `--orca-*` variables only. Graph lane colors are the one exception.
