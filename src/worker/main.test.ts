@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { mockHost, mountWorker, type TestWorker } from "orca/testing";
 import { expect, test, vi } from "vitest";
 import { cloneRepo, initRepo, newPath, openTestRepo, type TestRepo } from "../../test/gitRepo";
+import { fakeOrca } from "../../test/fakePrograms";
 import type { Result, SearchPart } from "../protocol";
 import * as main from "./main";
 
@@ -51,8 +52,8 @@ test("rejects invalid input without looking at a workspace", async () => {
   for (const wrong of [{ skip: -1 }, { skip: 0.5 }, { limit: 0 }, { limit: 1001 }, { limit: "--all" as never }]) {
     await expect(worker.request("graph.page", { ...page, ...wrong })).rejects.toMatchObject(invalid);
   }
-  const search = { ...page, query: "x", include: [] };
-  for (const wrong of [{ query: "" }, { query: "x".repeat(1001) }, { include: ["--all"] }, { limit: 5001 }]) {
+  const search = { ...page, query: "x" };
+  for (const wrong of [{ query: "" }, { query: "x".repeat(1001) }, { limit: 5001 }]) {
     await expect(worker.request("graph.search", { ...search, ...wrong })).rejects.toMatchObject(invalid);
   }
   for (const hash of ["", "HEAD", "--all", "abc1234"]) {
@@ -87,7 +88,8 @@ test("repo.open reports what is not a usable repository", async () => {
   mkdirSync(folder);
   const bare = newPath("bare.git");
   initRepo().git("init", "--quiet", "--bare", bare);
-  const worker = await mount(folder, newPath("gone"), "", bare, { path: "/srv/app", hostId: "ssh:1" });
+  fakeOrca({});
+  const worker = await mount(folder, newPath("gone"), "", bare, { path: "/srv/app", hostId: "wsl:1" });
   const code = async (workspaceId: string) => {
     const result = await worker.request("repo.open", { workspaceId });
     return result.ok ? "ok" : result.error.code;
@@ -97,7 +99,8 @@ test("repo.open reports what is not a usable repository", async () => {
   expect(await code("w2")).toBe("not_a_repo");
   expect(await code("w3")).toBe("not_a_repo");
   expect(await code("w4")).toBe("host_unsupported");
-  expect(await code("unknown")).toBe("not_a_repo");
+  // Not a folder without a repository, which `not_a_repo` stands for.
+  expect(await code("unknown")).toBe("git_failed");
   expect(worker.logs.at(-1)).toContain("unknown");
 });
 
@@ -105,10 +108,9 @@ test("repo.open names the required and the found version of an old Git", async (
   const { path } = initRepo();
   fakeGit('echo "git version 2.35.9 (Apple Git-1)"');
   const result = await (await mount(path)).request("repo.open", { workspaceId: "w0" });
-  // The panel reads the found version from `detail`.
   expect(result).toMatchObject({
     ok: false,
-    error: { code: "git_missing", detail: "git version 2.35.9 (Apple Git-1)" },
+    error: { code: "git_missing", gitVersion: "2.35.9" },
   });
   expect(JSON.stringify(result)).toMatch(/2\.36.*2\.35\.9/);
 });
@@ -655,25 +657,24 @@ test("commit.details of a partial clone shows what is here and does not contact 
   expect(missing()).toEqual(before);
 });
 
-test("graph.search finds messages, hashes and given commits, part by part, at their place in the graph", async () => {
+test("graph.search finds messages, hashes and names of refs, part by part, at their place in the graph", async () => {
   const { repo } = tangledRepo();
   repo.git("commit", "--quiet", "--allow-empty", "-m", "Résumé a.c", "-m", "needle in the BODY");
   const worker = await mount(repo.path);
   const { commits, tips } = await readPage(worker);
   const rowOf = (subject: string) => commits.findIndex((commit) => commit.subject === subject);
-  const search = async (query: string, options: Partial<{ include: string[]; skip: number; limit: number }> = {}) =>
+  const search = async (query: string, options: Partial<{ skip: number; limit: number }> = {}) =>
     valueOf(
       await worker.request("graph.search", {
-        ...{ workspaceId: "w0", query, include: [], skip: 0, limit: 5000 },
+        ...{ workspaceId: "w0", query, skip: 0, limit: 5000 },
         ...options,
       }),
     );
-  const rows = ({ matches }: SearchPart) => matches.map(({ position }) => position);
+  const rows = ({ matches }: SearchPart) => matches.map((match) => commits.findIndex(({ hash }) => hash === match));
 
   const topics = await search("TOPIC");
   expect(topics).toMatchObject({ scanned: commits.length, total: commits.length, done: true, tips });
   expect(rows(topics)).toEqual(["merge topic", "topic 2", "topic 1"].map(rowOf).sort((a, b) => a - b));
-  for (const { hash, position } of topics.matches) expect(commits[position].hash).toBe(hash);
 
   expect(rows(await search("Needle in the body"))).toEqual([rowOf("Résumé a.c")]);
   expect(rows(await search("RÉSUMÉ"))).toEqual([rowOf("Résumé a.c")]);
@@ -685,7 +686,12 @@ test("graph.search finds messages, hashes and given commits, part by part, at th
   const root = commits[rowOf("root")].hash;
   expect(rows(await search(root.slice(0, 7).toUpperCase()))).toEqual([rowOf("root")]);
   expect(rows(await search(root.slice(1, 9)))).toEqual([]);
-  expect(rows(await search("no such text", { include: [root] }))).toEqual([rowOf("root")]);
+  repo.git("tag", "Release-1", root);
+  repo.git("update-ref", "refs/remotes/team/origin/Release-2", root);
+  repo.git("update-ref", "refs/remotes/origin/HEAD", root);
+  expect(rows(await search("release-1"))).toEqual([rowOf("root")]);
+  expect(rows(await search("origin/release"))).toEqual([rowOf("root")]);
+  expect(rows(await search("origin/head"))).toEqual([]);
 
   const parts: SearchPart[] = [];
   while (!parts.at(-1)?.done) {
@@ -698,7 +704,7 @@ test("graph.search finds messages, hashes and given commits, part by part, at th
   const empty = await (
     await mount(initRepo().path)
   ).request("graph.search", {
-    ...{ workspaceId: "w0", query: "x", include: [], skip: 0, limit: 5000 },
+    ...{ workspaceId: "w0", query: "x", skip: 0, limit: 5000 },
   });
   expect(valueOf(empty)).toMatchObject({ matches: [], scanned: 0, total: 0, done: true });
 });
@@ -737,7 +743,7 @@ test.each([[null], ["+refs/tags/*:refs/tags/*"]])(
     const worker = await mount(repo.path);
     const before = await readState(worker);
     expect(before.remoteBranches.map(({ branch }) => branch)).toContain("old");
-    const { tags, truncated } = valueOf(await fetchFrom(worker));
+    const { tags, truncated } = valueOf(valueOf(await fetchFrom(worker)).remoteTags);
     const after = await readState(worker);
     expect(after.head).toEqual(before.head);
     expect(after.remoteBranches).toEqual([{ remote: "origin", branch: "main", commit: theirs }]);
@@ -789,6 +795,22 @@ test("remote.fetch of one remote does not depend on another that fails", async (
   expect((await readState(worker)).remoteBranches).toContainEqual({ remote: "origin", branch: "main", commit: theirs });
 });
 
+test("remote.fetch that cannot read the tags afterwards says so, and the news are there", async () => {
+  const { repo, other } = sharedRepo();
+  const theirs = other.commit("theirs");
+  other.git("push", "--quiet", "origin", "main");
+  const git = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  fakeGit(`[ "$3" = ls-remote ] || exec ${git} "$@"
+echo "fatal: the remote hung up" >&2; exit 128`);
+  const worker = await mount(repo.path);
+  expect(valueOf(await fetchFrom(worker)).remoteTags).toMatchObject({
+    ok: false,
+    error: { code: "git_failed", detail: "fatal: the remote hung up" },
+  });
+  expect(worker.logs.join()).toContain("git ls-remote exited with 128");
+  expect((await readState(worker)).remoteBranches).toContainEqual({ remote: "origin", branch: "main", commit: theirs });
+});
+
 test("remote.fetch does not take another refused ref for a tag that differs", async () => {
   const { repo, other } = sharedRepo();
   repo.git("tag", "-f", "-a", "-m", "note", "moved");
@@ -837,9 +859,9 @@ test("an empty message moves no field of the commits around it", async () => {
     [first, "first"],
   ]);
   const found = await worker.request("graph.search", {
-    ...{ workspaceId: "w0", query: "first", include: [], skip: 0, limit: 5000 },
+    ...{ workspaceId: "w0", query: "first", skip: 0, limit: 5000 },
   });
-  expect(valueOf(found).matches).toEqual([{ hash: first, position: 2 }]);
+  expect(valueOf(found).matches).toEqual([first]);
 });
 
 test("commit.details reads a message in another encoding and file names that are not UTF-8", async () => {

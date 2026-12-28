@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
+import { fakeProgram } from "../../../test/fakePrograms";
 import { initRepo, newPath } from "../../../test/gitRepo";
 import { readGit } from "../git/repo";
 import { localRunner } from "./local";
@@ -60,6 +61,31 @@ test("a timeout also stops the programs that Git has started", async () => {
   });
   await new Promise((resolve) => setTimeout(resolve, 800));
   expect(existsSync(late)).toBe(false);
+});
+
+test("passes long output, and the exit code of a program that does not read its long input", async () => {
+  const { path } = initRepo();
+  const stdin = "가나다\n".repeat(300_000);
+  const { stdout: hash } = await localRunner.run(["hash-object", "-w", "--stdin"], { ...options, cwd: path, stdin });
+  const { stdout } = await localRunner.run(["cat-file", "blob", hash.trim()], { ...options, cwd: path });
+  expect(stdout === stdin).toBe(true);
+
+  fakeProgram("git", "echo out; echo err >&2; exit 3");
+  expect(await localRunner.run(["log", "--stdin"], { ...options, stdin })).toMatchObject({
+    ...{ exitCode: 3, stdout: "out\n", stderr: "err\n" },
+  });
+});
+
+test.each([127, 255])("an exit code of %i has no special meaning on this machine", async (exitCode) => {
+  fakeProgram("git", `exit ${exitCode}`);
+  expect(await localRunner.run(["status"], options)).toMatchObject({ exitCode });
+});
+
+test("a git that is killed is a failure that names the signal", async () => {
+  fakeProgram("git", "echo half; kill -9 $$");
+  const result = await localRunner.run(["status"], options);
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stderr).toContain("SIGKILL");
 });
 
 test("reports a missing git", async () => {

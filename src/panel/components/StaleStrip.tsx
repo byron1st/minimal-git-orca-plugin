@@ -7,7 +7,7 @@ import { clock } from "./time";
 /** Says that the graph below is the last one that could be read. */
 export default function StaleStrip({ stale, host, onRetry }: { stale: Stale; host: string | null; onRetry(): void }) {
   const { code, message } = stale.error;
-  const isSilent = host !== null && (code === "host_unreachable" || code === "timeout");
+  const isSilent = host !== null && code === "host_unreachable";
   return (
     <Strip onRetry={onRetry}>
       Last checked {clock(stale.checkedAt)}. {isSilent ? `${host} is not answering.` : message}

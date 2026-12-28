@@ -14,18 +14,29 @@ export async function listRemotes(repo: Repo, signal?: AbortSignal): Promise<str
 
 const REMOTE_TIMEOUT_MS = 110_000;
 
-/** Fetches from a remote and then reads its tags. Git keeps no record of the tags of a remote. */
-export async function fetchRemote(repo: Repo, remote: string, signal?: AbortSignal): Promise<RemoteTags> {
-  const deadline = performance.now() + REMOTE_TIMEOUT_MS;
-  const timeLeft = () => Math.max(1_000, deadline - performance.now());
+/** When one request to a remote has to be over, on the clock of `performance.now()`. */
+export const remoteDeadline = () => performance.now() + REMOTE_TIMEOUT_MS;
+
+const timeLeft = (deadline: number) => Math.max(1_000, deadline - performance.now());
+
+export async function fetchRemote(repo: Repo, remote: string, deadline: number, signal?: AbortSignal): Promise<void> {
   await withWriteLock(repo.key, { signal, timeoutMs: REMOTE_TIMEOUT_MS }, async () => {
     for (const argv of await fetchCommands(repo, remote, signal)) {
       // Without `signal`: a fetch that has started runs to its end.
-      await runRemoteGit(repo, argv, { timeoutMs: timeLeft() }, isOnlyTagClash);
+      await runRemoteGit(repo, argv, { timeoutMs: timeLeft(deadline) }, isOnlyTagClash);
     }
   });
+}
+
+/** Asks a remote for its tags. Git keeps no record of them. */
+export async function readRemoteTags(
+  repo: Repo,
+  remote: string,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<RemoteTags> {
   const output = await runRemoteGit(repo, ["ls-remote", "--tags", "--refs", "--", remote], {
-    timeoutMs: timeLeft(),
+    timeoutMs: timeLeft(deadline),
     signal,
   });
   const tags = output

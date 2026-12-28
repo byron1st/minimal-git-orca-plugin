@@ -14,6 +14,7 @@ import { ask } from "./ask";
 
 const PAGE_COMMITS = 300;
 const CHECK_INTERVAL_MS = { local: 3_000, remote: 10_000 };
+const MAX_CHECK_INTERVAL_MS = 300_000;
 
 export type Graph = { commits: Commit[]; layout: GraphLayout; done: boolean; tips: string };
 
@@ -119,6 +120,8 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
   let checkAgain = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let checkedAt = 0;
+  /** How many checks in a row did not reach the host. */
+  let missed = 0;
   /** The graph whose next page is on its way. */
   let extending: Graph | null = null;
 
@@ -128,12 +131,14 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
   }
 
   function schedule(host: string | null): void {
+    const interval = host === null ? CHECK_INTERVAL_MS.local : CHECK_INTERVAL_MS.remote;
     timer = setTimeout(
       () => {
         if (document.visibilityState === "hidden") schedule(host);
         else void check();
       },
-      host === null ? CHECK_INTERVAL_MS.local : CHECK_INTERVAL_MS.remote,
+      // Every try signs in anew, and a server can lock out who fails too often.
+      Math.min(interval * 2 ** missed, MAX_CHECK_INTERVAL_MS),
     );
   }
 
@@ -146,7 +151,8 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     const opened = await ask(host.request("repo.open", { workspaceId: target.id }));
     if (current !== generation) return;
     if (!opened.ok) {
-      return dispatch({ type: "failed", repo: { name: target.name, host: null }, error: opened.error });
+      const { error } = opened;
+      return dispatch({ type: "failed", repo: { name: target.name, host: error.host ?? null }, error });
     }
     const repo = opened.value;
     // Another worktree of the same repository has the same graph.
@@ -157,6 +163,7 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     if (!loaded.ok) return dispatch({ type: "failed", repo, error: loaded.error });
     checkedAt = Date.now();
     shown = current;
+    missed = 0;
     dispatch({ type: "loaded", workspaceId: target.id, repo, ...loaded.value });
     schedule(repo.host);
   }
@@ -220,6 +227,7 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
       if (loaded.ok) dispatch({ type: "loaded", workspaceId, repo, ...loaded.value });
       else error = loaded.error;
     }
+    missed = error?.code === "host_unreachable" ? missed + 1 : 0;
     if (error) {
       dispatch({ type: "check failed", stale: { error, checkedAt } });
     } else {

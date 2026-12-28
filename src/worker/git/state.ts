@@ -14,10 +14,9 @@ export async function readState(repo: Repo, signal?: AbortSignal): Promise<RepoS
     listRemotes(repo, signal),
   ]);
   const { refs, worktrees, status } = snapshot;
-  // `git svn` keeps refs such as `refs/remotes/trunk`, which are no branch of a remote.
   const remoteBranches = refs.remoteBranches
     .map(({ path, commit }) => ({ ...splitRemotePath(path, remotes), commit }))
-    .filter(({ branch }) => branch !== "" && branch !== "HEAD");
+    .filter(isBranch);
 
   let budget = RESPONSE_BUDGET - jsonBytes([worktrees, remotes, status]);
   const branches = refs.branches.slice(0, fitting(refs.branches, budget));
@@ -52,7 +51,7 @@ export async function readGraphPage(
   { skip, limit }: { skip: number; limit: number },
   signal?: AbortSignal,
 ): Promise<GraphPage> {
-  const tips = await readTips(repo, signal);
+  const { tips } = await readTips(repo, signal);
   return { ...(await readLog(repo, { tips, skip, limit }, signal)), tips: digest(tips) };
 }
 
@@ -61,14 +60,31 @@ export async function searchGraph(
   input: Omit<SearchInput, "workspaceId">,
   signal?: AbortSignal,
 ): Promise<SearchPart> {
-  const { query, include, skip, limit } = input;
-  const tips = await readTips(repo, signal);
-  return { ...(await searchLog(repo, { tips, query, include, skip, limit }, signal)), tips: digest(tips) };
+  const { query, skip, limit } = input;
+  const [{ refs, tips }, remotes] = await Promise.all([readTips(repo, signal), listRemotes(repo, signal)]);
+  const named = commitsOfRefs(refs, query, remotes);
+  return { ...(await searchLog(repo, { tips, query, named, skip, limit }, signal)), tips: digest(tips) };
 }
 
-async function readTips(repo: Repo, signal?: AbortSignal): Promise<string[]> {
+/** `git svn` keeps refs such as `refs/remotes/trunk`, and `HEAD` only names the default branch. */
+const isBranch = ({ branch }: { branch: string }) => branch !== "" && branch !== "HEAD";
+
+/** The commits with a branch or a tag whose name has `query` in it. */
+function commitsOfRefs({ branches, remoteBranches, tags }: Refs, query: string, remotes: string[]): Set<string | null> {
+  const text = query.toLowerCase();
+  const refs = [
+    ...branches,
+    ...remoteBranches.flatMap(({ path, commit }) =>
+      isBranch(splitRemotePath(path, remotes)) ? { name: path, commit } : [],
+    ),
+    ...tags,
+  ];
+  return new Set(refs.filter(({ name }) => name.toLowerCase().includes(text)).map(({ commit }) => commit));
+}
+
+async function readTips(repo: Repo, signal?: AbortSignal): Promise<{ refs: Refs; tips: string[] }> {
   const [refs, worktrees] = await Promise.all([readRefs(repo, { track: false }, signal), listWorktrees(repo, signal)]);
-  return tipCommits(refs, worktrees);
+  return { refs, tips: tipCommits(refs, worktrees) };
 }
 
 type Snapshot = { refs: Refs; worktrees: Worktree[]; status: Awaited<ReturnType<typeof readStatus>> };

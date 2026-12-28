@@ -2,16 +2,19 @@
 
 MinimalGit will be an Orca sidebar plugin that shows a commit graph and runs the branch, tag, worktree and repository settings actions you use most.
 
-> **In development.** The plugin shows the commit graph of a local repository in the focused Orca workspace, with commit details, search, and a refresh that fetches every remote. Nothing below "Planned" works yet.
+> **In development.** The plugin shows the commit graph of the repository in the focused Orca workspace, on this machine, on an SSH host or on a paired Orca server, with commit details, search, and a refresh that fetches every remote. Nothing below "Planned" works yet.
 
 ## Planned
 
-- The commit graph for repositories on SSH hosts.
 - Pushing a branch or a tag without checking it out first.
 - Creating, renaming and deleting branches, and creating and deleting tags.
 - Editing a repository's user, remote, signing and upstream settings.
 
 Committing, merging, rebasing, stashing, diffs and pull requests are out of scope. The full requirements are in [docs/SPEC.md](docs/SPEC.md) (in Korean).
+
+## Repositories on other hosts
+
+MinimalGit runs the `git` of the host through your `ssh`, and installs nothing there. It cannot answer questions, so `ssh -o BatchMode=yes <host> git version` has to work in a terminal: with a key instead of a password, a host key that is already known, and Git 2.36 or later on the PATH that SSH commands get. A paired Orca server needs an SSH host in Orca too.
 
 ## Development
 

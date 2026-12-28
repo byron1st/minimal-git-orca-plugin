@@ -1,8 +1,9 @@
-import { useRef, useState } from "react";
+import { useRef } from "react";
 import type { AppError, Changes, ChangedFile, Commit, CommitDetails, Person } from "../../protocol";
 import type { PanelHost } from "../host/types";
 import { useCommit } from "../state/commit";
 import type { Label, TagStatus } from "../state/labels";
+import CopyText from "./CopyText";
 import Icon from "./Icon";
 import RefLabel, { kindOf } from "./RefLabel";
 import { dateTime } from "./time";
@@ -89,7 +90,7 @@ function Facts({ details, onSelect }: { details: CommitDetails; onSelect(hash: s
       )}
       <dt>Commit</dt>
       <dd>
-        <Hash hash={hash} />
+        <CopyText text={hash} kind="hash" label="Copy full hash" />
       </dd>
       <dt>{parents.length > 1 ? "Parents" : "Parent"}</dt>
       <dd className="detail-parents">
@@ -115,46 +116,6 @@ function PersonAndDate({ person: { name, email, at } }: { person: Person }) {
     <dd title={email}>
       {name} · {dateTime(at)}
     </dd>
-  );
-}
-
-/** The full hash and its copy button. Where the clipboard is off limits, the hash is left selected instead. */
-function Hash({ hash }: { hash: string }) {
-  const text = useRef<HTMLSpanElement>(null);
-  const [outcome, setOutcome] = useState<"copied" | "refused" | null>(null);
-
-  async function copy(): Promise<void> {
-    try {
-      // Missing altogether in a page that is not served over HTTPS; that ends in `catch` too.
-      await navigator.clipboard.writeText(hash);
-      setOutcome("copied");
-    } catch (cause) {
-      console.error("[minimal-git] Could not copy the hash", cause);
-      setOutcome("refused");
-      if (text.current) window.getSelection()?.selectAllChildren(text.current);
-    }
-  }
-
-  return (
-    <>
-      <span className="detail-hash">
-        <span ref={text} className={outcome === "refused" ? "mono hash-whole" : "mono ellipsis"}>
-          {hash}
-        </span>
-        <button
-          type="button"
-          className="icon-button copy-button"
-          aria-label="Copy full hash"
-          onClick={() => void copy()}
-        >
-          <Icon name={outcome === "copied" ? "check" : "copy"} size={12} />
-        </button>
-      </span>
-      <span className={outcome === "refused" ? "muted" : "visually-hidden"} aria-live="polite">
-        {outcome === "refused" && "Orca does not allow copying here. The hash is selected; press ⌘C."}
-        {outcome === "copied" && "Copied"}
-      </span>
-    </>
   );
 }
 

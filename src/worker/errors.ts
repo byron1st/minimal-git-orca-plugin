@@ -49,7 +49,7 @@ const GIT_FAILURES: { pattern: RegExp; code: ErrorCode; message: string }[] = [
   {
     pattern: /Authentication failed|could not read (Username|Password)|Permission denied \(/,
     code: "auth_failed",
-    message: "The remote did not accept the Git login of this machine.",
+    message: "The remote did not accept the Git login of the machine with this repository.",
   },
   {
     pattern:

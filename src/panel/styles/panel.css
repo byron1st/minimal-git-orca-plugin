@@ -661,14 +661,14 @@ button.row-content:hover {
   gap: 0 8px;
 }
 
-.detail-hash {
+.copy-hash {
   display: flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
 }
 
-.hash-whole {
+.copy-whole {
   min-width: 0;
   overflow-wrap: anywhere;
   user-select: text;
@@ -877,6 +877,25 @@ button.row-content:hover {
   margin: 0;
   color: var(--orca-muted-foreground);
   text-wrap: pretty;
+}
+
+.copy-command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 10px;
+  border-radius: var(--mg-control-radius);
+  font-size: 12px;
+  line-height: 16px;
+  background: var(--orca-muted);
+}
+
+.copy-command .copy-whole {
+  flex: 1;
+}
+
+.copy-command .icon-button:hover {
+  background: color-mix(in srgb, currentColor 15%, transparent);
 }
 
 /* What Git printed, folded away */

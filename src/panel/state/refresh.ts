@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { AppError, RemoteTags } from "../../protocol";
+import type { AppError, RemoteTags, RepoInfo } from "../../protocol";
 import type { PanelHost } from "../host/types";
 import { ask } from "./ask";
 
@@ -20,7 +20,7 @@ const DONE_TOAST_MS = 2_600;
 export type Refresh = {
   stateOf(repoKey: string): RefreshState;
   /** Fetches the remotes one after the other. Goes on when the focus moves to another workspace. */
-  start(target: { workspaceId: string; repoKey: string; remotes: string[] }): void;
+  start(target: { workspaceId: string; repo: RepoInfo; remotes: string[] }): void;
   dismiss(repoKey: string): void;
 };
 
@@ -36,16 +36,27 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
     });
   }
 
-  async function run({ workspaceId, repoKey, remotes }: Parameters<Refresh["start"]>[0]): Promise<void> {
+  async function run({ workspaceId, repo, remotes }: Parameters<Refresh["start"]>[0]): Promise<void> {
+    const repoKey = repo.key;
     update(repoKey, () => ({ running: true, toast: null }));
     const failures: Failure[] = [];
+    let lost: AppError | null = null;
     for (const remote of remotes) {
+      if (lost) {
+        failures.push({ remote, error: lost, isFetched: false });
+        continue;
+      }
       const fetched = await ask(host.request("remote.fetch", { workspaceId, remote }));
-      if (fetched.ok) update(repoKey, ({ tags }) => ({ tags: new Map(tags).set(remote, fetched.value) }));
-      else failures.push({ remote, error: fetched.error });
+      const read = fetched.ok ? fetched.value.remoteTags : fetched;
+      if (read.ok) update(repoKey, ({ tags }) => ({ tags: new Map(tags).set(remote, read.value) }));
+      else {
+        failures.push({ remote, error: read.error, isFetched: fetched.ok });
+        // The other remotes are reached from the same host.
+        if (read.error.code === "host_unreachable") lost = read.error;
+      }
     }
     onEnd();
-    const toast = summarize(remotes, failures);
+    const toast = summarize(remotes, failures, repo.host ?? "this machine");
     update(repoKey, () => ({ running: false, toast }));
     if (toast.kind === "done") {
       setTimeout(() => update(repoKey, (state) => (state.toast === toast ? { toast: null } : {})), DONE_TOAST_MS);
@@ -55,33 +66,39 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
   return {
     stateOf,
     start(target) {
-      if (!stateOf(target.repoKey).running) void run(target);
+      if (!stateOf(target.repo.key).running) void run(target);
     },
     dismiss: (repoKey) => update(repoKey, () => ({ toast: null })),
   };
 }
 
-type Failure = { remote: string; error: AppError };
+/** `isFetched` tells that only the tags could not be read afterwards. */
+type Failure = { remote: string; error: AppError; isFetched: boolean };
 
 const list = (names: string[]) => new Intl.ListFormat("en").format(names);
 
-function summarize(remotes: string[], failures: Failure[]): ToastMessage {
+function summarize(remotes: string[], failures: Failure[], machine: string): ToastMessage {
   if (remotes.length === 0) return { kind: "done", title: "There is no remote to fetch" };
   if (failures.length === 0) return { kind: "done", title: `Fetched ${list(remotes)}` };
-  const failed = failures.map(({ remote }) => remote);
+  const failed = failures.filter(({ isFetched }) => !isFetched).map(({ remote }) => remote);
   const fetched = remotes.filter((remote) => !failed.includes(remote));
-  const sentences = failures.map((failure) => explain(failure, failures.length > 1));
+  const sentences = failures.map((failure) => explain(failure, machine, failures.length > 1));
   if (fetched.length > 0) sentences.unshift(`${list(fetched)} ${fetched.length > 1 ? "are" : "is"} up to date.`);
   return {
     kind: "failed",
-    title: `Could not fetch ${list(failed)}`,
-    text: sentences.join(" "),
-    detail: failures.flatMap(({ error }) => error.detail || []).join("\n\n") || undefined,
+    title:
+      failed.length > 0
+        ? `Could not fetch ${list(failed)}`
+        : `Could not read the tags of ${list(failures.map(({ remote }) => remote))}`,
+    text: [...new Set(sentences)].join(" "),
+    detail: [...new Set(failures.flatMap(({ error }) => error.detail || []))].join("\n\n") || undefined,
   };
 }
 
-function explain({ remote, error: { code, message } }: Failure, isOneOfMany: boolean): string {
-  if (code === "auth_failed") return `${remote} refused the sign-in on this machine.`;
-  if (code === "timeout") return `${remote} did not answer in time.`;
-  return isOneOfMany ? `${remote}: ${message}` : message;
+function explain({ remote, error: { code, message }, isFetched }: Failure, machine: string, isOneOfMany: boolean) {
+  const subject = isFetched ? `The tags of ${remote}` : remote;
+  if (code === "host_unreachable") return `${machine} could not be reached.`;
+  if (code === "auth_failed") return `${remote} refused the sign-in on ${machine}.`;
+  if (code === "timeout") return `${subject} did not ${isFetched ? "arrive" : "answer"} in time.`;
+  return isOneOfMany ? `${subject}: ${message}` : message;
 }

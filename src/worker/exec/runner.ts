@@ -1,3 +1,5 @@
+import { AppFailure } from "../errors";
+
 export type RunOptions = {
   /** Folder that Git runs in, passed as `git -C`. */
   cwd: string;
@@ -22,4 +24,11 @@ export interface Runner {
 /** The name of the Git command in `argv`, for error messages: `status` in `-c key=value status`. */
 export function commandName(argv: string[]): string {
   return argv[0] === "-c" ? commandName(argv.slice(2)) : argv[0];
+}
+
+export function timeoutFailure(argv: string[], timeoutMs: number): AppFailure {
+  return new AppFailure(
+    { code: "timeout", message: `Git did not finish within ${Math.ceil(timeoutMs / 1000)} seconds.` },
+    `git ${commandName(argv)} timed out after ${timeoutMs} ms`,
+  );
 }

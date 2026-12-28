@@ -138,19 +138,23 @@ export function largeOrdersApi(count: number): DevRepository {
   return { ...orders, commits: [...newest, ...older] };
 }
 
-/** What the worker would find in this repository, without the `tips`. Only subjects are searched: there is no more. */
+/** What the worker would find in this repository, without the `tips`. A commit here has no message but its subject. */
 export function searchCommits(
-  { commits }: DevRepository,
-  { query, include, skip, limit }: Omit<SearchInput, "workspaceId">,
+  { commits, state }: DevRepository,
+  { query, skip, limit }: Omit<SearchInput, "workspaceId">,
 ): Omit<SearchPart, "tips"> {
   const text = query.toLowerCase();
   const scanned = commits.slice(skip, skip + limit);
+  const refs = [
+    ...state.branches,
+    ...state.remoteBranches.map(({ remote, branch, commit }) => ({ name: `${remote}/${branch}`, commit })),
+    ...state.tags,
+  ];
+  const named = new Set(refs.filter(({ name }) => name.toLowerCase().includes(text)).map(({ commit }) => commit));
   return {
-    matches: scanned.flatMap((commit, index) =>
-      commit.subject.toLowerCase().includes(text) || commit.hash.startsWith(text) || include.includes(commit.hash)
-        ? { hash: commit.hash, position: skip + index }
-        : [],
-    ),
+    matches: scanned
+      .filter(({ hash, subject }) => subject.toLowerCase().includes(text) || hash.startsWith(text) || named.has(hash))
+      .map(({ hash }) => hash),
     scanned: scanned.length,
     total: skip === 0 ? commits.length : null,
     done: skip + scanned.length === commits.length,
