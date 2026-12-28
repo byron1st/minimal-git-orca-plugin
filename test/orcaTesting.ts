@@ -3,14 +3,40 @@
  * npm. Vitest aliases `orca/testing` here; the types stay those of `.orca-types/orca-testing`. It covers only
  * what the tests use: anything else throws instead of passing silently.
  */
-import type { TestWorker, WorkerModule } from "orca/testing";
+import type { MockHost, MockHostOptions, MountWorkerOptions, TestWorker, WorkerModule } from "orca/testing";
 import type { OrcaWorkerApi } from "orca/worker";
 
 type Handler = (input: unknown, context: unknown) => unknown;
 
-export async function mountWorker(module: WorkerModule): Promise<TestWorker> {
+const answers = new WeakMap<MockHost, Record<string, unknown>>();
+
+/** Supports `results` only. A method without a result rejects with `unknown_method`. */
+export function mockHost({ results = {}, ...others }: MockHostOptions = {}): MockHost {
+  const [unsupported] = Object.keys(others);
+  if (unsupported) throw new Error(`test/orcaTesting.ts does not support mockHost({ ${unsupported} }) yet`);
+  const host = strict("MockHost", {}) as unknown as MockHost;
+  answers.set(host, results);
+  return host;
+}
+
+export async function mountWorker(
+  module: WorkerModule,
+  { host = mockHost(), ...others }: MountWorkerOptions = {},
+): Promise<TestWorker> {
+  const [unsupported] = Object.keys(others);
+  if (unsupported) throw new Error(`test/orcaTesting.ts does not support mountWorker({ ${unsupported} }) yet`);
   const handlers = new Map<string, Handler>();
+  const logs: string[] = [];
   const orca = strict("orca", {
+    host: strict("orca.host", {
+      async call(method: string, params?: unknown): Promise<unknown> {
+        const results = answers.get(host) ?? {};
+        if (!(method in results)) throw Object.assign(new Error(`No result for ${method}`), { code: "unknown_method" });
+        const result = results[method];
+        return typeof result === "function" ? result(params) : result;
+      },
+    }),
+    log: (message: string) => void logs.push(message),
     panels: strict("orca.panels", {
       handle(name: string, handler: Handler) {
         handlers.set(name, handler);
@@ -23,6 +49,8 @@ export async function mountWorker(module: WorkerModule): Promise<TestWorker> {
   await module.default(orca);
 
   return strict("TestWorker", {
+    host,
+    logs,
     async request(name: string, input?: unknown): Promise<unknown> {
       const handler = handlers.get(name);
       if (!handler) throw Object.assign(new Error(`No handler for ${name}`), { code: "unknown_method" });

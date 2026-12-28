@@ -1,0 +1,75 @@
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test, vi } from "vitest";
+import { initRepo, newPath } from "../../../test/gitRepo";
+import { readGit } from "../git/repo";
+import { localRunner } from "./local";
+import type { RunOptions, Runner } from "./runner";
+
+const options: RunOptions = { cwd: "/", env: {}, timeoutMs: 10_000 };
+
+function slowGit(): void {
+  const folder = newPath("bin");
+  mkdirSync(folder);
+  // The child of the shell keeps the pipes open after the shell is killed.
+  writeFileSync(join(folder, "git"), "#!/bin/sh\nsleep 3\necho late\n");
+  chmodSync(join(folder, "git"), 0o755);
+  vi.stubEnv("PATH", `${folder}:${process.env.PATH}`);
+}
+
+test("resolves with the output of a failing command", async () => {
+  const result = await localRunner.run(["rev-parse", "--verify", "x"], { ...options, cwd: initRepo().path });
+  expect(result).toMatchObject({ exitCode: 128, stdout: "" });
+  expect(result.stderr).toContain("fatal");
+});
+
+test("passes arguments without a shell, and stdin", async () => {
+  const { path } = initRepo();
+  const argument = "a b'\"$HOME;`id`\n-x";
+  const echoed = await localRunner.run(["rev-parse", "--sq-quote", argument], { ...options, cwd: path });
+  expect(echoed.stdout).toContain("$HOME;`id`\n-x");
+  const hashed = await localRunner.run(["hash-object", "--stdin"], { ...options, cwd: path, stdin: "hello\n" });
+  expect(hashed.stdout.trim()).toBe("ce013625030ba8dba906f756967f9e9ca394464a");
+});
+
+test("ignores a repository that the environment names", async () => {
+  const { path } = initRepo();
+  vi.stubEnv("GIT_DIR", initRepo().path);
+  const { stdout } = await localRunner.run(["rev-parse", "--show-toplevel"], { ...options, cwd: path });
+  expect(stdout.trim()).toBe(path);
+});
+
+test("reports a timeout without waiting for the command", async () => {
+  slowGit();
+  const start = performance.now();
+  await expect(localRunner.run(["status"], { ...options, timeoutMs: 100 })).rejects.toMatchObject({
+    error: { code: "timeout" },
+  });
+  expect(performance.now() - start).toBeLessThan(2000);
+});
+
+test("reports a missing git", async () => {
+  vi.stubEnv("PATH", newPath());
+  await expect(localRunner.run(["status"], options)).rejects.toMatchObject({ error: { code: "git_missing" } });
+});
+
+test("stops when the request is cancelled", async () => {
+  slowGit();
+  const controller = new AbortController();
+  const running = localRunner.run(["status"], { ...options, signal: controller.signal });
+  controller.abort();
+  await expect(running).rejects.toMatchObject({ code: "cancelled" });
+  await expect(localRunner.run(["status"], { ...options, signal: controller.signal })).rejects.toMatchObject({
+    code: "cancelled",
+  });
+});
+
+test("reads run without prompts, locks or a foreign language, for at most 30 seconds", async () => {
+  const run = vi.fn<Runner["run"]>(async () => ({ exitCode: 0, stdout: "out", stderr: "" }));
+  expect(await readGit({ runner: { run }, cwd: "/repo" }, ["status"])).toBe("out");
+  expect(run).toHaveBeenCalledWith(["status"], {
+    cwd: "/repo",
+    env: { LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1" },
+    timeoutMs: 30_000,
+  });
+});

@@ -2,7 +2,7 @@
 
 Orca sidebar plugin that shows a commit graph and runs the branch, tag, worktree and repository settings actions people use most, for local repositories and repositories on SSH hosts.
 Stack: TypeScript (strict), React 19, Vite 8 (panel and worker bundled separately), system `git` and `ssh`, pnpm 12.30.1, Node 26.
-Status: scaffold only. The panel shows a placeholder and the worker answers `app.ping`; no feature of `docs/SPEC.md` exists yet.
+Status: the worker reads local repositories (`repo.open`, `repo.state`, `repo.check`, `graph.page`). The panel is still a placeholder, and SSH hosts and write actions do not exist yet.
 
 ## Key Requirements
 
@@ -35,11 +35,13 @@ Status: scaffold only. The panel shows a placeholder and the worker answers `app
 - `orca-plugin.json`: Manifest: one HTML panel (`graph`), the worker `main`, three capabilities.
 - `dist/`: Committed build output: `panel/` and `worker/main.mjs`.
 - `src/protocol.ts`: The only panel ↔ worker contract: request names, inputs and outputs.
-- `src/worker/`: Node side. `main.ts` only registers request handlers.
+- `src/worker/`: Node side. `main.ts` registers request handlers and checks their input; `workspaces.ts` turns a workspace id into a `Repo`; `errors.ts` classifies failures and masks credentials.
+- `src/worker/exec/`: `Runner`, which runs `git` on the machine that holds the repository; `local.ts` spawns it here.
+- `src/worker/git/`: Git commands and their parsers, one file per topic. Reads go through `readGit` in `repo.ts`.
 - `src/panel/`: React UI. `host/` is the only layer that touches `window.orca`: `types.ts` (`PanelHost`), `orcaHost.ts`, `devHost.ts` (dev server and E2E).
-- `test/`: Vitest setup and the local stand-in for `orca/testing`.
+- `test/`: Vitest setup, the local stand-in for `orca/testing`, and `gitRepo.ts` for real repositories isolated from the user's Git config.
 - `.orca-types/`: Orca typings, copied from what `orca plugin types <dir>` writes to `<dir>/.orca/types`. Refresh them when `engines.orca` goes up; never edit them.
-- Planned in `docs/SPEC.md` and created with the first feature that needs them: `src/graph/`, `src/worker/{git,exec}/`, `src/panel/state/`.
+- Planned in `docs/SPEC.md` and created with the first feature that needs them: `src/graph/`, `src/panel/state/`.
 - Dependency direction: `panel → protocol, graph`; `worker → protocol`. `panel` and `worker` never import each other, `graph` imports nothing, and `worker/git` knows only the `Runner` interface, not whether it runs locally or over SSH.
 
 ## Code Conventions
@@ -84,3 +86,16 @@ Status: scaffold only. The panel shows a placeholder and the worker answers `app
 ## References
 
 - [docs/SPEC.md](docs/SPEC.md): Requirements, architecture and decision log (Korean). The owner maintains it.
+
+## Accepted Review Exceptions
+
+### AR-001
+
+- Applies to: `listWorktrees` in `src/worker/git/worktree.ts`, path of the main worktree when read from a linked worktree of a submodule or of a `--separate-git-dir` repository
+- Original severity: HIGH
+- Accepted behavior: the path is the folder that Git reports, which is not the main worktree
+- Basis: out-of-scope: `git worktree list` itself reports the wrong folder, and Git records the right one nowhere for `--separate-git-dir`
+- Rationale: both layouts are rare, and every other field is right
+- Compensating controls: the path is right when read from the main worktree itself
+- Re-open when: an action writes to the reported path without checking it first
+- Approved: agent / 2026-12-28
