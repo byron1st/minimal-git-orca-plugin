@@ -48,7 +48,7 @@ Status: scaffold only. The panel shows a placeholder and the worker answers `app
 - Never swallow errors. Turn Git and SSH failures into the error codes of `docs/SPEC.md`; treat unknown ones as `git_failed`. Return them from the worker as `{ ok: false, error: { code, message, detail } }`; do not throw them, because Orca turns unknown codes into `action_failed`.
 - Read Git output only from machine formats (`--porcelain`, `--format`, `-z`), and run Git with `LC_ALL=C` and `GIT_TERMINAL_PROMPT=0`.
 - Pass full ref names (`refs/heads/…`, `refs/tags/…`) to Git and check user input with `git check-ref-format`.
-- Colors, radius and fonts use `--orca-*` variables only. Graph lane colors are the one exception.
+- Colors, radius and fonts use `--orca-*` variables only. The two exceptions, each with a light and a dark value, are the graph lane colors and the warning color, because Orca has no variable for them.
 - UI text, code and this file are in English; `docs/SPEC.md` is in Korean.
 - Naming: components `PascalCase.tsx`, everything else `camelCase.ts`.
 - Source changes ship with a fresh `pnpm build`: commit `dist/` and `THIRD_PARTY_NOTICES.md` in the same commit.
