@@ -1,0 +1,226 @@
+import { useRef, useState } from "react";
+import type { AppError, Changes, ChangedFile, Commit, CommitDetails, Person } from "../../protocol";
+import type { PanelHost } from "../host/types";
+import { useCommit } from "../state/commit";
+import type { Label, TagStatus } from "../state/labels";
+import Icon from "./Icon";
+import RefLabel, { kindOf } from "./RefLabel";
+import { dateTime } from "./time";
+
+type Props = {
+  host: PanelHost;
+  workspaceId: string;
+  hash: string;
+  /** The commit as the graph knows it. Missing while the graph is still being read up to it. */
+  commit: Commit | undefined;
+  labels: Label[];
+  /** The remote that tags are compared with. */
+  remote: string | null;
+  onSelect(hash: string): void;
+  onClose(): void;
+};
+
+export default function CommitDetail({ host, workspaceId, hash, commit, labels, remote, onSelect, onClose }: Props) {
+  const { result, retry } = useCommit(host, workspaceId, hash);
+  const section = useRef<HTMLElement>(null);
+  const details = result?.ok ? result.value : null;
+  const subject = details?.subject ?? commit?.subject;
+  return (
+    <section ref={section} className="detail" aria-label="Commit details" aria-busy={!result} tabIndex={-1}>
+      <div className="detail-head">
+        <h2>{subject || (details ? "No message" : `Commit ${hash.slice(0, 7)}`)}</h2>
+        <button type="button" className="icon-button" aria-label="Close details" onClick={onClose}>
+          <Icon name="close" />
+        </button>
+      </div>
+      <div key={hash} className="detail-body">
+        {details?.body && <p className="detail-message">{details.body}</p>}
+        {labels.length > 0 && (
+          <ul className="detail-refs">
+            {labels.map((label, index) => (
+              <li key={index}>
+                <RefLabel label={label.status ? { ...label, note: undefined } : label} />
+                <span className="ellipsis">{describeRef(label, remote)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {details && (
+          <Facts
+            details={details}
+            onSelect={(parent) => {
+              onSelect(parent);
+              // The link that has the focus goes away with the commit.
+              section.current?.focus();
+            }}
+          />
+        )}
+        {details && <Files changes={details.changes} />}
+        {!result && <p className="muted">Reading the commit…</p>}
+        {result && !result.ok && <ReadError error={result.error} onRetry={retry} />}
+      </div>
+    </section>
+  );
+}
+
+const ON_REMOTE: Record<TagStatus, (remote: string) => string> = {
+  same: (remote) => `Same on ${remote}`,
+  local: (remote) => `Not on ${remote}`,
+  differs: (remote) => `Different on ${remote}`,
+  unknown: (remote) => `Refresh to compare with ${remote}`,
+};
+
+function describeRef(label: Label, remote: string | null): string {
+  return label.status && remote !== null ? ON_REMOTE[label.status](remote) : kindOf(label);
+}
+
+function Facts({ details, onSelect }: { details: CommitDetails; onSelect(hash: string): void }) {
+  const { hash, parents, author, committer } = details;
+  const isSamePerson = author.name === committer.name && author.email === committer.email;
+  return (
+    <dl className="detail-facts">
+      <dt>Author</dt>
+      <PersonAndDate person={author} />
+      {(!isSamePerson || author.at !== committer.at) && (
+        <>
+          <dt>Committer</dt>
+          <PersonAndDate person={committer} />
+        </>
+      )}
+      <dt>Commit</dt>
+      <dd>
+        <Hash hash={hash} />
+      </dd>
+      <dt>{parents.length > 1 ? "Parents" : "Parent"}</dt>
+      <dd className="detail-parents">
+        {parents.length === 0 && "None"}
+        {parents.map((parent) => (
+          <button
+            key={parent}
+            type="button"
+            className="link-button mono"
+            title={parent}
+            onClick={() => onSelect(parent)}
+          >
+            {parent.slice(0, 7)}
+          </button>
+        ))}
+      </dd>
+    </dl>
+  );
+}
+
+function PersonAndDate({ person: { name, email, at } }: { person: Person }) {
+  return (
+    <dd title={email}>
+      {name} · {dateTime(at)}
+    </dd>
+  );
+}
+
+/** The full hash and its copy button. Where the clipboard is off limits, the hash is left selected instead. */
+function Hash({ hash }: { hash: string }) {
+  const text = useRef<HTMLSpanElement>(null);
+  const [outcome, setOutcome] = useState<"copied" | "refused" | null>(null);
+
+  async function copy(): Promise<void> {
+    try {
+      // Missing altogether in a page that is not served over HTTPS; that ends in `catch` too.
+      await navigator.clipboard.writeText(hash);
+      setOutcome("copied");
+    } catch (cause) {
+      console.error("[minimal-git] Could not copy the hash", cause);
+      setOutcome("refused");
+      if (text.current) window.getSelection()?.selectAllChildren(text.current);
+    }
+  }
+
+  return (
+    <>
+      <span className="detail-hash">
+        <span ref={text} className={outcome === "refused" ? "mono hash-whole" : "mono ellipsis"}>
+          {hash}
+        </span>
+        <button
+          type="button"
+          className="icon-button copy-button"
+          aria-label="Copy full hash"
+          onClick={() => void copy()}
+        >
+          <Icon name={outcome === "copied" ? "check" : "copy"} size={12} />
+        </button>
+      </span>
+      <span className={outcome === "refused" ? "muted" : "visually-hidden"} aria-live="polite">
+        {outcome === "refused" && "Orca does not allow copying here. The hash is selected; press ⌘C."}
+        {outcome === "copied" && "Copied"}
+      </span>
+    </>
+  );
+}
+
+function Files({ changes }: { changes: Changes | null }) {
+  if (!changes) return <p className="muted">This partial clone does not have the file list of this commit.</p>;
+  const { files, fileCount, added, deleted } = changes;
+  const isCounted = files.every(({ lines }) => lines !== "unknown");
+  const count = fileCount.toLocaleString("en-US");
+  return (
+    <div className="detail-files">
+      <h3>
+        <span>{fileCount === 1 ? "1 file changed" : `${fileCount === 0 ? "No" : count} files changed`}</span>
+        {isCounted && fileCount > 0 && <LineCounts added={added} deleted={deleted} />}
+      </h3>
+      {!isCounted && <p className="muted">This partial clone does not have the contents to count lines.</p>}
+      <ul>
+        {files.map((file) => (
+          <File key={file.path} file={file} />
+        ))}
+      </ul>
+      {files.length < fileCount && (
+        <p className="muted">
+          The first {files.length} of {count} files are shown.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function File({ file: { path, oldPath, lines } }: { file: ChangedFile }) {
+  const nameStart = path.lastIndexOf("/") + 1;
+  const before = oldPath === undefined ? "" : `${oldPath} → `;
+  return (
+    <li>
+      <span className="file-path mono" title={before + path}>
+        <span className="file-folder ellipsis">{before + path.slice(0, nameStart)}</span>
+        <span className="file-name ellipsis">{path.slice(nameStart)}</span>
+      </span>
+      {typeof lines === "object" && <LineCounts {...lines} />}
+      {lines === "binary" && <span className="muted">binary</span>}
+    </li>
+  );
+}
+
+function LineCounts({ added, deleted }: { added: number; deleted: number }) {
+  return (
+    <span className="line-counts mono">
+      +{added} −{deleted}
+    </span>
+  );
+}
+
+function ReadError({ error, onRetry }: { error: AppError; onRetry(): void }) {
+  return (
+    <div role="alert">
+      <p className="detail-error">Could not read this commit. {error.message}</p>
+      {error.detail && (
+        <details className="git-output">
+          <summary>Git output</summary>
+          <pre>{error.detail}</pre>
+        </details>
+      )}
+      <button type="button" className="button button-outline" onClick={onRetry}>
+        <Icon name="refresh" size={14} />
+        Try again
+      </button>
+    </div>
+  );
+}

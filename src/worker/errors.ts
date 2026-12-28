@@ -18,9 +18,12 @@ export function hostError(code: HostErrorCode, message: string): Error {
   return Object.assign(new Error(message), { code });
 }
 
-/** Hides the user info of every URL in `text`. */
+/**
+ * Hides the user info of every URL in `text`. After a `user:` up to the last `@`, because a
+ * password can contain a `/` or an `@`. That can hide a part of the path too.
+ */
 export function maskCredentials(text: string): string {
-  return text.replace(/:\/\/[^\s/]*@/g, "://***@");
+  return text.replace(/:\/\/([^\s/:]*:\S*|[^\s/]*)@/g, "://***@");
 }
 
 /** Makes what a program printed safe to show and to log: masked first, so that the cut cannot split a URL. */
@@ -47,6 +50,12 @@ const GIT_FAILURES: { pattern: RegExp; code: ErrorCode; message: string }[] = [
     pattern: /Authentication failed|could not read (Username|Password)|Permission denied \(/,
     code: "auth_failed",
     message: "The remote did not accept the Git login of this machine.",
+  },
+  {
+    pattern:
+      /Could not resolve host|Failed to connect|Connection (refused|timed out)|Operation timed out|Network is unreachable|No route to host/,
+    code: "git_failed",
+    message: "The remote could not be reached.",
   },
 ];
 

@@ -11,6 +11,11 @@ vi.stubGlobal(
   },
 );
 
+// jsdom has no `scrollTo` on elements. Like there, no scroll event follows.
+Element.prototype.scrollTo = function (this: Element, options?: ScrollToOptions | number) {
+  if (typeof options === "object" && options.top !== undefined) this.scrollTop = options.top;
+};
+
 afterEach(() => {
   cleanup();
 });

@@ -1,7 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { RepoState } from "../../protocol";
-import type { ViewSettings } from "../host/types";
-import { labelsByCommit } from "../state/labels";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { MAX_PAGE_COMMITS, type RepoState, type SearchPart } from "../../protocol";
+import type { Label } from "../state/labels";
 import type { Graph } from "../state/repository";
 import CommitRow from "./CommitRow";
 import { gutterWidth, ROW_HEIGHT } from "./geometry";
@@ -16,14 +15,27 @@ const ROW_PADDING_RIGHT = 12;
 type Props = {
   graph: Graph;
   state: RepoState;
-  settings: ViewSettings;
+  labels: Map<string, Label[]>;
+  selected: string | null;
+  /** Marked in the subjects. */
+  query: string;
+  /** The rows that stay clear while the others fade; null when nothing is searched. */
+  matches: SearchPart["matches"] | null;
+  /** Each new object scrolls once to `targetHash`, as soon as there is one and its page has been read. */
+  target: object | null;
+  targetHash: string | null;
   /** The last read failed. The next page is asked for again when this ends. */
-  stale: boolean;
-  onNearEnd(): void;
+  paused: boolean;
+  scroller: RefObject<HTMLElement | null>;
+  onLoadMore(limit?: number): void;
+  onSelect(hash: string): void;
 };
 
-export default function GraphView({ graph, state, settings, stale, onNearEnd }: Props) {
-  const scroller = useRef<HTMLElement>(null);
+export default function GraphView(props: Props) {
+  const { graph, state, labels, selected, query, matches, target, targetHash, paused } = props;
+  const { scroller, onLoadMore, onSelect } = props;
+  /** The last `target` that was scrolled to. */
+  const reached = useRef<object>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [firstVisible, setFirstVisible] = useState(0);
   const now = useNow();
@@ -36,7 +48,7 @@ export default function GraphView({ graph, state, settings, stale, onNearEnd }: 
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [scroller]);
 
   const { commits, layout, done } = graph;
   const uncommitted = state.changedFiles > 0;
@@ -45,37 +57,66 @@ export default function GraphView({ graph, state, settings, stale, onNearEnd }: 
   const start = Math.min(Math.max(0, firstVisible - OVERSCAN_ROWS), rows);
   const end = Math.min(rows, firstVisible + Math.ceil(size.height / ROW_HEIGHT) + 1 + OVERSCAN_ROWS);
 
-  const nearEnd = !done && !stale && end + PREFETCH_ROWS >= rows;
-  useEffect(() => {
-    if (nearEnd) onNearEnd();
-    // `graph` is here because one more page can leave the end just as near.
-  }, [nearEnd, graph, onNearEnd]);
+  const indexes = useMemo(() => new Map(commits.map(({ hash }, index) => [hash, index])), [commits]);
+  const targetIndex = targetHash === null ? undefined : indexes.get(targetHash);
+  // After the first render of the row, when the details below may have made the graph smaller.
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!element || !target || targetIndex === undefined || reached.current === target) return;
+    reached.current = target;
+    const top = (targetIndex + firstCommitRow) * ROW_HEIGHT;
+    const { scrollTop, clientHeight } = element;
+    if (top >= scrollTop && top + ROW_HEIGHT <= scrollTop + clientHeight) return;
+    element.scrollTo({ top: top - (clientHeight - ROW_HEIGHT) / 2 });
+  }, [scroller, target, targetIndex, firstCommitRow]);
 
-  const labels = useMemo(() => labelsByCommit(state, settings), [state, settings]);
+  const canLoad = !done && !paused;
+  const nearEnd = end + PREFETCH_ROWS >= rows;
+  useEffect(() => {
+    if (!canLoad) return;
+    const isLooking = targetHash !== null && targetIndex === undefined && reached.current !== target;
+    if (isLooking) onLoadMore(MAX_PAGE_COMMITS);
+    else if (nearEnd) onLoadMore();
+    // `graph` is here because one more page can leave the end just as near.
+  }, [canLoad, nearEnd, target, targetHash, targetIndex, graph, onLoadMore]);
+
+  const matching = useMemo(() => matches && new Set(matches.map(({ hash }) => hash)), [matches]);
   const gutter = gutterWidth(layout.laneEnds.length);
   const head = state.head.kind === "unborn" ? null : state.head.commit;
 
   const items = [];
   for (let row = start; row < end; row++) {
     const commit = commits[row - firstCommitRow];
+    const isSelected = commit !== undefined && commit.hash === selected;
+    const isFaded = matching !== null && !(commit && matching.has(commit.hash));
     items.push(
       <li
         key={commit?.hash ?? "uncommitted"}
-        className="row"
-        style={{ paddingLeft: gutter }}
+        className={`row${isSelected ? " row-selected" : ""}${isFaded ? " row-faded" : ""}`}
         aria-posinset={row + 1}
         aria-setsize={done ? rows : -1}
       >
         {commit ? (
-          <CommitRow
-            commit={commit}
-            labels={labels.get(commit.hash) ?? []}
-            current={commit.hash === head}
-            width={size.width - gutter - ROW_PADDING_RIGHT}
-            now={now}
-          />
+          <button
+            type="button"
+            className="row-content"
+            style={{ paddingLeft: gutter }}
+            aria-current={isSelected || undefined}
+            onClick={() => onSelect(commit.hash)}
+          >
+            <CommitRow
+              commit={commit}
+              labels={labels.get(commit.hash) ?? []}
+              query={query}
+              current={commit.hash === head}
+              width={size.width - gutter - ROW_PADDING_RIGHT}
+              now={now}
+            />
+          </button>
         ) : (
-          <span className="row-uncommitted ellipsis">Uncommitted changes ({state.changedFiles})</span>
+          <span className="row-content row-uncommitted ellipsis" style={{ paddingLeft: gutter }}>
+            Uncommitted changes ({state.changedFiles})
+          </span>
         )}
       </li>,
     );

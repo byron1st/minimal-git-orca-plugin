@@ -1,4 +1,4 @@
-import type { Label, LabelKind } from "../state/labels";
+import type { Label, LabelKind, TagStatus } from "../state/labels";
 import Icon, { type IconName } from "./Icon";
 
 const LOOKS: Record<LabelKind, { icon: IconName; title: string }> = {
@@ -10,13 +10,27 @@ const LOOKS: Record<LabelKind, { icon: IconName; title: string }> = {
   tag: { icon: "tag", title: "Tag" },
 };
 
-export default function RefLabel({ label: { kind, name, note } }: { label: Label }) {
-  const { icon, title } = LOOKS[kind];
+const TAG_TITLES: Record<TagStatus, string> = {
+  same: "Tag, same on the remote",
+  local: "Tag, only on this machine",
+  differs: "Tag, different on the remote",
+  unknown: "Tag, remote not read yet",
+};
+
+/** What the shape of a label says, in words. */
+export function kindOf({ kind, status }: Label): string {
+  return status ? TAG_TITLES[status] : LOOKS[kind].title;
+}
+
+export default function RefLabel({ label }: { label: Label }) {
+  const { kind, name, note, status } = label;
+  const title = kindOf(label);
   return (
     <span className={`label label-${kind}`} title={`${title}: ${name}`}>
-      <Icon name={icon} size={11} />
+      <Icon name={LOOKS[kind].icon} size={11} />
+      <span className="visually-hidden">{title}: </span>
       <span className="ellipsis">{name}</span>
-      {note && <span className="label-note">{note}</span>}
+      {note && <span className={status === "differs" ? "label-note label-note-warning" : "label-note"}>{note}</span>}
     </span>
   );
 }

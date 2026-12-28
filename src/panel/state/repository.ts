@@ -10,6 +10,7 @@ import {
   type Result,
 } from "../../protocol";
 import type { FocusedWorkspace, PanelHost } from "../host/types";
+import { ask } from "./ask";
 
 const PAGE_COMMITS = 300;
 const CHECK_INTERVAL_MS = { local: 3_000, remote: 10_000 };
@@ -27,14 +28,26 @@ export type View =
   | { kind: "none" }
   | { kind: "loading"; repo: RepoTitle }
   | { kind: "failed"; repo: RepoTitle; error: AppError }
-  | { kind: "ready"; repo: RepoInfo; state: RepoState; graph: Graph; stale: Stale | null };
+  | {
+      kind: "ready";
+      /** The workspace that `repo` was opened for. */
+      workspaceId: string;
+      repo: RepoInfo;
+      state: RepoState;
+      graph: Graph;
+      /** The last check failed. */
+      stale: Stale | null;
+      /** The next page of the graph could not be read. Lasts until it is read, however many checks work. */
+      pageError: AppError | null;
+    };
 
 type Action =
   | { type: "closed" }
   | { type: "opening"; repo: RepoTitle }
   | { type: "failed"; repo: RepoTitle; error: AppError }
-  | { type: "loaded"; repo: RepoInfo; state: RepoState; graph: Graph }
+  | { type: "loaded"; workspaceId: string; repo: RepoInfo; state: RepoState; graph: Graph }
   | { type: "extended"; page: GraphPage }
+  | { type: "page failed"; error: AppError }
   | { type: "checked" }
   | { type: "check failed"; stale: Stale };
 
@@ -47,10 +60,17 @@ function reduce(view: View, action: Action): View {
       return { kind: "loading", repo: action.repo };
     case "failed":
       return { kind: "failed", repo: action.repo, error: action.error };
-    case "loaded":
-      return { kind: "ready", repo: action.repo, state: action.state, graph: action.graph, stale: null };
+    case "loaded": {
+      const { workspaceId, repo, state, graph } = action;
+      const pageError = view.kind === "ready" && view.graph === graph ? view.pageError : null;
+      return { kind: "ready", workspaceId, repo, state, graph, stale: null, pageError };
+    }
     case "extended":
-      return view.kind === "ready" ? { ...view, graph: extend(view.graph, action.page) } : view;
+      return view.kind === "ready" ? { ...view, graph: extend(view.graph, action.page), pageError: null } : view;
+    case "page failed":
+      return view.kind === "ready" && view.pageError?.message !== action.error.message
+        ? { ...view, pageError: action.error }
+        : view;
     case "checked":
       return view.kind === "ready" && view.stale ? { ...view, stale: null } : view;
     case "check failed":
@@ -70,9 +90,9 @@ function extend(graph: Graph, { commits, done }: GraphPage): Graph {
 
 export type Repository = {
   view: View;
-  /** Reads the next page of the graph. Does nothing while one is on its way. */
-  loadMore(): void;
-  /** Checks for changes now instead of at the next interval. */
+  /** Reads the next page of the graph, `limit` commits long. Does nothing while one is on its way. */
+  loadMore(limit?: number): void;
+  /** Checks for changes now instead of at the next interval, or as soon as the running check has ended. */
   check(): void;
   /** Opens the workspace again after a failure. */
   retry(): void;
@@ -95,6 +115,8 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
   let shown = 0;
   /** The generation whose check is running, so that checks never overlap. */
   let checking = 0;
+  /** Someone asked for a check during the running one, which may have looked too early. */
+  let checkAgain = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let checkedAt = 0;
   /** The graph whose next page is on its way. */
@@ -135,7 +157,7 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     if (!loaded.ok) return dispatch({ type: "failed", repo, error: loaded.error });
     checkedAt = Date.now();
     shown = current;
-    dispatch({ type: "loaded", repo, ...loaded.value });
+    dispatch({ type: "loaded", workspaceId: target.id, repo, ...loaded.value });
     schedule(repo.host);
   }
 
@@ -179,8 +201,10 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
 
   async function check(): Promise<void> {
     const current = generation;
+    if (checking === current) checkAgain = true;
     if (checking === current || shown !== current || view.kind !== "ready" || !workspace) return;
     checking = current;
+    checkAgain = false;
     clearTimeout(timer);
     const { repo, state, graph } = view;
     const workspaceId = workspace.id;
@@ -193,7 +217,7 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     } else if (checked.value.changed) {
       const loaded = await read(workspaceId, graph);
       if (current !== generation) return;
-      if (loaded.ok) dispatch({ type: "loaded", repo, ...loaded.value });
+      if (loaded.ok) dispatch({ type: "loaded", workspaceId, repo, ...loaded.value });
       else error = loaded.error;
     }
     if (error) {
@@ -201,22 +225,22 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     } else {
       checkedAt = Date.now();
       dispatch({ type: "checked" });
+      if (view.pageError) void loadMore();
     }
     checking = 0;
-    schedule(repo.host);
+    if (checkAgain) void check();
+    else schedule(repo.host);
   }
 
-  async function loadMore(): Promise<void> {
-    if (view.kind !== "ready" || !workspace || view.graph.done || extending === view.graph) return;
-    const { graph } = view;
+  async function loadMore(limit = PAGE_COMMITS): Promise<void> {
+    if (view.kind !== "ready" || view.graph.done || extending === view.graph) return;
+    const { graph, workspaceId } = view;
     extending = graph;
-    const page = await ask(
-      host.request("graph.page", { workspaceId: workspace.id, skip: graph.commits.length, limit: PAGE_COMMITS }),
-    );
+    const page = await ask(host.request("graph.page", { workspaceId, skip: graph.commits.length, limit }));
     if (extending === graph) extending = null;
     // The page continues this graph and no other one.
     if (view.kind !== "ready" || view.graph !== graph) return;
-    if (!page.ok) dispatch({ type: "check failed", stale: { error: page.error, checkedAt } });
+    if (!page.ok) dispatch({ type: "page failed", error: page.error });
     else if (page.value.tips === graph.tips) dispatch({ type: "extended", page: page.value });
     else void check();
   }
@@ -238,7 +262,7 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
         workspace = null;
       };
     },
-    loadMore: () => void loadMore(),
+    loadMore: (limit?: number) => void loadMore(limit),
     check: () => void check(),
     retry() {
       if (!workspace) return;
@@ -246,15 +270,4 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
       void open(workspace);
     },
   };
-}
-
-/** Turns a rejected request into an error like any other: the worker is stopped, crashed or too slow. */
-async function ask<T>(request: Promise<Result<T>>): Promise<Result<T>> {
-  try {
-    return await request;
-  } catch (cause) {
-    console.error("[minimal-git] The worker did not answer", cause);
-    const detail = cause instanceof Error ? cause.message : String(cause);
-    return { ok: false, error: { code: "git_failed", message: "The plugin worker did not answer.", detail } };
-  }
 }

@@ -1,7 +1,16 @@
 import type { OrcaWorkerApi, PanelRequestContext } from "orca/worker";
-import { MAX_PAGE_COMMITS, type Result, type WorkspaceInput } from "../protocol";
+import {
+  MAX_PAGE_COMMITS,
+  MAX_QUERY_LENGTH,
+  MAX_SEARCH_COMMITS,
+  type Result,
+  type SearchInput,
+  type WorkspaceInput,
+} from "../protocol";
 import { AppFailure, hostError, maskCredentials } from "./errors";
-import { readFingerprint, readGraphPage, readState } from "./git/state";
+import { readCommit } from "./git/commit";
+import { fetchRemote } from "./git/remote";
+import { readFingerprint, readGraphPage, readState, searchGraph } from "./git/state";
 import { describeWorkspace, findWorkspace, type Workspace } from "./workspaces";
 
 /** Git reads `--skip` as a 32-bit number. */
@@ -45,7 +54,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   );
   orca.panels.handle(
     "graph.page",
-    answer("graph.page", parsePage, ({ repo }, input, signal) => readGraphPage(repo, input, signal)),
+    answer(
+      "graph.page",
+      (input) => parsePage(input),
+      ({ repo }, input, signal) => readGraphPage(repo, input, signal),
+    ),
+  );
+  orca.panels.handle(
+    "graph.search",
+    answer("graph.search", parseSearch, ({ repo }, input, signal) => searchGraph(repo, input, signal)),
+  );
+  orca.panels.handle(
+    "commit.details",
+    answer("commit.details", parseCommit, ({ repo }, { hash }, signal) => readCommit(repo, hash, signal)),
+  );
+  orca.panels.handle(
+    "remote.fetch",
+    answer("remote.fetch", parseRemote, ({ repo }, { remote }, signal) => fetchRemote(repo, remote, signal)),
   );
 }
 
@@ -61,12 +86,37 @@ function parseCheck(input: unknown): WorkspaceInput & { fingerprint: string } {
   return { ...parseWorkspace(input), fingerprint };
 }
 
-function parsePage(input: unknown): WorkspaceInput & { skip: number; limit: number } {
+function parsePage(input: unknown, maxLimit = MAX_PAGE_COMMITS): WorkspaceInput & { skip: number; limit: number } {
   const skip = field(input, "skip");
   const limit = field(input, "limit");
   if (!isIntegerBetween(skip, 0, MAX_SKIP)) throw invalid("skip");
-  if (!isIntegerBetween(limit, 1, MAX_PAGE_COMMITS)) throw invalid("limit");
+  if (!isIntegerBetween(limit, 1, maxLimit)) throw invalid("limit");
   return { ...parseWorkspace(input), skip, limit };
+}
+
+function parseSearch(input: unknown): SearchInput {
+  const query = field(input, "query");
+  const include = field(input, "include");
+  if (typeof query !== "string" || query === "" || query.length > MAX_QUERY_LENGTH) throw invalid("query");
+  if (!Array.isArray(include) || !include.every(isHash)) throw invalid("include");
+  return { ...parsePage(input, MAX_SEARCH_COMMITS), query, include };
+}
+
+function parseCommit(input: unknown): WorkspaceInput & { hash: string } {
+  const hash = field(input, "hash");
+  if (!isHash(hash)) throw invalid("hash");
+  return { ...parseWorkspace(input), hash };
+}
+
+function parseRemote(input: unknown): WorkspaceInput & { remote: string } {
+  const remote = field(input, "remote");
+  if (typeof remote !== "string" || remote === "") throw invalid("remote");
+  return { ...parseWorkspace(input), remote };
+}
+
+/** A full SHA-1 or SHA-256 hash. */
+function isHash(value: unknown): value is string {
+  return typeof value === "string" && /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
 }
 
 function field(input: unknown, name: string): unknown {

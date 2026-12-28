@@ -21,6 +21,7 @@ body {
 }
 
 #root {
+  position: relative;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -42,6 +43,24 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.muted {
+  margin: 0;
+  color: var(--orca-muted-foreground);
+}
+
+.mono {
+  font-family: var(--orca-font-mono);
 }
 
 .icon {
@@ -86,6 +105,12 @@ button {
   background: transparent;
 }
 
+.button-outline {
+  border-color: var(--orca-border);
+  font-weight: 500;
+  background: var(--orca-background);
+}
+
 .icon-button {
   display: inline-flex;
   flex: none;
@@ -100,8 +125,40 @@ button {
   background: transparent;
 }
 
+.icon-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.link-button {
+  flex: none;
+  padding: 0;
+  border: 0;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  background: none;
+}
+
+.spinning .icon {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinning .icon {
+    opacity: 0.45;
+    animation: none;
+  }
+}
+
 .button-ghost:hover,
-.icon-button:hover,
+.button-outline:hover,
+.icon-button:not(:disabled):hover,
 .option:hover {
   background: var(--orca-muted);
 }
@@ -182,6 +239,80 @@ button {
 
 .stale .button {
   font-size: 13px;
+}
+
+/* Search */
+
+.search-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px 8px 12px;
+  border-bottom: 1px solid var(--orca-border);
+}
+
+.search-field {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--orca-ring);
+  border-radius: var(--mg-control-radius);
+}
+
+.search-field:focus-within {
+  box-shadow: 0 0 0 3px var(--orca-accent);
+}
+
+.search-field input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  box-shadow: none;
+}
+
+.search-field input::placeholder {
+  color: var(--orca-muted-foreground);
+}
+
+.search-count {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--orca-muted-foreground);
+}
+
+.search-progress {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 12px;
+  border-top: 1px solid var(--orca-border);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+}
+
+.search-progress-failed {
+  color: var(--mg-warning-ink);
+}
+
+mark {
+  outline: 1px solid color-mix(in srgb, var(--mg-warning) 60%, transparent);
+  color: inherit;
+  background: color-mix(in srgb, var(--mg-warning) 30%, transparent);
 }
 
 /* View options */
@@ -277,12 +408,36 @@ button {
 }
 
 .row {
+  height: 44px;
+}
+
+.row-content {
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: 1px;
-  height: 44px;
-  padding-right: 12px;
+  width: 100%;
+  height: 100%;
+  padding: 0 12px 0 0;
+  border: 0;
+  text-align: left;
+  background: transparent;
+}
+
+button.row-content:hover {
+  background: var(--orca-muted);
+}
+
+.row-selected button.row-content {
+  background: var(--orca-accent);
+}
+
+.row-content:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--orca-ring);
+}
+
+.row-faded .row-content {
+  opacity: 0.45;
 }
 
 .row-line {
@@ -327,6 +482,7 @@ button {
 }
 
 .row-uncommitted {
+  line-height: 44px;
   color: var(--orca-muted-foreground);
 }
 
@@ -351,6 +507,10 @@ button {
 .label-note {
   flex: none;
   font-variant-numeric: tabular-nums;
+}
+
+.label-note-warning {
+  color: var(--mg-warning-ink);
 }
 
 .label-current {
@@ -388,6 +548,259 @@ button {
   border: 0;
   color: var(--orca-muted-foreground);
   background: none;
+}
+
+/* Commit details */
+
+.detail {
+  display: flex;
+  flex: 0 0 min(448px, 60%);
+  flex-direction: column;
+  min-height: 0;
+  border-top: 1px solid var(--orca-border);
+}
+
+.detail:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--orca-ring);
+}
+
+.detail-head {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 8px 0 12px;
+}
+
+.detail-head h2 {
+  flex: 1;
+  min-width: 0;
+  /* A subject can be a whole paragraph. */
+  max-height: 104px;
+  margin: 0;
+  padding-top: 4px;
+  overflow-y: auto;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.detail-body {
+  /* Hidden texts are placed in it and not in the whole panel. */
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: 4px 12px 12px;
+  overflow-y: auto;
+}
+
+.detail-body > * {
+  flex: none;
+}
+
+.detail-message {
+  margin: 0;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+  white-space: pre-wrap;
+  color: var(--orca-muted-foreground);
+}
+
+.detail-refs {
+  margin: 0;
+  padding: 2px 0;
+  border: solid var(--orca-border);
+  border-width: 1px 0;
+  list-style: none;
+}
+
+.detail-refs li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+}
+
+.detail-refs .label:not(.label-current, .label-missingWorktree) {
+  color: var(--orca-foreground);
+}
+
+.detail-refs li > .ellipsis {
+  flex: 1 0 auto;
+}
+
+.detail-facts {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 4px 8px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.detail-facts dt {
+  color: var(--orca-muted-foreground);
+}
+
+.detail-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.detail-parents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+}
+
+.detail-hash {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.hash-whole {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.copy-button {
+  width: 20px;
+  height: 20px;
+}
+
+.detail-files {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.detail-files h3 {
+  display: flex;
+  justify-content: space-between;
+  margin: 0;
+  padding-bottom: 4px;
+  font: inherit;
+  font-weight: 600;
+}
+
+.detail-files ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.detail-files li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+}
+
+.file-path {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+/* The folder gives way before the name does. */
+.file-folder {
+  flex: 0 1000 auto;
+  white-space: pre;
+  color: var(--orca-muted-foreground);
+}
+
+.file-name {
+  flex: 0 1 auto;
+}
+
+.line-counts {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.detail-error {
+  margin: 0 0 8px;
+}
+
+.detail-body .button-outline {
+  margin-top: 8px;
+}
+
+/* Toasts */
+
+.toast {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  left: 12px;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 44px;
+  padding: 10px 8px 10px 14px;
+  border-radius: calc(var(--orca-radius) + 4px);
+  font-size: 14px;
+  line-height: 20px;
+  box-shadow: var(--mg-shadow-raised);
+}
+
+.toast > .icon {
+  margin-top: 2px;
+}
+
+.toast-done {
+  color: var(--orca-primary-foreground);
+  background: var(--orca-foreground);
+}
+
+.toast-failed {
+  color: var(--orca-destructive);
+  background: color-mix(in srgb, var(--orca-destructive) 10%, var(--orca-background));
+}
+
+.toast-failed .toast-title {
+  font-weight: 600;
+}
+
+.toast-body {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.toast-text {
+  font-size: 12px;
+  line-height: 16px;
+  text-wrap: pretty;
+}
+
+.toast .git-output {
+  margin-top: 4px;
+}
+
+.toast pre {
+  color: var(--orca-foreground);
+}
+
+.toast-close {
+  width: 24px;
+  height: 24px;
+  margin: -2px 0;
+  color: inherit;
+}
+
+.icon-button.toast-close:hover {
+  background: color-mix(in srgb, currentColor 15%, transparent);
 }
 
 /* First read */
@@ -466,17 +879,21 @@ button {
   text-wrap: pretty;
 }
 
-.notice details {
+/* What Git printed, folded away */
+
+.git-output {
   font-size: 12px;
   line-height: 16px;
 }
 
-.notice summary {
+.git-output summary {
   font-weight: 500;
   cursor: pointer;
 }
 
-.notice pre {
+.git-output pre {
+  max-height: 160px;
+  overflow: auto;
   margin: 6px 0 0;
   padding: 8px 10px;
   border-radius: var(--mg-control-radius);
