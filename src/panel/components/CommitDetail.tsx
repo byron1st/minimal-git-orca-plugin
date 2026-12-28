@@ -4,8 +4,9 @@ import type { PanelHost } from "../host/types";
 import { useCommit } from "../state/commit";
 import type { Label, TagStatus } from "../state/labels";
 import CopyText from "./CopyText";
+import FilePath from "./FilePath";
 import Icon from "./Icon";
-import type { Point } from "./Menu";
+import type { Point } from "./floating";
 import RefLabel, { kindOf } from "./RefLabel";
 import { dateTime } from "./time";
 
@@ -20,9 +21,11 @@ type Props = {
   remote: string | null;
   onSelect(hash: string): void;
   onCreate(kind: "createBranch" | "createTag"): void;
-  /** Whether the label stands for a branch or a tag, and not for a detached HEAD. */
-  hasMenu(label: Label): boolean;
-  onMenu(at: Point, label: Label): void;
+  /** Null when HEAD is at this commit already and has no branch. */
+  onCheckOut: (() => void) | null;
+  /** What the button of a label opens: a menu, or the place of a worktree. A detached HEAD has none. */
+  popupOf(label: Label): "menu" | "dialog" | null;
+  onPopup(kind: "menu" | "dialog", at: Point, label: Label): void;
   /** Whether to offer a push next to the label. */
   canPush(label: Label): boolean;
   onPush(label: Label): void;
@@ -39,8 +42,9 @@ export default function CommitDetail(props: Props) {
     remote,
     onSelect,
     onCreate,
-    hasMenu,
-    onMenu,
+    onCheckOut,
+    popupOf,
+    onPopup,
     canPush,
     onPush,
     onClose,
@@ -68,40 +72,49 @@ export default function CommitDetail(props: Props) {
             <Icon name="tag" size={14} />
             Tag…
           </button>
+          {onCheckOut && (
+            <button type="button" className="button button-outline" onClick={onCheckOut}>
+              <Icon name="checkout" size={14} />
+              Check out…
+            </button>
+          )}
         </div>
         {labels.length > 0 && (
           <ul className="detail-refs">
-            {labels.map((label, index) => (
-              <li key={index}>
-                <RefLabel label={label.status ? { ...label, note: undefined } : label} />
-                <span className="ellipsis">{describeRef(label, remote)}</span>
-                {canPush(label) && (
-                  <button
-                    type="button"
-                    className="button button-outline"
-                    aria-label={`Push ${label.name}`}
-                    onClick={() => onPush(label)}
-                  >
-                    <Icon name="upload" size={14} />
-                    Push
-                  </button>
-                )}
-                {hasMenu(label) && (
-                  <button
-                    type="button"
-                    className="icon-button"
-                    aria-label={`More actions for ${label.name}`}
-                    aria-haspopup="menu"
-                    onClick={({ currentTarget }) => {
-                      const { right, bottom } = currentTarget.getBoundingClientRect();
-                      onMenu({ x: right, y: bottom }, label);
-                    }}
-                  >
-                    <Icon name="more" />
-                  </button>
-                )}
-              </li>
-            ))}
+            {labels.map((label, index) => {
+              const popup = popupOf(label);
+              return (
+                <li key={index}>
+                  <RefLabel label={label.status ? { ...label, note: undefined } : label} />
+                  <span className="ellipsis">{describeRef(label, remote)}</span>
+                  {canPush(label) && (
+                    <button
+                      type="button"
+                      className="button button-outline"
+                      aria-label={`Push ${label.name}`}
+                      onClick={() => onPush(label)}
+                    >
+                      <Icon name="upload" size={14} />
+                      Push
+                    </button>
+                  )}
+                  {popup && (
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`More actions for ${label.name}`}
+                      aria-haspopup={popup}
+                      onClick={({ currentTarget }) => {
+                        const { right, bottom } = currentTarget.getBoundingClientRect();
+                        onPopup(popup, { x: right, y: bottom }, label);
+                      }}
+                    >
+                      <Icon name="more" />
+                    </button>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
         {details && (
@@ -204,14 +217,9 @@ function Files({ changes }: { changes: Changes | null }) {
 }
 
 function File({ file: { path, oldPath, lines } }: { file: ChangedFile }) {
-  const nameStart = path.lastIndexOf("/") + 1;
-  const before = oldPath === undefined ? "" : `${oldPath} → `;
   return (
     <li>
-      <span className="file-path mono" title={before + path}>
-        <span className="file-folder ellipsis">{before + path.slice(0, nameStart)}</span>
-        <span className="file-name ellipsis">{path.slice(nameStart)}</span>
-      </span>
+      <FilePath path={path} before={oldPath === undefined ? "" : `${oldPath} → `} />
       {typeof lines === "object" && <LineCounts {...lines} />}
       {lines === "binary" && <span className="muted">binary</span>}
     </li>

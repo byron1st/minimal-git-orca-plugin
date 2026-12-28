@@ -1,6 +1,7 @@
 import type { PluginRequestInput, PluginRequestOutput } from "orca";
 import type { AppError, Result } from "../../protocol";
 import {
+  behindOrdersApi,
   detachedOrdersApi,
   detailsOf,
   emptyOrdersApi,
@@ -115,6 +116,53 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
     const orders = ordersApi();
     return serve({ ...orders, state: { ...orders.state, remotes: ["fork", "origin"] } });
   },
+  /** `develop` can be updated. */
+  behind: () => serve(behindOrdersApi()),
+  /** Files that are not committed are in the way of a switch and of an update. */
+  dirty: () => {
+    const refuse = fail({
+      code: "dirty_conflict",
+      message: "Files with changes are in the way.",
+      files: ["internal/webhook/sender.go", "internal/log/redact.go"],
+    });
+    return { ...serve(ordersApi()), "head.switch": refuse, "branch.update": refuse };
+  },
+  "update-diverged": () => ({
+    ...serve(ordersApi()),
+    "branch.update": async () =>
+      ok({ kind: "diverged", ahead: 2, behind: 1, detail: "fatal: Not possible to fast-forward, aborting." }),
+  }),
+  /** Someone else is faster than the user. */
+  moved: () => ({
+    ...serve(ordersApi()),
+    "head.switch": async () => ok({ kind: "moved" }),
+    "branch.update": async () => ok({ kind: "moved" }),
+  }),
+  /** Another worktree takes the branch after the graph was read. */
+  elsewhere: () => ({
+    ...serve(ordersApi()),
+    "head.switch": async () => ok({ kind: "elsewhere", path: "/code/orders-api-totals" }),
+    "branch.update": async () => ok({ kind: "elsewhere", path: "/code/orders-api-totals" }),
+  }),
+  "hook-fails": () => {
+    const handlers = serve(ordersApi());
+    return {
+      ...handlers,
+      async "head.switch"(input) {
+        const switched = await handlers["head.switch"](input);
+        if (!switched.ok || switched.value.kind !== "switched") return switched;
+        return ok({
+          ...switched.value,
+          warning: { code: "git_failed", message: "A Git hook failed after the switch.", detail: "hook: exit 1" },
+        });
+      },
+    };
+  },
+  "worktree-unlisted": () => ({
+    ...serve(ordersApi()),
+    "worktree.open": async () => ok({ kind: "notListed" }),
+  }),
+  "worktree-gone": () => ({ ...serve(ordersApi()), "worktree.open": async () => ok({ kind: "gone" }) }),
   loading: () => ({ ...serve(remoteOrdersApi()), "repo.state": () => new Promise(() => undefined) }),
   remote: () => serve(remoteOrdersApi()),
   /** The search never gets past its first part. */
@@ -146,12 +194,27 @@ export function createDevHost(): PanelHost {
   const handlers: Partial<Handlers> = scenario ? scenario() : serve(ordersApi());
   let settings: ViewSettings = { showRemoteBranches: true, showTags: true };
 
+  type WorkspaceHandler = Parameters<PanelHost["onWorkspace"]>[0];
+  let showWorkspace: WorkspaceHandler = () => undefined;
+  const openWorktree = handlers["worktree.open"];
+  if (openWorktree) {
+    handlers["worktree.open"] = async (input) => {
+      const opened = await openWorktree(input);
+      // Orca shows the workspace, and the panel follows.
+      if (opened.ok && opened.value.kind === "opened") {
+        showWorkspace({ id: input.path, name: input.path.slice(input.path.lastIndexOf("/") + 1) });
+      }
+      return opened;
+    };
+  }
+
   return {
     request(name, input) {
       const handler = handlers[name];
       return handler ? handler(input) : Promise.reject(new Error(`The scenario has no answer for ${name}`));
     },
     onWorkspace(handler) {
+      showWorkspace = handler;
       handler({ id: "dev", name: "orders-api" });
       return () => undefined;
     },

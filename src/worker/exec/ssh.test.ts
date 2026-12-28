@@ -53,7 +53,7 @@ test("asks ssh for one lasting connection without questions, and gives Git its e
   expect(host).toBe("build-01");
   const [, folder] = /ControlPath=(\S+)\/%C/.exec(flags)!;
   expect(flags.trim().split(" -o ").join(" ").replace(/^-o /, "")).toBe(
-    `BatchMode=yes ConnectTimeout=15 ControlMaster=no ControlPersist=300 ClearAllForwardings=yes RemoteCommand=none RequestTTY=no ControlPath=${folder}/%C`,
+    `BatchMode=yes ConnectTimeout=15 ServerAliveInterval=15 ServerAliveCountMax=4 ControlMaster=no ControlPersist=300 ClearAllForwardings=yes RemoteCommand=none RequestTTY=no ControlPath=${folder}/%C`,
   );
   // 40 characters of hash, and 17 that ssh adds. macOS takes 103.
   expect(folder.length + 1 + 40 + 17).toBeLessThanOrEqual(103);

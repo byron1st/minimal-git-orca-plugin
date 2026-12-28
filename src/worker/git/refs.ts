@@ -61,10 +61,13 @@ export async function readRefs(repo: Repo, { track }: { track: boolean }, signal
   return refs;
 }
 
+/** The name of an upstream as the panel knows it, from its full name on the remote. */
+export const upstreamBranch = (remoteRef: string) => remoteRef.replace(/^refs\/heads\//, "");
+
 function parseUpstream(ref: string, remote: string, remoteRef: string, counts: string): Upstream {
   return {
     remote,
-    branch: remoteRef.replace(/^refs\/heads\//, ""),
+    branch: upstreamBranch(remoteRef),
     ref,
     gone: counts === "gone",
     ahead: Number(/ahead (\d+)/.exec(counts)?.[1] ?? 0),

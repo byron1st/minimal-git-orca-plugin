@@ -8,7 +8,13 @@ export type Problem = {
   title: string;
   text: string;
   detail?: string;
-  next?: "review" | "refresh" | "push" | "review force push";
+  /** Those in the way, when that is the problem. */
+  files?: string[];
+  /** There are more than those. */
+  filesTruncated?: boolean;
+  /** The folder that this is about. */
+  path?: string;
+  next?: "review" | "refresh" | "push" | "review force push" | "open workspace";
 };
 
 export type DialogWork = {
@@ -67,10 +73,25 @@ export function useDialogWork({ onChanged, say, onClose }: Options): DialogWork 
     },
     fail(next) {
       if (isOpen.current) setProblem(next);
-      else say({ kind: "failed", title: next.title, text: next.text, detail: next.detail });
+      else {
+        const { title, text, path, files } = next;
+        const detail = next.detail ?? files?.join("\n");
+        say({ kind: "failed", title, text: path === undefined ? text : `${text} ${path}`, detail });
+      }
     },
     restart: () => setProblem(null),
   };
+}
+
+/** Runs the work of a dialog that has nothing to ask first, once. */
+export function useStart(isReady: boolean, run: () => void): void {
+  // The ref holds when React runs effects twice in development.
+  const hasStarted = useRef(!isReady);
+  useEffect(() => {
+    if (hasStarted.current) return;
+    hasStarted.current = true;
+    run();
+  });
 }
 
 /**

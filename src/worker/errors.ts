@@ -51,6 +51,12 @@ const GIT_FAILURES: { pattern: RegExp; code: ErrorCode; message: string }[] = [
     message: "Another Git process is using this repository.",
   },
   {
+    pattern:
+      /cannot switch branch (while|in the middle)|resolve your current index first|because you have unmerged files|have not concluded your (merge|cherry-pick)/,
+    code: "git_failed",
+    message: "A merge, a rebase or something like it is not finished in this worktree. End it in a terminal first.",
+  },
+  {
     pattern: /Authentication failed|could not read (Username|Password)|Permission denied \(/,
     code: "auth_failed",
     message: "The remote did not accept the Git login of the machine with this repository.",

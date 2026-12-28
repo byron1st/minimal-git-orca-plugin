@@ -7,6 +7,7 @@ import { withTag, type ToastMessage } from "../state/refresh";
 import { findAgain, isListCut, liveUpstream, nameOf, remoteBranchOf, remoteOf, type Action } from "../state/targets";
 import { CreateDialog, RenameDialog } from "./CreateDialog";
 import { DeleteBranchDialog, DeleteRemoteBranchDialog, DeleteTagDialog } from "./DeleteDialog";
+import { OpenWorktreeDialog, SwitchDialog, UpdateDialog } from "./MoveDialogs";
 import ProblemDialog from "./ProblemDialog";
 import PushDialog from "./PushDialog";
 
@@ -82,6 +83,18 @@ export default function RefDialog(props: Props) {
     );
   }
 
+  const move = { ...common, state };
+  switch (action.kind) {
+    case "switch":
+      return <SwitchDialog {...move} target={action.target} />;
+    case "update":
+      return <UpdateDialog {...move} target={action.target} />;
+    case "openWorktree":
+      return <OpenWorktreeDialog {...move} path={action.path} />;
+    default:
+      break;
+  }
+
   if (work.problem) {
     return (
       <ProblemDialog
@@ -96,7 +109,8 @@ export default function RefDialog(props: Props) {
               return onRefresh();
             case "push":
             case "review force push":
-              // Only the dialog of a push offers these.
+            case "open workspace":
+              // Only other dialogs offer these.
               return;
             default: {
               const _exhaustive: never = next;

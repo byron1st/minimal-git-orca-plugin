@@ -1,5 +1,5 @@
-import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
-import { dirname as dirname$1, resolve } from "node:path/posix";
+import { dirname, isAbsolute, normalize, resolve } from "node:path/posix";
+import { basename, delimiter, dirname as dirname$1, isAbsolute as isAbsolute$1, join } from "node:path";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants, homedir, userInfo } from "node:os";
@@ -59,6 +59,11 @@ var GIT_FAILURES = [
 		message: "Another Git process is using this repository."
 	},
 	{
+		pattern: /cannot switch branch (while|in the middle)|resolve your current index first|because you have unmerged files|have not concluded your (merge|cherry-pick)/,
+		code: "git_failed",
+		message: "A merge, a rebase or something like it is not finished in this worktree. End it in a terminal first."
+	},
+	{
 		pattern: /Authentication failed|could not read (Username|Password)|Permission denied \(/,
 		code: "auth_failed",
 		message: "The remote did not accept the Git login of the machine with this repository."
@@ -96,7 +101,8 @@ function field(value, name) {
 // src/worker/exec/runner.ts
 /** The name of the Git command in `argv`, for error messages: `status` in `-c key=value status`. */
 function commandName(argv) {
-	return argv[0] === "-c" ? commandName(argv.slice(2)) : argv[0];
+	if (argv[0] === "-c") return commandName(argv.slice(2));
+	return argv[0].startsWith("--config-env=") ? commandName(argv.slice(1)) : argv[0];
 }
 function timeoutFailure(argv, timeoutMs) {
 	return new AppFailure({
@@ -138,7 +144,7 @@ async function runRemoteGit({ runner, cwd }, argv, options, isSuccess) {
 		cwd
 	}, isSuccess);
 }
-/** For `readGit`, `runRemoteGit` and `writeGit`, which choose the environment. */
+/** For the functions that choose the environment: `readGit`, `runRemoteGit`, `writeGit` and `runOnFiles`. */
 async function runGit(runner, argv, options, isSuccess = () => false) {
 	const start = performance.now();
 	const result = await runner.run(argv, options);
@@ -157,7 +163,7 @@ function gitFailure(argv, { exitCode, stderr }, elapsedMs) {
 }
 /** Finds the repository that holds the folder `path`. `hostKey` stands for the machine of `runner`. */
 async function openRepo(runner, hostKey, path, signal) {
-	if (!isAbsolute(path)) throw new AppFailure({
+	if (!isAbsolute$1(path)) throw new AppFailure({
 		code: "not_a_repo",
 		message: "This workspace has no folder."
 	}, "the workspace has no path");
@@ -273,13 +279,38 @@ function changeRepo(repo, { deadline, signal }, run) {
 		timeoutMs: Math.max(0, deadline - performance.now() - RUN_MS)
 	}, run);
 }
-/** How long a command that changes something may take. */
+/**
+* The same for a change of the files of a worktree. Stopping that halfway would leave a mix of old and new files, so it
+* runs as long as it needs. Only the answer does not wait longer than `deadline`; the next action does.
+*/
+async function changeFiles(repo, limits, run) {
+	let timer;
+	const timeUp = new Promise((_, reject) => {
+		const error = {
+			code: "timeout",
+			message: "Git is still at work.",
+			unsettled: true
+		};
+		const giveUp = () => {
+			reject(new AppFailure(error, "the change of the files goes on without an answer"));
+			limits.onLate?.(change);
+		};
+		timer = setTimeout(giveUp, limits.deadline - performance.now());
+	});
+	const change = changeRepo(repo, limits, run);
+	try {
+		return await Promise.race([change, timeUp]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+/** How long a command that changes something may take. Rejects when that is too short to start one. */
 function timeToChange(deadline) {
 	const left = deadline - performance.now();
 	if (left >= MIN_RUN_MS) return left;
 	throw new AppFailure({
 		code: "timeout",
-		message: "Reading the repository took too long, so the change was not started."
+		message: "Too little time was left, so the change was not started."
 	}, `${Math.round(left)} ms are left`);
 }
 /** Runs a Git command that changes refs or settings on the machine of the repository, and contacts no remote. */
@@ -498,9 +529,9 @@ async function listCheckouts(repo, signal) {
 	const lines = notes.split("\n").filter(Boolean).map((line) => line.split("\0", 2));
 	const pathOf = (file) => {
 		const folder = /^worktrees\/[^/]+/.exec(file)?.[0];
-		if (folder === void 0) return repo.gitDir === repo.commonDir ? repo.cwd : dirname$1(repo.commonDir);
+		if (folder === void 0) return repo.gitDir === repo.commonDir ? repo.cwd : dirname(repo.commonDir);
 		const [, gitFile = folder] = lines.find(([other]) => other === `${folder}/gitdir`) ?? [];
-		return dirname$1(resolve(repo.commonDir, folder, gitFile));
+		return dirname(resolve(repo.commonDir, folder, gitFile));
 	};
 	return [...worktrees.flatMap(({ branch, path }) => branch === null ? [] : {
 		branch,
@@ -517,9 +548,13 @@ async function listCheckouts(repo, signal) {
 		} : [];
 	})];
 }
-/** The path of a worktree that has the branch checked out, or will have it when a rebase or a bisect ends. */
+/**
+* The path of a worktree that has the branch checked out, or will have it when a rebase or a bisect ends. Another
+* worktree goes first: `git worktree add --force` can give a branch to more than one.
+*/
 async function findCheckout(repo, branch, signal) {
-	return (await listCheckouts(repo, signal)).find((checkout) => checkout.branch === branch)?.path ?? null;
+	const paths = (await listCheckouts(repo, signal)).filter((each) => each.branch === branch).map(({ path }) => path);
+	return paths.find((path) => path !== repo.cwd) ?? paths[0] ?? null;
 }
 // src/worker/git/remote.ts
 /** Names of the remotes that have a URL. */
@@ -714,6 +749,21 @@ async function readObjectId(repo, ref, signal) {
 		"--quiet",
 		ref
 	], { signal }, isMissing)).trim();
+}
+/**
+* A ref with exactly this name, or null. Not `readObjectId`: on a disk that ignores upper and lower case, that takes the
+* file of `feature` for `Feature`. `symref` is the full name of the ref that this one only stands for.
+*/
+async function findRef(repo, ref, signal) {
+	const [, objectId, symref] = (await readGit(repo, [
+		"for-each-ref",
+		"--format=%(refname) %(objectname) %(symref)",
+		ref
+	], { signal })).split("\n").map((line) => line.split(" ")).find(([name]) => name === ref) ?? [];
+	return objectId ? {
+		objectId,
+		symref
+	} : null;
 }
 /** Rejects a name that is no ref name. */
 async function requireValidName(repo, kind, name, signal) {
@@ -1255,7 +1305,7 @@ async function readCommit(repo, hash, signal) {
 		"--no-show-signature",
 		hash,
 		"--"
-	], { signal }), readChanges(repo, hash, signal)]);
+	], { signal }), readChanges$1(repo, hash, signal)]);
 	if (output === "") throw new AppFailure({
 		code: "git_failed",
 		message: "This is not a commit."
@@ -1294,7 +1344,7 @@ async function readCommit(repo, hash, signal) {
 function cut(text) {
 	return text.length > MAX_MESSAGE_LENGTH ? `${text.slice(0, MAX_MESSAGE_LENGTH)}…` : text;
 }
-async function readChanges(repo, hash, signal) {
+async function readChanges$1(repo, hash, signal) {
 	const compare = (...options) => readGit(repo, [
 		"diff-tree",
 		"-r",
@@ -1425,10 +1475,12 @@ async function readRefs(repo, { track }, signal) {
 	if (nestedTags.length > 0) await peelNestedTags(repo, nestedTags, signal);
 	return refs;
 }
+/** The name of an upstream as the panel knows it, from its full name on the remote. */
+var upstreamBranch = (remoteRef) => remoteRef.replace(/^refs\/heads\//, "");
 function parseUpstream(ref, remote, remoteRef, counts) {
 	return {
 		remote,
-		branch: remoteRef.replace(/^refs\/heads\//, ""),
+		branch: upstreamBranch(remoteRef),
 		ref,
 		gone: counts === "gone",
 		ahead: Number(/ahead (\d+)/.exec(counts)?.[1] ?? 0),
@@ -1622,6 +1674,338 @@ function tipCommits({ branches, remoteBranches, tags }, worktrees) {
 function digest(value) {
 	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
+// src/worker/git/workingTree.ts
+async function readPlace(repo, signal) {
+	const isDetached = ({ exitCode }) => exitCode === 1;
+	const [ref, commit] = await Promise.all([readGit(repo, [
+		"symbolic-ref",
+		"--quiet",
+		"HEAD"
+	], { signal }, isDetached), readObjectId(repo, "HEAD", signal)]);
+	return {
+		branch: ref.trim().replace(/^refs\/heads\//, "") || null,
+		commit: commit || null
+	};
+}
+/**
+* Runs a Git command that changes the files of the worktree, and then HEAD or its branch. For use inside of
+* `changeFiles`.
+*/
+async function runOnFiles(repo, { argv, env, commit, refs, isDone }, deadline) {
+	const { cwd } = repo;
+	const [before] = await Promise.all([readChanges(repo).catch(() => null), keepSubmodules(repo, commit, deadline)]);
+	if (refs.length > 0) {
+		const options = {
+			cwd,
+			env: BASE_ENV,
+			stdin: [
+				"start",
+				...refs,
+				"prepare",
+				"abort",
+				""
+			].join("\n"),
+			timeoutMs: timeToChange(deadline)
+		};
+		await orNameTaken(runGit(repo.runner, ["update-ref", "--stdin"], options));
+	}
+	timeToChange(deadline);
+	let stderr = "";
+	const failure = await orUnsettled(runGit({ async run(...args) {
+		const result = await repo.runner.run(...args);
+		stderr = result.stderr;
+		return result;
+	} }, argv, {
+		cwd,
+		env: {
+			...BASE_ENV,
+			GIT_PROGRESS_DELAY: "1000000",
+			...env
+		},
+		timeoutMs: 1e400
+	})).then(() => null, (cause) => {
+		if (cause instanceof AppFailure) return cause;
+		throw cause;
+	});
+	const place = await readPlace(repo).catch(() => null);
+	if (!failure) {
+		if (place && !isDone(place)) throw new AppFailure({
+			code: "git_failed",
+			message: "Something else has changed HEAD at the same time.",
+			unsettled: true
+		}, "HEAD is not where Git took it");
+		if (!/^(error|fatal): |^warning: unable to unlink /m.test(stderr)) return {};
+		return { warning: {
+			code: "git_failed",
+			message: "Git or a hook reported a problem on the way, so some files may not be as they should be.",
+			detail: toDetail(stderr)
+		} };
+	}
+	const { code, detail, unsettled } = failure.error;
+	if (place && isDone(place)) return { warning: {
+		code,
+		message: unsettled ? "Nobody saw how Git ended, so a hook of this repository may not have run." : "Git reported a problem at the end. A hook of this repository has probably failed.",
+		detail
+	} };
+	const inTheWay = filesInTheWay(stderr);
+	if (inTheWay.files.length > 0) throw new AppFailure({
+		code: "dirty_conflict",
+		message: "Changes that are not committed are in the way.",
+		detail,
+		...inTheWay
+	}, failure.message);
+	if (!place) throw new AppFailure({
+		...failure.error,
+		unsettled: true
+	}, `${failure.message}, and HEAD is unreadable`);
+	const isEarly = /index\.lock': File exists|cannot switch branch while|have not concluded your/.test(stderr);
+	if (unsettled || isEarly) throw failure;
+	const after = await readChanges(repo).catch(() => null);
+	if (before !== null && after === before) throw failure;
+	throw new AppFailure({
+		code: "git_failed",
+		message: `Git did not finish: some files ${before !== null && after !== null ? "have" : "may have"} changed while it ran, but HEAD has not. Look at git status in a terminal before you go on.`,
+		detail
+	}, `${failure.message}, with some files changed`);
+}
+/** What `git status` lists, only to compare it. */
+var readChanges = (repo) => readGit(repo, [
+	"status",
+	"--porcelain",
+	"-z",
+	"--untracked-files=all",
+	"--no-renames",
+	"--ignore-submodules=all"
+]);
+var SUBMODULE = "160000";
+var NOTHING = "000000";
+/**
+* Rejects when `commit` has a file or a link in the place of a submodule or of a folder around one. Git would delete
+* the folder of the submodule then, with all that is in it.
+*/
+async function keepSubmodules(repo, commit, deadline) {
+	const output = await runRemoteGit(repo, [
+		"diff-index",
+		...[
+			"--cached",
+			"--raw",
+			"-z",
+			"--no-renames",
+			"--ignore-submodules=none"
+		],
+		commit,
+		"--"
+	], { timeoutMs: timeToChange(deadline) });
+	const submodules = [];
+	const arriving = /* @__PURE__ */ new Set();
+	for (const [, theirs, ours, path] of output.matchAll(/:(\d+) (\d+) [^\0]*\0([^\0]*)\0/g)) {
+		if (ours === SUBMODULE && theirs !== SUBMODULE) submodules.push(path);
+		if (theirs !== NOTHING && theirs !== SUBMODULE) arriving.add(path);
+	}
+	const isReplaced = (path) => path.split("/").some((_, index, parts) => arriving.has(parts.slice(0, index + 1).join("/")));
+	const replaced = submodules.filter(isReplaced);
+	if (replaced.length === 0) return;
+	const missing = new Set((await readGit(repo, [
+		"ls-files",
+		"--deleted",
+		"-z"
+	])).split("\0"));
+	const kept = replaced.filter((path) => !missing.has(path));
+	if (kept.length === 0) return;
+	throw new AppFailure({
+		code: "dirty_conflict",
+		message: "Git would delete submodule folders with all that is in them.",
+		...firstOf(kept),
+		areSubmodules: true
+	}, "a submodule is in the way");
+}
+/** The files with changes that Git would have to overwrite. It checks that before it changes a file. */
+function filesInTheWay(stderr) {
+	const files = /* @__PURE__ */ new Set();
+	let isList = false;
+	let isCut = false;
+	let last = "";
+	for (const line of stderr.split("\n")) {
+		if (line.startsWith("	")) {
+			if (isList) files.add(last = line.slice(1));
+			continue;
+		}
+		if (last && /^(error: |Aborting$)/.test(line)) {
+			files.delete(last);
+			isCut = true;
+		}
+		last = "";
+		isList = /^error: .*(files would be (overwritten|removed) by|would lose untracked files)/.test(line);
+	}
+	return isCut ? {
+		...firstOf([...files]),
+		filesTruncated: true
+	} : firstOf([...files]);
+}
+var firstOf = (files) => ({
+	files: files.slice(0, 500),
+	...files.length > 500 && { filesTruncated: true }
+});
+// src/worker/git/switch.ts
+/**
+* Takes HEAD and the files to `target`. Changes that are not committed come along; when one is in the way, nothing
+* happens.
+*/
+async function switchTo(repo, target, limits) {
+	const { deadline, signal } = limits;
+	return changeFiles(repo, limits, async () => {
+		switch (target.kind) {
+			case "branch": {
+				await requireValidName(repo, "branch", target.name, signal);
+				const found = await findRef(repo, fullName("branch", target.name), signal);
+				if (found?.objectId !== target.objectId) return { kind: "moved" };
+				return switchToBranch(repo, target.name, found, limits);
+			}
+			case "remoteBranch": {
+				const { remote, branch, commit } = target;
+				await requireValidName(repo, "branch", `${remote}/${branch}`, signal);
+				if ((await findRef(repo, remoteRef(target), signal))?.objectId !== commit) return { kind: "moved" };
+				const local = await findRef(repo, fullName("branch", branch), signal);
+				if (local) {
+					const switched = await switchToBranch(repo, branch, local, limits);
+					return switched.kind === "switched" && local.objectId !== commit ? {
+						...switched,
+						differs: true
+					} : switched;
+				}
+				await requireNewName(repo, "branch", branch, { signal });
+				return {
+					kind: "switched",
+					...both(await go(repo, {
+						kind: "new",
+						name: branch,
+						commit
+					}, limits), await follow(repo, target, deadline))
+				};
+			}
+			case "tag": {
+				await requireValidName(repo, "tag", target.name, signal);
+				if ((await findRef(repo, fullName("tag", target.name), signal))?.objectId !== target.objectId) return { kind: "moved" };
+				const commit = await readObjectId(repo, `${target.objectId}^{commit}`, signal);
+				return {
+					kind: "switched",
+					...await go(repo, {
+						kind: "detached",
+						name: target.name,
+						commit
+					}, limits)
+				};
+			}
+			case "commit": {
+				const { commit } = target;
+				return {
+					kind: "switched",
+					...await go(repo, {
+						kind: "detached",
+						name: commit,
+						commit
+					}, limits)
+				};
+			}
+			case "newBranch": {
+				const { name, commit } = target;
+				await requireNewName(repo, "branch", name, { signal });
+				return {
+					kind: "switched",
+					...await go(repo, {
+						kind: "new",
+						name,
+						commit
+					}, limits)
+				};
+			}
+			default: return target;
+		}
+	});
+}
+var remoteRef = ({ remote, branch }) => `refs/remotes/${remote}/${branch}`;
+async function switchToBranch(repo, branch, { objectId: commit, symref }, limits) {
+	const name = symref.startsWith("refs/heads/") ? symref.slice(11) : branch;
+	if (name === "-" || name === "@") throw new AppFailure({
+		code: "invalid_name",
+		message: `Git cannot switch to a branch with the name ${name}. Rename it first.`
+	}, "a name with another meaning");
+	if ((await readPlace(repo, limits.signal)).branch === name) return { kind: "switched" };
+	const path = await findCheckout(repo, name, limits.signal);
+	if (path !== null && path !== repo.cwd) return {
+		kind: "elsewhere",
+		path
+	};
+	return {
+		kind: "switched",
+		...await go(repo, {
+			kind: "branch",
+			name,
+			commit
+		}, limits)
+	};
+}
+async function go(repo, goal, { deadline, signal }) {
+	const isDone = ({ branch, commit }) => branch === (goal.kind === "detached" ? null : goal.name) && (goal.kind === "branch" || commit === goal.commit);
+	const place = await readPlace(repo, signal);
+	if (isDone(place)) return {};
+	const argv = [
+		"switch",
+		...[
+			"--quiet",
+			"--no-guess",
+			"--no-recurse-submodules",
+			"--no-progress",
+			"--no-overwrite-ignore"
+		],
+		...goal.kind === "new" ? [
+			"--no-track",
+			"--create",
+			goal.name
+		] : [],
+		...goal.kind === "detached" ? ["--detach"] : [],
+		...goal.kind === "branch" ? ["--", goal.name] : [goal.commit]
+	];
+	const refs = [...place.commit === null ? [] : ["option no-deref", `verify HEAD ${place.commit}`], ...goal.kind === "new" ? [`create ${fullName("branch", goal.name)} ${goal.commit}`] : []];
+	return runOnFiles(repo, {
+		argv,
+		commit: goal.commit,
+		refs,
+		isDone
+	}, deadline);
+}
+/**
+* Makes the new local branch follow the remote one. Not a part of the switch: Git would refuse some links only after it
+* has changed the files.
+*/
+async function follow(repo, target, deadline) {
+	const { remote, branch } = target;
+	try {
+		await writeGit(repo, [
+			"branch",
+			`--set-upstream-to=${remoteRef(target)}`,
+			"--",
+			branch
+		], { deadline });
+		return {};
+	} catch (cause) {
+		if (!(cause instanceof AppFailure)) throw cause;
+		const message = cause.error.unsettled ? `It is not known whether ${branch} follows ${remote}/${branch}.` : `Git could not make ${remote}/${branch} the upstream of ${branch}.`;
+		return { warning: {
+			...cause.error,
+			message
+		} };
+	}
+}
+function both({ warning: first }, { warning: second }) {
+	if (!first || !second) return first || second ? { warning: first ?? second } : {};
+	const join = (key, separator) => [first[key], second[key]].filter(Boolean).join(separator);
+	return { warning: {
+		...first,
+		message: join("message", " "),
+		detail: join("detail", "\n\n")
+	} };
+}
 // src/worker/git/tag.ts
 /** Makes an annotated tag with the message, or a lightweight one when that is blank. Returns its object id. */
 async function createTag(repo, { name, commit, message }, { deadline, signal }) {
@@ -1655,6 +2039,162 @@ async function createTag(repo, { name, commit, message }, { deadline, signal }) 
 			}, cause.message);
 		}
 	});
+}
+// src/worker/git/update.ts
+/** What a request still needs when its fetch was stopped, so that it can answer with what is known. */
+var ANSWER_MS = 3e3;
+/**
+* Fetches the upstream of a branch and takes the branch there, if it has no commits of its own. Only for the current
+* branch does that change files.
+*/
+async function updateBranch(repo, { name, objectId, upstream }, limits) {
+	const { deadline, signal } = limits;
+	return changeFiles(repo, limits, async () => {
+		await requireValidName(repo, "branch", name, signal);
+		const ref = fullName("branch", name);
+		const found = await readTracking(repo, ref, signal);
+		if (!(found?.commit === objectId && found.remote === upstream.remote && upstreamBranch(found.remoteRef) === upstream.branch)) return { kind: "moved" };
+		const { remote, remoteRef, trackingRef, symref } = found;
+		if (symref) throw new AppFailure({
+			code: "git_failed",
+			message: `${name} only stands for ${symref.replace(/^refs\/heads\//, "")}. Update that branch instead.`
+		}, "the branch is a symbolic ref");
+		if (remote !== ".") await requireRemote(repo, remote, signal);
+		const isCurrent = (await readPlace(repo, signal)).branch === name;
+		const path = await findCheckout(repo, name, signal);
+		if (path !== null && path !== repo.cwd) return {
+			kind: "elsewhere",
+			path
+		};
+		if (path !== null && !isCurrent) throw new AppFailure({
+			code: "ref_checked_out",
+			message: `A rebase or a bisect of ${name} is not finished in this worktree. End it in a terminal first.`
+		}, "this worktree has an operation on the branch");
+		const isRecorded = remote !== "." && trackingRef.startsWith("refs/remotes/");
+		const readUpstream = () => readObjectId(repo, isRecorded || remote === "." ? trackingRef : "FETCH_HEAD");
+		const refspecs = [remoteRef, ...isRecorded ? [`+${remoteRef}:${trackingRef}`] : []];
+		const argv = [...[
+			"fetch",
+			"--show-forced-updates",
+			"--no-recurse-submodules",
+			"--no-prune",
+			"--no-prune-tags",
+			"--no-tags"
+		], ...[
+			"--refmap=",
+			"--",
+			remote,
+			...refspecs
+		]];
+		try {
+			await runRemoteGit(repo, argv, { timeoutMs: timeToChange(deadline - ANSWER_MS) });
+		} catch (cause) {
+			if (!(cause instanceof AppFailure)) throw cause;
+			if (!/couldn't find remote ref/.test(cause.error.detail ?? "")) throw cause;
+			const message = `${remote} does not have ${upstream.branch} anymore.`;
+			throw new AppFailure({
+				...cause.error,
+				message
+			}, cause.message);
+		}
+		const [commit, place, now] = await Promise.all([
+			readUpstream(),
+			readPlace(repo),
+			findRef(repo, ref)
+		]);
+		if (now?.objectId !== objectId || place.branch === name !== isCurrent) return { kind: "moved" };
+		const [ahead, behind] = await countBoth(repo, objectId, commit);
+		if (behind === 0) return { kind: "upToDate" };
+		if (!isCurrent) {
+			if (ahead > 0) return {
+				kind: "diverged",
+				ahead,
+				behind
+			};
+			if (await findCheckout(repo, name) !== null) return { kind: "moved" };
+			await writeGit(repo, [
+				"update-ref",
+				"-m",
+				"fetch: fast-forward",
+				ref,
+				commit,
+				objectId
+			], { deadline });
+			return { kind: "updated" };
+		}
+		try {
+			return {
+				kind: "updated",
+				...await runOnFiles(repo, {
+					argv: [
+						...["-c", "advice.diverging=false"],
+						`--config-env=branch.${name}.mergeOptions=NO_OPTIONS`,
+						...[
+							"merge",
+							"--quiet",
+							"--ff-only",
+							"--strategy=ort"
+						],
+						...[
+							"--no-autostash",
+							"--no-squash",
+							"--no-stat",
+							"--no-progress",
+							"--no-overwrite-ignore",
+							commit
+						]
+					],
+					env: { NO_OPTIONS: "" },
+					commit,
+					refs: [`update HEAD ${commit} ${objectId}`],
+					isDone: (place) => place.branch === name && place.commit === commit
+				}, deadline)
+			};
+		} catch (cause) {
+			const detail = cause instanceof AppFailure ? cause.error.detail : void 0;
+			if (!detail || !/Not possible to fast-forward|refusing to merge unrelated histories/.test(detail)) throw cause;
+			return {
+				kind: "diverged",
+				ahead,
+				behind,
+				detail
+			};
+		}
+	});
+}
+/** Where a local branch is, and what it follows; null when there is no such branch, or when it follows nothing. */
+async function readTracking(repo, ref, signal) {
+	const [line = ""] = (await readGit(repo, [
+		"for-each-ref",
+		`--format=${[
+			"%(refname)",
+			"%(objectname)",
+			"%(upstream)",
+			"%(upstream:remotename)",
+			"%(upstream:remoteref)",
+			"%(symref)"
+		].join("%00")}`,
+		ref
+	], { signal })).split("\n");
+	const [found, commit, trackingRef, remote, remoteRef, symref] = line.split("\0");
+	return found === ref && trackingRef ? {
+		commit,
+		trackingRef,
+		remote,
+		remoteRef,
+		symref
+	} : null;
+}
+/** The commits that only the branch has, and those that only its upstream has. */
+async function countBoth(repo, commit, upstream) {
+	const [ahead, behind] = (await readGit(repo, [
+		"rev-list",
+		"--left-right",
+		"--count",
+		`${commit}...${upstream}`,
+		"--"
+	])).trim().split("	").map(Number);
+	return [ahead, behind];
 }
 // src/worker/exec/process.ts
 /** How long to wait for the last errors of a program that has ended while something else keeps stderr open. */
@@ -1693,13 +2233,14 @@ function runProcess(command, args, options) {
 			stop();
 			settle(() => reject(cancelled()));
 		};
-		const timer = setTimeout(() => {
+		const onTimeout = () => {
 			stop();
 			settle(() => resolve({
 				kind: "timed out",
 				stdout: Buffer.concat(stdout)
 			}));
-		}, timeoutMs);
+		};
+		const timer = timeoutMs === 1e400 ? void 0 : setTimeout(onTimeout, timeoutMs);
 		signal?.addEventListener("abort", abort);
 		const conclude = () => {
 			if (!exit || !child.stdout.readableEnded) return;
@@ -1899,6 +2440,8 @@ async function ssh(flags, host, command, options) {
 	const settings = {
 		BatchMode: "yes",
 		ConnectTimeout: "15",
+		ServerAliveInterval: "15",
+		ServerAliveCountMax: "4",
 		ControlMaster: "no",
 		ControlPersist: "300",
 		ClearAllForwardings: "yes",
@@ -2019,17 +2562,22 @@ async function listEnvironments(signal) {
 }
 /** The folder of a workspace on a paired server, or null when the server does not have that workspace. */
 async function findRemotePath({ id }, workspaceId, signal) {
-	const row = (await readRows([
-		"worktree",
-		"list",
-		"--environment",
-		id
-	], "worktrees", signal)).find((candidate) => textOf(candidate, "id") === workspaceId);
+	const row = (await listRemoteRows(id, signal)).find((candidate) => textOf(candidate, "id") === workspaceId);
 	if (row === void 0) return null;
 	const path = textOf(row, "path");
 	if (!path) throw unsupported("Orca does not say in which folder this workspace is.", "a worktree has no path");
 	return path;
 }
+/** The id of the workspace on a paired server whose folder is the one that `isFolder` knows, or null. */
+async function findRemoteWorkspace({ id }, isFolder, signal) {
+	return textOf((await listRemoteRows(id, signal)).find((candidate) => isFolder(textOf(candidate, "path") ?? "")), "id") ?? null;
+}
+var listRemoteRows = (environmentId, signal) => readRows([
+	"worktree",
+	"list",
+	"--environment",
+	environmentId
+], "worktrees", signal);
 /**
 * Runs `orca … --json` and returns the list called `key`, which can be in a `result`. What the command prints never goes
 * into an error, because it can be pairing data.
@@ -2065,7 +2613,7 @@ function searchFolders() {
 	];
 }
 function findProgram(name, folders) {
-	return folders.filter(isAbsolute).map((folder) => join(folder, name)).find((path) => {
+	return folders.filter(isAbsolute$1).map((folder) => join(folder, name)).find((path) => {
 		try {
 			accessSync(path, constants$1.X_OK);
 			return statSync(path).isFile();
@@ -2134,19 +2682,78 @@ function createWorkspaces(orca) {
 			if (checksGit) await requireGit(runner, signal);
 			return {
 				repo: await openRepo(runner, key, path, signal),
-				host
+				host,
+				machine: key
 			};
 		});
 		if (host !== null) remembered.set(id, workspace);
 		else remembered.delete(id);
 		return workspace;
 	}
+	async function openWorktree({ repo, machine }, path, signal) {
+		const target = await openRepo(repo.runner, machine, path, signal).catch((cause) => {
+			if (cause instanceof AppFailure && cause.error.code === "not_a_repo") return null;
+			throw cause;
+		});
+		if (target?.key !== repo.key) return { kind: "gone" };
+		if ((await readGit({
+			runner: repo.runner,
+			cwd: path
+		}, ["rev-parse", "--show-prefix"], { signal })).trim() !== "") return { kind: "gone" };
+		const folders = [path, target.cwd].map(plainPath);
+		const { id: workspaceId, truncated } = await findWorkspaceAt(machine, (each) => folders.includes(plainPath(each)), signal);
+		if (workspaceId === null) return {
+			kind: "notListed",
+			...truncated && { truncated }
+		};
+		try {
+			await orca.host.call("workspace.open", { workspaceId });
+		} catch (cause) {
+			throw new AppFailure({
+				code: "git_failed",
+				message: "Orca could not open this workspace.",
+				detail: toDetail(cause instanceof Error ? cause.message : String(cause))
+			}, `workspace.open failed for ${workspaceId}`);
+		}
+		return { kind: "opened" };
+	}
+	/** The id of the workspace in a folder of a machine, or null. `truncated`: Orca did not list all of its workspaces. */
+	async function findWorkspaceAt(machine, isFolder, signal) {
+		const { workspaces, truncated } = await orca.host.call("workspace.list");
+		const candidates = workspaces.filter(({ path }) => isFolder(path));
+		const listed = candidates.find(({ hostId }) => (hostId ?? THIS_MACHINE.key) === machine);
+		if (listed) return {
+			id: listed.id,
+			truncated
+		};
+		if (machine !== THIS_MACHINE.key) {
+			const servers = (await listEnvironments(signal)).filter(({ sshTargetId }) => `ssh:${sshTargetId}` === machine);
+			const onServer = candidates.find(({ hostId }) => servers.some(({ id }) => hostId === `runtime:${id}`));
+			if (onServer) return {
+				id: onServer.id,
+				truncated
+			};
+			for (const server of servers) {
+				const id = await findRemoteWorkspace(server, isFolder, signal);
+				if (id !== null) return {
+					id,
+					truncated
+				};
+			}
+		}
+		return {
+			id: null,
+			truncated
+		};
+	}
 	return {
+		openWorktree,
 		open: (id, signal) => load(id, true, signal),
 		find: async (id, signal) => remembered.get(id) ?? load(id, false, signal),
 		forget: (id) => void remembered.delete(id)
 	};
 }
+var plainPath = (path) => normalize(path).replace(/(?<=.)\/$/, "");
 /** `workspace.list` leaves out the workspaces of paired Orca servers. */
 async function locateOnServers(id, context, signal) {
 	const environments = await listEnvironments(signal);
@@ -2218,7 +2825,7 @@ async function withHost(host, run) {
 function describeWorkspace({ repo, host }) {
 	const folder = basename(repo.commonDir);
 	return {
-		name: folder.startsWith(".") ? basename(dirname(repo.commonDir)) : folder.replace(/\.git$/, ""),
+		name: folder.startsWith(".") ? basename(dirname$1(repo.commonDir)) : folder.replace(/\.git$/, ""),
 		key: repo.key,
 		host,
 		worktreePath: repo.cwd
@@ -2249,6 +2856,11 @@ function activate(orca) {
 			if (!signal.aborted) orca.log(`${name}: ${maskCredentials(String(cause))}`);
 			throw cause;
 		}
+	}
+	/** Logs how a change ended whose request was answered before that. */
+	async function logLate(name, signal, change) {
+		const result = await settle(`${name}, late`, signal, () => change).catch(() => null);
+		if (result?.ok) orca.log(`${name}, late: ${maskCredentials(JSON.stringify(result.value))}`);
 	}
 	/** Checks the input, finds the workspace, and answers with what `run` makes of them. */
 	function answer(name, parse, run, find = workspaces.find) {
@@ -2290,6 +2902,17 @@ function activate(orca) {
 		deadline,
 		signal
 	})));
+	orca.panels.handle("branch.update", answer("branch.update", parseUpdate, ({ repo }, { deadline, ...branch }, signal) => updateBranch(repo, branch, {
+		deadline,
+		signal,
+		onLate: (change) => void logLate("branch.update", signal, change)
+	})));
+	orca.panels.handle("head.switch", answer("head.switch", parseSwitch, ({ repo }, { deadline, target }, signal) => switchTo(repo, target, {
+		deadline,
+		signal,
+		onLate: (change) => void logLate("head.switch", signal, change)
+	})));
+	orca.panels.handle("worktree.open", answer("worktree.open", parseFolder, (workspace, { path }, signal) => workspaces.openWorktree(workspace, path, signal)));
 	orca.panels.handle("branch.lost", answer("branch.lost", parseLost, ({ repo }, input, signal) => readLostCommits(repo, input, signal)));
 	orca.panels.handle("tag.create", answer("tag.create", parseNewTag, async ({ repo }, { deadline, ...tag }, signal) => {
 		return { objectId: await createTag(repo, tag, {
@@ -2395,6 +3018,55 @@ function parseRename(input) {
 		...parseTimed(input),
 		name: parseText(input, "name"),
 		newName: parseText(input, "newName")
+	};
+}
+function parseUpdate(input) {
+	const upstream = field(input, "upstream");
+	return {
+		...parseTimed(input),
+		...parseRefAt(input),
+		upstream: {
+			remote: parseText(upstream, "remote"),
+			branch: parseText(upstream, "branch")
+		}
+	};
+}
+function parseSwitch(input) {
+	return {
+		...parseTimed(input),
+		target: parseSwitchTarget(field(input, "target"))
+	};
+}
+function parseSwitchTarget(value) {
+	const kind = field(value, "kind");
+	switch (kind) {
+		case "branch":
+		case "tag": return {
+			kind,
+			...parseRefAt(value)
+		};
+		case "remoteBranch": return {
+			kind,
+			...parseRemoteBranch(value)
+		};
+		case "commit": return {
+			kind,
+			commit: parseHash(value, "commit")
+		};
+		case "newBranch": return {
+			kind,
+			name: parseText(value, "name"),
+			commit: parseHash(value, "commit")
+		};
+		default: throw invalid("kind");
+	}
+}
+function parseFolder(input) {
+	const path = parseText(input, "path");
+	if (!isAbsolute(path) || path.includes("\0")) throw invalid("path");
+	return {
+		...parseWorkspace(input),
+		path
 	};
 }
 function parseLost(input) {

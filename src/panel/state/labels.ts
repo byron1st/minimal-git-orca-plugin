@@ -6,7 +6,14 @@ export type LabelKind = "current" | "branch" | "worktree" | "missingWorktree" | 
 /** How a tag compares with the one of the same name on the remote. `unknown` until a refresh reads the remote. */
 export type TagStatus = "same" | "local" | "differs" | "unknown";
 /** `note` is the short text after the name, such as `↑2`. Tags have a `status` when there is a remote. */
-export type Label = { kind: LabelKind; name: string; note?: string; status?: TagStatus };
+export type Label = {
+  kind: LabelKind;
+  name: string;
+  note?: string;
+  status?: TagStatus;
+  /** The folder of another worktree. */
+  path?: string;
+};
 
 const TAG_NOTES: Record<TagStatus, string | undefined> = {
   same: undefined,
@@ -64,8 +71,8 @@ export function labelsByCommit(
   }
   for (const { path, branch, commit, prunable } of others) {
     const name = branch ?? path.slice(path.lastIndexOf("/") + 1);
-    if (prunable) add(commit, { kind: "missingWorktree", name, note: "missing" });
-    else add(commit, { kind: "worktree", name, note: branch === null ? undefined : notes.get(branch) });
+    if (prunable) add(commit, { kind: "missingWorktree", name, note: "missing", path });
+    else add(commit, { kind: "worktree", name, note: branch === null ? undefined : notes.get(branch), path });
   }
   if (settings.showRemoteBranches) {
     for (const { remote, branch, commit } of state.remoteBranches) {

@@ -42,13 +42,25 @@ export async function findRemotePath(
   workspaceId: string,
   signal?: AbortSignal,
 ): Promise<string | null> {
-  const rows = await readRows(["worktree", "list", "--environment", id], "worktrees", signal);
-  const row = rows.find((candidate) => textOf(candidate, "id") === workspaceId);
+  const row = (await listRemoteRows(id, signal)).find((candidate) => textOf(candidate, "id") === workspaceId);
   if (row === undefined) return null;
   const path = textOf(row, "path");
   if (!path) throw unsupported("Orca does not say in which folder this workspace is.", "a worktree has no path");
   return path;
 }
+
+/** The id of the workspace on a paired server whose folder is the one that `isFolder` knows, or null. */
+export async function findRemoteWorkspace(
+  { id }: Environment,
+  isFolder: (path: string) => boolean,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const row = (await listRemoteRows(id, signal)).find((candidate) => isFolder(textOf(candidate, "path") ?? ""));
+  return textOf(row, "id") ?? null;
+}
+
+const listRemoteRows = (environmentId: string, signal?: AbortSignal) =>
+  readRows(["worktree", "list", "--environment", environmentId], "worktrees", signal);
 
 /**
  * Runs `orca … --json` and returns the list called `key`, which can be in a `result`. What the command prints never goes

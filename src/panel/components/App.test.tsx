@@ -2,8 +2,9 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import type { PluginRequestInput, PluginRequestOutput } from "orca";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { AppError, GraphPage, RepoInfo, Result } from "../../protocol";
+import { type AppError, type GraphPage, type RepoInfo, type Result } from "../../protocol";
 import {
+  behindOrdersApi,
   detachedOrdersApi,
   detailsOf,
   emptyOrdersApi,
@@ -1342,7 +1343,16 @@ async function choose(element: HTMLElement, item: string | RegExp): Promise<void
 /** Answers the next request `name` with `error`, and later ones as before. Collects the inputs. */
 function failOnce(
   answers: Answers,
-  name: "ref.delete" | "branch.create" | "branch.rename" | "tag.create" | "ref.push" | "branch.forcePush",
+  name:
+    | "ref.delete"
+    | "branch.create"
+    | "branch.rename"
+    | "branch.update"
+    | "head.switch"
+    | "worktree.open"
+    | "tag.create"
+    | "ref.push"
+    | "branch.forcePush",
   error: AppError | null,
 ): unknown[] {
   const inputs: unknown[] = [];
@@ -1362,14 +1372,25 @@ test("a right click opens the menu of a commit, a branch, a remote branch and a 
   await open(fakeRepository(ordersApi()));
   fireEvent.contextMenu(rowOf("Add delivery attempt table").querySelector("button")!);
   expect(screen.getByRole("menu", { name: "Actions for 41d0b7a" })).toBeTruthy();
-  expect(menuTexts()).toEqual(["Create branch…", "Create tag…", "Copy hash"]);
+  expect(menuTexts()).toEqual(["Create branch…", "Create tag…", "Check out commit…", "Copy hash"]);
   fireEvent.contextMenu(labelOf("fix/order-total"));
   expect(screen.getByRole("menu", { name: "Actions for fix/order-total" })).toBeTruthy();
-  expect(menuTexts()).toEqual(["Push to originNo checkout needed", "Create branch from here…", "Rename…", "Delete…"]);
+  expect(menuTexts()).toEqual([
+    "Push to originNo checkout needed",
+    "UpdateIt has no upstream branch",
+    "Switch to this branchOpen in another worktree",
+    "Create branch from here…",
+    "Rename…",
+    "Delete…",
+  ]);
   fireEvent.contextMenu(labelOf("origin/main"));
-  expect(menuTexts()).toEqual(["Create branch from here…", "Delete from origin…"]);
+  expect(menuTexts()).toEqual([
+    "Switch to this branchCreates a local branch if there is none",
+    "Create branch from here…",
+    "Delete from origin…",
+  ]);
   fireEvent.contextMenu(labelOf("v2.3.1"));
-  expect(menuTexts()).toEqual(["Push to originOnly this tag", "Create branch from here…", "Delete…"]);
+  expect(menuTexts()).toEqual(["Push to originOnly this tag", "Check out tag…", "Create branch from here…", "Delete…"]);
   fireEvent.pointerDown(document.body);
   expect(screen.queryByRole("menu")).toBeNull();
 });
@@ -2666,4 +2687,510 @@ test("no push of a current branch that has no commits, while other branches can 
   expect(screen.queryByRole("button", { name: "Push" })).toBeNull();
   await pushHotfix();
   expect(inputs).toEqual([PUSH_HOTFIX]);
+});
+
+/** Answers every request of the name with this, and returns the inputs. */
+function answerWith<K extends "head.switch" | "branch.update" | "worktree.open">(
+  answers: Answers,
+  name: K,
+  result: PluginRequestOutput<K>,
+): unknown[] {
+  const inputs: unknown[] = [];
+  const target: Record<string, (input: never) => Promise<unknown>> = answers;
+  target[name] = async (input: never) => {
+    inputs.push(input);
+    return result;
+  };
+  return inputs;
+}
+
+const disabledItem = (name: RegExp) => screen.getByRole("menuitem", { name }).getAttribute("aria-disabled") === "true";
+const IN_THE_WAY: AppError = { code: "dirty_conflict", message: "In the way.", files: ["a/b.go", "c.go"] };
+
+test("a switch sends what the user saw, and shows where HEAD is then", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs = failOnce(answers, "head.switch", null);
+  await choose(labelOf("hotfix/mask-tokens"), /^Switch to this branch/);
+  expect(screen.getByText("Switched to hotfix/mask-tokens")).toBeTruthy();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(within(rowOf("Mask tokens in request logs")).getByTitle("Checked out here: hotfix/mask-tokens")).toBeTruthy();
+  await choose(labelOf("origin/feature/webhook-retry"), /^Switch to this branch/);
+  expect(
+    screen.getByText("Switched to feature/webhook-retry. It is not at the same commit as origin/feature/webhook-retry"),
+  ).toBeTruthy();
+  expect(inputs).toEqual([
+    { workspaceId: "a", target: { kind: "branch", name: "hotfix/mask-tokens", objectId: full("3bb7d29") } },
+    {
+      workspaceId: "a",
+      target: { kind: "remoteBranch", remote: "origin", branch: "feature/webhook-retry", commit: full("7ac4410") },
+    },
+  ]);
+});
+
+test("a tag and a commit are checked out only after the warning about the detached HEAD", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs = failOnce(answers, "head.switch", null);
+  await choose(labelOf("v2.3.1"), "Check out tag…");
+  expect(heading()).toBe("Check out v2.3.1 without a branch?");
+  expect(dialogButtons()).toEqual(["Cancel", "Check out"]);
+  await click(button("Cancel"));
+  expect(inputs).toEqual([]);
+  await click(rowOf("Return 409 on duplicate order keys").querySelector("button")!);
+  await click(button("Check out…"));
+  expect(heading()).toBe("Check out 2e91c05 without a branch?");
+  await click(button("Check out"));
+  expect(inputs).toEqual([{ workspaceId: "a", target: { kind: "commit", commit: full("2e91c05") } }]);
+  expect(screen.getByText("Checked out 2e91c05")).toBeTruthy();
+  expect(screen.getByText("Detached at 2e91c05")).toBeTruthy();
+  // HEAD is there already, so there is nothing to check out.
+  expect(screen.queryByRole("button", { name: "Check out…" })).toBeNull();
+  fireEvent.contextMenu(labelOf("HEAD"));
+  expect(menuTexts()).not.toContain("Check out commit…");
+});
+
+test("a detached HEAD offers a new branch at the top, and Create and switch goes to it", async () => {
+  const { answers } = await open(fakeRepository(detachedOrdersApi()));
+  const inputs = failOnce(answers, "head.switch", { code: "ref_exists", message: "Somebody made it first." });
+  expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
+  await click(button("Create branch…"));
+  await click(button("Create and switch"));
+  expect(inputs).toEqual([]);
+  type("Name", "rescue");
+  await click(button("Create and switch"));
+  expect(screen.getByText("Somebody made it first.")).toBeTruthy();
+  type("Name", "rescue2");
+  await click(button("Create and switch"));
+  expect(inputs[1]).toEqual({
+    workspaceId: "a",
+    target: { kind: "newBranch", name: "rescue2", commit: full("2e91c05") },
+  });
+  expect(screen.getByText("Created and switched to rescue2")).toBeTruthy();
+  expect(labelOf("rescue2").title).toBe("Checked out here: rescue2");
+});
+
+test("files in the way of a switch are listed", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answerWith(answers, "head.switch", { ok: false, error: IN_THE_WAY });
+  await choose(labelOf("hotfix/mask-tokens"), /^Switch to this branch/);
+  expect(heading()).toBe("Your changes conflict with hotfix/mask-tokens");
+  expect(dialog().textContent).toContain("No file was changed. Commit or discard these files, then switch again.");
+  expect(
+    within(dialog())
+      .getAllByRole("listitem")
+      .map((each) => each.textContent),
+  ).toEqual(["a/b.go", "c.go"]);
+  expect(dialogButtons()).toEqual(["Close"]);
+});
+
+test("a submodule in the way of a switch is not told as a change to commit", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answerWith(answers, "head.switch", { ok: false, error: { ...IN_THE_WAY, files: ["lib"], areSubmodules: true } });
+  await choose(labelOf("hotfix/mask-tokens"), /^Switch to this branch/);
+  expect(heading()).toBe("Submodules are in the way of hotfix/mask-tokens");
+  expect(dialog().textContent).toContain("No file was changed. Git would delete these submodule folders");
+  expect(dialog().textContent).not.toContain("Commit or discard");
+});
+
+test("a switch that Git left halfway is never told as one that changed nothing", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const message = "Git did not finish: some files have changed while it ran, but HEAD has not.";
+  answerWith(answers, "head.switch", { ok: false, error: { code: "git_failed", message, detail: "fatal: no" } });
+  answerWith(answers, "branch.update", { ok: false, error: { code: "git_failed", message, detail: "fatal: no" } });
+  for (const [item, title] of [
+    [/^Switch/, "Could not switch to develop"],
+    [/^Update/, "Could not update develop"],
+  ] as const) {
+    await choose(labelOf("develop"), item);
+    expect(heading()).toBe(title);
+    expect(dialog().textContent).toContain(message);
+    expect(dialog().textContent).not.toMatch(/nothing was changed|no file was changed/i);
+    await click(button("Close"));
+  }
+});
+
+test("a list of files in the way that is not complete says so", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answerWith(answers, "branch.update", { ok: false, error: { ...IN_THE_WAY, filesTruncated: true } });
+  await click(button("Update"));
+  expect(heading()).toBe("Your changes conflict with origin");
+  expect(dialog().textContent).toContain("then update again");
+  expect(within(dialog()).getByText("There are more.")).toBeTruthy();
+});
+
+test("an update says what it did, for the current branch and for another one", async () => {
+  const { answers } = await open(fakeRepository(behindOrdersApi()));
+  const inputs = failOnce(answers, "branch.update", null);
+  await choose(labelOf("develop"), "Update from origin");
+  expect(screen.getByText("Updated develop from origin")).toBeTruthy();
+  expect(within(rowOf("Merge branch ‘fix/order-total’ into develop")).getByTitle("Local branch: develop")).toBeTruthy();
+  await click(button("Update"));
+  expect(screen.getByText("feature/webhook-retry has all commits of origin")).toBeTruthy();
+  const upstream = (branch: string) => ({ remote: "origin", branch });
+  const current = "feature/webhook-retry";
+  expect(inputs).toEqual([
+    { workspaceId: "a", name: "develop", objectId: full("2e91c05"), upstream: upstream("develop") },
+    { workspaceId: "a", name: current, objectId: full("9f3c1e2"), upstream: upstream(current) },
+  ]);
+});
+
+test.each([
+  [2, 1, "origin has a new commit, and your 2 local commits are not part of it."],
+  [1, 3, "origin has 3 new commits, and your local commit is not part of them."],
+])("an update that would need a merge is explained (%i ahead, %i behind)", async (ahead, behind, text) => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answerWith(answers, "branch.update", { ok: true, value: { kind: "diverged", ahead, behind, detail: "fatal: no" } });
+  await click(button("Update"));
+  expect(heading()).toBe("feature/webhook-retry has its own commits");
+  expect(dialog().textContent).toContain(`${text} Nothing was changed.`);
+  expect(within(dialog()).getByText("fatal: no")).toBeTruthy();
+  expect(dialogButtons()).toEqual(["Close"]);
+});
+
+test.each([
+  [undefined, "Update", "It has no upstream branch"],
+  [{ gone: true }, "Update from origin", "develop is gone from origin"],
+  [{ ahead: 2 }, "Update from origin", "2 local commits are not on origin"],
+])("an update that cannot work is disabled and says why: %o", async (change, text, reason) => {
+  const repository = fakeRepository(ordersApi());
+  const develop = repository.state.branches.find(({ name }) => name === "develop")!;
+  develop.upstream = change && { ...develop.upstream!, ...change };
+  const { takeRequests } = await open(repository);
+  takeRequests();
+  fireEvent.contextMenu(labelOf("develop"));
+  expect(menuTexts()).toContain(text + reason);
+  expect(disabledItem(/^Update/)).toBe(true);
+  await click(screen.getByRole("menuitem", { name: /^Update/ }));
+  expect(screen.getByRole("menu")).toBeTruthy();
+  expect(takeRequests()).not.toContain("branch.update");
+});
+
+test("the button at the top is off without an upstream, and on when only commits here are not on the remote", async () => {
+  const repository = fakeRepository(ordersApi());
+  await open(repository);
+  expect(button("Update").getAttribute("aria-disabled")).toBe("false");
+  cleanup();
+  repository.state.branches[0].upstream = undefined;
+  const { takeRequests } = await open(repository);
+  expect(button("Update").title).toBe("It has no upstream branch");
+  await click(button("Update"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(takeRequests()).not.toContain("branch.update");
+});
+
+test("an update names an upstream that has another name, and one that is a local branch", async () => {
+  const repository = fakeRepository(behindOrdersApi());
+  const [current, develop] = repository.state.branches;
+  develop.upstream = { ...develop.upstream!, branch: "trunk" };
+  current.upstream = { ...current.upstream!, remote: ".", branch: "main" };
+  const { answers } = await open(repository);
+  answerWith(answers, "branch.update", { ok: true, value: { kind: "updated" } });
+  fireEvent.contextMenu(labelOf("develop"));
+  expect(menuTexts()).toContain("Update from originFollows origin/trunk");
+  await choose(labelOf("feature/webhook-retry"), "Update from main");
+  expect(screen.getByText("Updated feature/webhook-retry from main")).toBeTruthy();
+});
+
+test("a branch of another worktree leads to its workspace instead of a switch or an update", async () => {
+  const repository = fakeRepository(ordersApi());
+  const total = repository.state.branches.find(({ name }) => name === "fix/order-total")!;
+  total.upstream = { remote: "origin", branch: "x", ref: "refs/remotes/origin/x", gone: false, ahead: 0, behind: 1 };
+  const { answers, takeRequests } = await open(repository);
+  const inputs = answerWith(answers, "worktree.open", { ok: true, value: { kind: "opened" } });
+  for (const item of [/^Switch to this branch/, /^Update from origin/]) {
+    takeRequests();
+    await choose(labelOf("fix/order-total"), item);
+    expect(heading()).toBe("fix/order-total is open in another worktree");
+    expect(within(dialog()).getByText("/code/orders-api-totals")).toBeTruthy();
+    expect(dialogButtons()).toEqual(["Cancel", "Open workspace"]);
+    expect(takeRequests()).toEqual([]);
+    await click(button("Open workspace"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  }
+  const input = { workspaceId: "a", path: "/code/orders-api-totals" };
+  expect(inputs).toEqual([input, input]);
+});
+
+test("a branch that another worktree took in the meantime leads there too", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const elsewhere = { ok: true, value: { kind: "elsewhere", path: "/code/new" } } as const;
+  answerWith(answers, "head.switch", elsewhere);
+  answerWith(answers, "branch.update", elsewhere);
+  const inputs = answerWith(answers, "worktree.open", { ok: true, value: { kind: "opened" } });
+  await choose(labelOf("develop"), /^Switch/);
+  await click(button("Open workspace"));
+  await choose(labelOf("develop"), /^Update/);
+  await click(button("Open workspace"));
+  const input = { workspaceId: "a", path: "/code/new" };
+  expect(inputs).toEqual([input, input]);
+});
+
+test("the label of a worktree shows its path and opens its workspace", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs = answerWith(answers, "worktree.open", { ok: true, value: { kind: "opened" } });
+  await click(labelOf("fix/order-total"));
+  // Only the label was clicked, not the row.
+  expect(screen.queryByRole("button", { name: "Close details" })).toBeNull();
+  const place = screen.getByRole("dialog", {
+    name: "fix/order-total is open in another worktree",
+    description: "/code/orders-api-totals",
+  });
+  expect(within(place).getByText("/code/orders-api-totals")).toBeTruthy();
+  await click(button("Open workspace"));
+  expect(inputs).toEqual([{ workspaceId: "a", path: "/code/orders-api-totals" }]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("the place of a worktree stays as it was opened when the worktree goes away behind it", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  await click(labelOf("fix/order-total"));
+  repository.state = { ...repository.state, worktrees: repository.state.worktrees.filter(({ current }) => current) };
+  repository.fingerprint = "f2";
+  await wait(10_000);
+  expect(screen.queryByTitle("In another worktree: fix/order-total")).toBeNull();
+  expect(screen.getByRole("dialog", { name: "fix/order-total is open in another worktree" })).toBeTruthy();
+  answerWith(answers, "worktree.open", { ok: true, value: { kind: "gone" } });
+  await click(button("Open workspace"));
+  expect(heading()).toBe("There is no worktree in this folder");
+});
+
+test("a worktree whose folder is gone cannot be opened, and its branch cannot be used", async () => {
+  await open(fakeRepository(ordersApi()));
+  await click(labelOf("spike/pool"));
+  const place = screen.getByRole("dialog", { name: "The worktree folder of spike/pool is gone" });
+  expect(within(place).getAllByRole("button")).toHaveLength(1);
+  await click(within(place).getByRole("button", { name: "Close" }));
+  fireEvent.contextMenu(labelOf("spike/pool"));
+  expect(menuTexts()).toContain("Switch to this branchIts worktree folder is gone");
+  expect(disabledItem(/^Switch/)).toBe(true);
+});
+
+test("a worktree without a branch can be reached from the details", async () => {
+  const repository = fakeRepository(ordersApi());
+  const commit = full("0c4be91");
+  repository.state.worktrees.push({ path: "/code/probe", branch: null, commit, current: false, prunable: false });
+  await open(repository);
+  await click(rowOf("Drop the unused currency helper").querySelector("button")!);
+  expect(button("More actions for probe").getAttribute("aria-haspopup")).toBe("dialog");
+  await click(button("More actions for probe"));
+  expect(screen.getByRole("dialog", { name: "probe is another worktree" })).toBeTruthy();
+});
+
+test.each([
+  [{ ok: true, value: { kind: "notListed" } } as const, "Orca has no workspace for this worktree"],
+  [
+    { ok: true, value: { kind: "notListed", truncated: true } } as const,
+    "Could not find the workspace of this worktree",
+  ],
+  [{ ok: true, value: { kind: "gone" } } as const, "There is no worktree in this folder"],
+  [{ ok: false, error: { code: "git_failed", message: "Orca is busy." } } as const, "Could not open the workspace"],
+])("a workspace that does not open leaves the path to go to: %o", async (result, text) => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answerWith(answers, "worktree.open", result);
+  await click(labelOf("fix/order-total"));
+  await click(button("Open workspace"));
+  expect(heading()).toBe(text);
+  expect(within(dialog()).getByText("/code/orders-api-totals")).toBeTruthy();
+  expect(dialogButtons()).toEqual(["Close"]);
+});
+
+test("a ref that moved is named, and a result that is not known is never told as a failure", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answerWith(answers, "head.switch", { ok: true, value: { kind: "moved" } });
+  await choose(labelOf("develop"), /^Switch/);
+  expect(heading()).toBe("develop has changed in the meantime");
+  await click(button("Close"));
+  const error: AppError = { code: "timeout", message: "Git did not finish in time.", unsettled: true };
+  answerWith(answers, "head.switch", { ok: false, error });
+  await choose(labelOf("develop"), /^Switch/);
+  expect(heading()).toBe("The result is not known");
+  expect(dialog().textContent).toContain("Git may still have switched to develop");
+  expect(dialog().textContent).not.toMatch(/nothing was changed/i);
+  await click(button("Close"));
+  answerWith(answers, "branch.update", { ok: false, error });
+  await choose(labelOf("develop"), /^Update/);
+  expect(dialog().textContent).toContain("Git may still have updated develop");
+});
+
+test("a switch goes on when its dialog closes or the workspace changes, and tells its result once", async () => {
+  const fake = fakeHost({
+    a: fakeRepository(ordersApi(), "first"),
+    b: { ...fakeRepository(ordersApi(), "second"), fingerprint: "f2", tips: "t2" },
+  });
+  render(
+    <StrictMode>
+      <App host={fake.host} />
+    </StrictMode>,
+  );
+  await fake.focus("a");
+  const inputs: unknown[] = [];
+  const answer = deferred<PluginRequestOutput<"head.switch">>();
+  fake.answers["head.switch"] = (input) => {
+    inputs.push(input);
+    return answer.promise;
+  };
+  await choose(labelOf("hotfix/mask-tokens"), /^Switch/);
+  expect(within(dialog()).getByRole("status").textContent).toBe("Switching…");
+  await fake.focus("b");
+  answer.resolve({ ok: false, error: IN_THE_WAY });
+  await settle();
+  expect(screen.queryByText("Your changes conflict with hotfix/mask-tokens")).toBeNull();
+  await fake.focus("a");
+  expect(screen.getByText("Your changes conflict with hotfix/mask-tokens")).toBeTruthy();
+  expect(screen.getByText(/a\/b\.go/)).toBeTruthy();
+  expect(inputs).toHaveLength(1);
+});
+
+test("a switch that worked, but whose hook failed, is told as done with a warning", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const warning: AppError = { code: "git_failed", message: "A hook failed.", detail: "exit 1" };
+  answerWith(answers, "head.switch", { ok: true, value: { kind: "switched", warning } });
+  await choose(labelOf("develop"), /^Switch/);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByText("Switched to develop")).toBeTruthy();
+  expect(screen.getByText("A hook failed.")).toBeTruthy();
+});
+
+test("a second click on Check out, Open workspace or Create and switch sends nothing more", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const inputs: string[] = [];
+  const waiting = <T,>(name: string) => {
+    inputs.push(name);
+    return new Promise<T>(() => undefined);
+  };
+  answers["head.switch"] = ({ target }) => waiting(target.kind);
+  answers["worktree.open"] = () => waiting("worktree");
+  const twice = async (name: string) => {
+    const element = button(name);
+    fireEvent.click(element);
+    fireEvent.click(element);
+    await settle();
+    fireEvent.click(element);
+    await settle();
+  };
+  await choose(labelOf("v2.3.1"), "Check out tag…");
+  await twice("Check out");
+  expect(button("Checking out…").getAttribute("aria-disabled")).toBe("true");
+  await click(button("Close"));
+  await click(labelOf("fix/order-total"));
+  await twice("Open workspace");
+  await click(button("Close"));
+  await choose(labelOf("fix/order-total"), /^Switch to this branch/);
+  await twice("Open workspace");
+  await click(button("Cancel"));
+  await choose(rowOf("Page orders by cursor").querySelector("button")!, "Create branch…");
+  type("Name", "new");
+  await twice("Create and switch");
+  expect(inputs).toEqual(["tag", "worktree", "worktree", "newBranch"]);
+});
+
+test("the end of a switch that was left does not touch the dialog that is open by then", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  for (const [result, text] of [
+    [{ ok: true, value: { kind: "switched" } }, "Switched to develop"],
+    [{ ok: false, error: IN_THE_WAY }, "Your changes conflict with develop"],
+    [{ ok: true, value: { kind: "elsewhere", path: "/code/new" } }, "develop is open in another worktree"],
+  ] as [PluginRequestOutput<"head.switch">, string][]) {
+    const answer = deferred<PluginRequestOutput<"head.switch">>();
+    answers["head.switch"] = () => answer.promise;
+    await choose(labelOf("develop"), /^Switch/);
+    await click(button("Close"));
+    await choose(labelOf("v2.3.1"), "Check out tag…");
+    answer.resolve(result);
+    await settle();
+    expect(heading()).toBe("Check out v2.3.1 without a branch?");
+    expect(button("Check out").getAttribute("aria-disabled")).toBe("false");
+    expect(screen.getByText(text)).toBeTruthy();
+    await click(button("Cancel"));
+  }
+});
+
+test("the warning about a tag keeps the tag that it named when the repository changes behind it", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  const tag = repository.state.tags.find(({ name }) => name === "v2.3.1")!;
+  const { objectId } = tag;
+  await choose(labelOf("v2.3.1"), "Check out tag…");
+  repository.state = {
+    ...repository.state,
+    tags: repository.state.tags.map((each) => (each === tag ? { ...each, objectId: full("abc") } : each)),
+  };
+  repository.fingerprint = "f2";
+  await wait(10_000);
+  const inputs = answerWith(answers, "head.switch", { ok: true, value: { kind: "moved" } });
+  await click(button("Check out"));
+  expect(inputs).toEqual([{ workspaceId: "a", target: { kind: "tag", name: "v2.3.1", objectId } }]);
+  expect(heading()).toBe("v2.3.1 has changed in the meantime");
+});
+
+test("a tag and a branch of one name each have their own way to be checked out", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { state } = repository;
+  state.tags.push({ ...state.tags[0], name: "develop", objectId: full("7a6") });
+  const { answers } = await open(repository);
+  const inputs = answerWith(answers, "head.switch", { ok: true, value: { kind: "switched" } });
+  await choose(within(graph()).getByTitle("Local branch: develop"), /^Switch to this branch/);
+  await choose(within(graph()).getByTitle(/^Tag.*: develop$/), "Check out tag…");
+  await click(button("Check out"));
+  const develop = state.branches.find(({ name }) => name === "develop")!;
+  expect(inputs).toEqual([
+    { workspaceId: "a", target: { kind: "branch", name: "develop", objectId: develop.commit } },
+    { workspaceId: "a", target: { kind: "tag", name: "develop", objectId: full("7a6") } },
+  ]);
+});
+
+test("another workspace closes the warning and the place of a worktree, and nothing is sent", async () => {
+  const fake = fakeHost({
+    a: fakeRepository(ordersApi(), "first"),
+    b: { ...fakeRepository(ordersApi(), "first"), fingerprint: "f2" },
+  });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  await choose(labelOf("v2.3.1"), "Check out tag…");
+  await fake.focus("b");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await click(labelOf("fix/order-total"));
+  expect(screen.getByRole("dialog")).toBeTruthy();
+  await fake.focus("a");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  const names = fake.takeRequests();
+  expect(names).toContain("repo.open");
+  expect(names).not.toContain("head.switch");
+  expect(names).not.toContain("worktree.open");
+});
+
+test("Create and switch tells what stopped it: files in the way, or an end that nobody saw", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const create = async () => {
+    await choose(rowOf("Page orders by cursor").querySelector("button")!, "Create branch…");
+    type("Name", "new");
+    await click(button("Create and switch"));
+  };
+  answerWith(answers, "head.switch", { ok: false, error: IN_THE_WAY });
+  await create();
+  expect(dialog().textContent).toContain(
+    "The branch was not created and no file was changed. Commit or discard these files, then try again.",
+  );
+  expect(within(dialog()).getAllByRole("listitem")).toHaveLength(2);
+  await click(button("Close"));
+  const error: AppError = { code: "timeout", message: "Git is still at work.", unsettled: true };
+  answerWith(answers, "head.switch", { ok: false, error });
+  await create();
+  expect(heading()).toBe("The result is not known");
+  expect(dialog().textContent).toContain("Git may still have created and switched to new");
+});
+
+test("a request that breaks off is told, and the dialog can be closed", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  const breaks = () => Promise.reject(Object.assign(new Error("The worker stopped"), { code: "worker_stopped" }));
+  answers["head.switch"] = breaks;
+  answers["branch.update"] = breaks;
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  for (const item of [/^Switch/, /^Update/]) {
+    await choose(labelOf("develop"), item);
+    // The worker had it, so nobody knows how far it came.
+    expect(heading()).toBe("The result is not known");
+    await click(button("Close"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  }
 });

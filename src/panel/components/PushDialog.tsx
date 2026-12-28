@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 import type { AppError, ForcePushReview, RepoState } from "../../protocol";
-import { describeFailure, type Problem } from "../state/dialogWork";
+import { describeFailure, useStart, type Problem } from "../state/dialogWork";
 import { objectIdOf, pushRef, refusedProblem, type PushContext } from "../state/push";
 import { findAgain, isListCut, pushRemoteOf, type PushTarget } from "../state/targets";
-import CommitList, { capitalize, countCommits } from "./CommitList";
+import { capitalize } from "../text";
+import CommitList, { countCommits } from "./CommitList";
 import Dialog from "./Dialog";
 import Icon from "./Icon";
 import ProblemDialog from "./ProblemDialog";
@@ -81,13 +82,8 @@ function PushToRemote(props: Props & { firstRemote: string }) {
     if (problem) work.fail(problem);
   }
 
-  // With one remote there is nothing to ask. The ref holds when React runs effects twice in development.
-  const hasStarted = useRef(retry !== undefined || !isOnlyRemote);
-  useEffect(() => {
-    if (hasStarted.current) return;
-    hasStarted.current = true;
-    void push();
-  });
+  // With one remote there is nothing to ask.
+  useStart(retry === undefined && isOnlyRemote, () => void push());
 
   const localChanged: Problem = {
     title: `${name} changed while you were reviewing`,
@@ -198,6 +194,9 @@ function PushToRemote(props: Props & { firstRemote: string }) {
             case "refresh":
               onClose();
               return onRefresh();
+            case "open workspace":
+              // Only a switch or an update offers this.
+              return;
             default: {
               const _exhaustive: never = next;
               return _exhaustive;

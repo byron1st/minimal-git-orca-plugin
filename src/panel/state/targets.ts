@@ -1,4 +1,4 @@
-import type { RemoteBranch, RepoState, Tag, Upstream } from "../../protocol";
+import type { RemoteBranch, RepoState, SwitchTarget, Tag, UpdateInput, Upstream, Worktree } from "../../protocol";
 import { defaultRemote, remoteOfBranch, type Label } from "./labels";
 
 /** The branch or tag of a label, as it was when its menu was opened. */
@@ -10,12 +10,18 @@ export type RefTarget =
 /** What can be pushed. */
 export type PushTarget = Exclude<RefTarget, { kind: "remoteBranch" }>;
 
+/** A local branch, where the user saw it, and what it follows. */
+export type UpdateTarget = Omit<UpdateInput, "workspaceId">;
+
 /** What a dialog is about to do. */
 export type Action =
   | { kind: "createBranch" | "createTag"; commit: string }
   | { kind: "rename"; name: string }
   /** `retry` is for a new tag that is not pushed yet although the user asked for that. */
   | { kind: "push"; target: PushTarget; retry?: { remote: string } }
+  | { kind: "switch"; target: SwitchTarget }
+  | { kind: "update"; target: UpdateTarget }
+  | { kind: "openWorktree"; path: string }
   | { kind: "delete"; target: RefTarget };
 
 /** null for the label of a detached HEAD, which stands for no ref. */
@@ -47,6 +53,41 @@ export function targetOf(label: Label, commit: string, state: RepoState): RefTar
 
 export function nameOf(target: RefTarget): string {
   return target.kind === "remoteBranch" ? `${target.remote}/${target.branch}` : target.name;
+}
+
+export function switchTargetOf(target: RefTarget): SwitchTarget {
+  return target.kind === "branch" ? { kind: "branch", name: target.name, objectId: target.commit } : target;
+}
+
+/** The other worktree that has the branch checked out, if there is one. */
+export function worktreeOf({ worktrees }: RepoState, branch: string): Worktree | undefined {
+  return worktrees.find((worktree) => !worktree.current && worktree.branch === branch);
+}
+
+/** Where updates of a branch come from. An upstream on the remote `.` is another local branch. */
+export const sourceOf = ({ remote, branch }: UpdateTarget["upstream"]) => (remote === "." ? branch : remote);
+
+/** The source of an update, null for nowhere, and the update itself or the reason why there is none. */
+export type UpdateOffer = { source: string | null; note?: string } & (
+  { target: UpdateTarget; reason?: undefined } | { target?: undefined; reason: string }
+);
+
+export function updateOf({ branches, head }: RepoState, name: string): UpdateOffer {
+  const branch = branches.find((each) => each.name === name);
+  if (!branch) return { source: null, reason: "This repository has too many branches to read them all" };
+  const { upstream, commit } = branch;
+  if (!upstream) return { source: null, reason: "It has no upstream branch" };
+  const source = sourceOf(upstream);
+  const { remote, branch: upstreamName, gone, ahead } = upstream;
+  if (gone) return { source, reason: `${upstreamName} is gone from ${remote === "." ? "this repository" : remote}` };
+  // The count is as old as the last fetch, but commits that are only here stay a reason. For the current branch the
+  // user can ask anyway, to see what is new.
+  if (ahead > 0 && !(head.kind === "branch" && head.name === name)) {
+    const count = ahead === 1 ? "1 local commit is" : `${ahead.toLocaleString("en-US")} local commits are`;
+    return { source, reason: `${count} not on ${source}` };
+  }
+  const note = remote !== "." && upstreamName !== name ? `Follows ${remote}/${upstreamName}` : undefined;
+  return { source, note, target: { name, objectId: commit, upstream: { remote, branch: upstreamName } } };
 }
 
 /** The remote that a push goes to unless the user picks another one; null when there is none. */

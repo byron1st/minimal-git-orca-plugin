@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path/posix";
 import type { OrcaWorkerApi, PanelRequestContext } from "orca/worker";
 import {
   MAX_PAGE_COMMITS,
@@ -10,6 +11,8 @@ import {
   type RemoteBranch,
   type Result,
   type SearchInput,
+  type SwitchTarget,
+  type UpdateInput,
   type WorkspaceInput,
 } from "../protocol";
 import { AppFailure, hostError, maskCredentials } from "./errors";
@@ -22,7 +25,9 @@ import { forcePush, pushRef, reviewForcePush } from "./git/push";
 import { fullName, requireValidName } from "./git/refName";
 import { fetchRemote, readRemoteRefs, readRemoteTags, requireRemote } from "./git/remote";
 import { readFingerprint, readGraphPage, readState, searchGraph } from "./git/state";
+import { switchTo } from "./git/switch";
 import { createTag } from "./git/tag";
+import { updateBranch } from "./git/update";
 import { createWorkspaces, describeWorkspace, type Workspace } from "./workspaces";
 
 /** Git reads `--skip` as a 32-bit number. */
@@ -45,6 +50,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!signal.aborted) orca.log(`${name}: ${maskCredentials(String(cause))}`);
       throw cause;
     }
+  }
+
+  /** Logs how a change ended whose request was answered before that. */
+  async function logLate(name: string, signal: AbortSignal, change: Promise<unknown>): Promise<void> {
+    // `settle` logs a failure itself.
+    const result = await settle(`${name}, late`, signal, () => change).catch(() => null);
+    if (result?.ok) orca.log(`${name}, late: ${maskCredentials(JSON.stringify(result.value))}`);
   }
 
   /** Checks the input, finds the workspace, and answers with what `run` makes of them. */
@@ -117,6 +129,32 @@ export default function activate(orca: OrcaWorkerApi): void {
     "branch.rename",
     answer("branch.rename", parseRename, ({ repo }, { deadline, ...names }, signal) =>
       renameBranch(repo, names, { deadline, signal }),
+    ),
+  );
+  orca.panels.handle(
+    "branch.update",
+    answer("branch.update", parseUpdate, ({ repo }, { deadline, ...branch }, signal) =>
+      updateBranch(repo, branch, {
+        deadline,
+        signal,
+        onLate: (change) => void logLate("branch.update", signal, change),
+      }),
+    ),
+  );
+  orca.panels.handle(
+    "head.switch",
+    answer("head.switch", parseSwitch, ({ repo }, { deadline, target }, signal) =>
+      switchTo(repo, target, {
+        deadline,
+        signal,
+        onLate: (change) => void logLate("head.switch", signal, change),
+      }),
+    ),
+  );
+  orca.panels.handle(
+    "worktree.open",
+    answer("worktree.open", parseFolder, (workspace, { path }, signal) =>
+      workspaces.openWorktree(workspace, path, signal),
     ),
   );
   orca.panels.handle(
@@ -218,6 +256,42 @@ function parseNewTag(input: unknown): Timed & { name: string; commit: string; me
 
 function parseRename(input: unknown): Timed & { name: string; newName: string } {
   return { ...parseTimed(input), name: parseText(input, "name"), newName: parseText(input, "newName") };
+}
+
+function parseUpdate(input: unknown): Timed & UpdateInput {
+  const upstream = field(input, "upstream");
+  return {
+    ...parseTimed(input),
+    ...parseRefAt(input),
+    upstream: { remote: parseText(upstream, "remote"), branch: parseText(upstream, "branch") },
+  };
+}
+
+function parseSwitch(input: unknown): Timed & { target: SwitchTarget } {
+  return { ...parseTimed(input), target: parseSwitchTarget(field(input, "target")) };
+}
+
+function parseSwitchTarget(value: unknown): SwitchTarget {
+  const kind = field(value, "kind");
+  switch (kind) {
+    case "branch":
+    case "tag":
+      return { kind, ...parseRefAt(value) };
+    case "remoteBranch":
+      return { kind, ...parseRemoteBranch(value) };
+    case "commit":
+      return { kind, commit: parseHash(value, "commit") };
+    case "newBranch":
+      return { kind, name: parseText(value, "name"), commit: parseHash(value, "commit") };
+    default:
+      throw invalid("kind");
+  }
+}
+
+function parseFolder(input: unknown): WorkspaceInput & { path: string } {
+  const path = parseText(input, "path");
+  if (!isAbsolute(path) || path.includes("\0")) throw invalid("path");
+  return { ...parseWorkspace(input), path };
 }
 
 function parseLost(input: unknown): LostInput {

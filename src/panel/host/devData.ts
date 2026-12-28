@@ -12,6 +12,7 @@ import type {
   Result,
   SearchInput,
   SearchPart,
+  Switched,
 } from "../../protocol";
 
 /** The repository of the approved design screens, or a variant of it. */
@@ -106,6 +107,17 @@ export function detachedOrdersApi(): DevRepository {
   const commit = hash("2e91c05");
   const worktrees = orders.state.worktrees.map((each) => (each.current ? { ...each, branch: null, commit } : each));
   return { ...orders, state: { ...orders.state, head: { kind: "detached", commit }, worktrees, changedFiles: 0 } };
+}
+
+/** `ordersApi` whose `develop` has not got the last commits of `origin/develop`. */
+export function behindOrdersApi(): DevRepository {
+  const orders = ordersApi();
+  const branches = orders.state.branches.map((branch) =>
+    branch.name === "develop" && branch.upstream
+      ? { ...branch, commit: hash("2e91c05"), upstream: { ...branch.upstream, behind: 3 } }
+      : branch,
+  );
+  return { ...orders, state: { ...orders.state, branches } };
 }
 
 export function emptyOrdersApi(): DevRepository {
@@ -221,6 +233,9 @@ const DIVERGED: LostCommits = {
 type RefRequest =
   | "remote.tag"
   | "branch.create"
+  | "branch.update"
+  | "head.switch"
+  | "worktree.open"
   | "branch.rename"
   | "branch.lost"
   | "branch.reviewForcePush"
@@ -239,13 +254,17 @@ export function refAnswers(repository: ServedRepository, remoteTags = originTags
 
   function reachable(except: { branch?: string; remote?: string }): Set<string> {
     const { head, branches, remoteBranches, tags } = repository.state;
-    const parents = new Map(repository.commits.map((commit) => [commit.hash, commit.parents]));
-    const queue = [
+    return historyOf([
       ...branches.filter(({ name }) => name !== except.branch).map(({ commit }) => commit),
       ...remoteBranches.filter(({ branch }) => branch !== except.remote).map(({ commit }) => commit),
       ...tags.flatMap(({ commit }) => commit ?? []),
       ...(except.branch === undefined && head.kind !== "unborn" ? [head.commit] : []),
-    ];
+    ]);
+  }
+
+  /** The commits and all that they descend from. */
+  function historyOf(queue: string[]): Set<string> {
+    const parents = new Map(repository.commits.map((commit) => [commit.hash, commit.parents]));
     const found = new Set<string>();
     for (let hash = queue.pop(); hash !== undefined; hash = queue.pop()) {
       if (found.has(hash)) continue;
@@ -291,7 +310,96 @@ export function refAnswers(repository: ServedRepository, remoteTags = originTags
     });
   }
 
+  /** Puts HEAD on a branch that is there, or on a commit. */
+  function moveHead(branch: string | null, commit: string, branches = repository.state.branches): Result<Switched> {
+    const elsewhere = repository.state.worktrees.find((each) => !each.current && branch && each.branch === branch);
+    if (elsewhere) return ok({ kind: "elsewhere", path: elsewhere.path });
+    change({
+      head: branch === null ? { kind: "detached", commit } : { kind: "branch", name: branch, commit },
+      branches,
+      worktrees: repository.state.worktrees.map((each) => (each.current ? { ...each, branch, commit } : each)),
+    });
+    return ok({ kind: "switched" });
+  }
+
   return {
+    async "head.switch"({ target }) {
+      const { branches, remoteBranches, tags } = repository.state;
+      switch (target.kind) {
+        case "commit":
+          return moveHead(null, target.commit);
+        case "tag": {
+          const tag = tags.find(({ name, objectId }) => name === target.name && objectId === target.objectId);
+          return tag?.commit ? moveHead(null, tag.commit) : ok({ kind: "moved" });
+        }
+        case "branch":
+          return branches.some(({ name, commit }) => name === target.name && commit === target.objectId)
+            ? moveHead(target.name, target.objectId)
+            : ok({ kind: "moved" });
+        case "newBranch": {
+          const { name, commit } = target;
+          return refusal("branch", name) ?? moveHead(name, commit, [...branches, { name, commit }]);
+        }
+        case "remoteBranch": {
+          const { remote, branch: name, commit } = target;
+          if (!remoteBranches.some((each) => each.branch === name && each.commit === commit)) {
+            return ok({ kind: "moved" });
+          }
+          const local = branches.find((each) => each.name === name);
+          if (local) {
+            const moved = moveHead(name, local.commit);
+            const differs = local.commit !== commit && moved.ok && moved.value.kind === "switched";
+            return differs ? ok({ kind: "switched", differs }) : moved;
+          }
+          const ref = `refs/remotes/${remote}/${name}`;
+          const upstream = { remote, branch: name, ref, gone: false, ahead: 0, behind: 0 };
+          return moveHead(name, commit, [...branches, { name, commit, upstream }]);
+        }
+        default: {
+          const _exhaustive: never = target;
+          return _exhaustive;
+        }
+      }
+    },
+    async "branch.update"({ name, objectId, upstream }) {
+      const { head, branches, remoteBranches, worktrees } = repository.state;
+      const elsewhere = worktrees.find((each) => !each.current && each.branch === name);
+      if (elsewhere) return ok({ kind: "elsewhere", path: elsewhere.path });
+      const there = remoteBranches.find((each) => each.branch === upstream.branch)?.commit;
+      if (there === undefined || branches.find((each) => each.name === name)?.commit !== objectId) {
+        return ok({ kind: "moved" });
+      }
+      const ours = historyOf([objectId]);
+      if (ours.has(there)) return ok({ kind: "upToDate" });
+      const theirs = historyOf([there]);
+      if (!theirs.has(objectId)) {
+        const only = (some: Set<string>, others: Set<string>) => [...some].filter((each) => !others.has(each)).length;
+        return ok({ kind: "diverged", ahead: only(ours, theirs), behind: only(theirs, ours) });
+      }
+      change({
+        head: head.kind === "branch" && head.name === name ? { ...head, commit: there } : head,
+        branches: branches.map((each) =>
+          each.name === name
+            ? { ...each, commit: there, upstream: each.upstream && { ...each.upstream, behind: 0 } }
+            : each,
+        ),
+        worktrees: worktrees.map((each) => (each.branch === name ? { ...each, commit: there } : each)),
+      });
+      return ok({ kind: "updated" });
+    },
+    async "worktree.open"({ path }) {
+      const { worktrees } = repository.state;
+      const next = worktrees.find((each) => each.path === path && !each.prunable);
+      if (!next?.commit) return ok({ kind: "gone" });
+      const { branch, commit } = next;
+      repository.repo = { ...repository.repo, worktreePath: path };
+      change({
+        head: branch === null ? { kind: "detached", commit } : { kind: "branch", name: branch, commit },
+        worktrees: worktrees.map((each) => ({ ...each, current: each === next })),
+        changedFiles: 0,
+      });
+      return ok({ kind: "opened" });
+    },
     "remote.tag": async ({ name }) =>
       ok({ objectId: remoteTags.tags.find((tag) => tag.name === name)?.objectId ?? null }),
     async "branch.create"({ name, commit }) {

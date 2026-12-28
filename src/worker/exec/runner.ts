@@ -5,6 +5,7 @@ export type RunOptions = {
   cwd: string;
   /** Added to the environment of the machine that runs Git. */
   env: Record<string, string>;
+  /** `Infinity` for a command that must not be stopped halfway. */
   timeoutMs: number;
   signal?: AbortSignal;
   stdin?: string;
@@ -23,7 +24,8 @@ export interface Runner {
 
 /** The name of the Git command in `argv`, for error messages: `status` in `-c key=value status`. */
 export function commandName(argv: string[]): string {
-  return argv[0] === "-c" ? commandName(argv.slice(2)) : argv[0];
+  if (argv[0] === "-c") return commandName(argv.slice(2));
+  return argv[0].startsWith("--config-env=") ? commandName(argv.slice(1)) : argv[0];
 }
 
 export function timeoutFailure(argv: string[], timeoutMs: number): AppFailure {

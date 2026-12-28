@@ -10,8 +10,12 @@ export type AppError = {
   message: string;
   /** What Git printed, with credentials masked. At most 64 KiB. */
   detail?: string;
-  /** The files in the way; only for `dirty_conflict`. */
+  /** The files in the way, at most `MAX_CHANGED_FILES`; only for `dirty_conflict`. Nothing was changed then. */
   files?: string[];
+  /** There are more than those in `files`. */
+  filesTruncated?: true;
+  /** `files` are folders of submodules, which Git would delete with all that is in them. */
+  areSubmodules?: true;
   /** The other machine that `repo.open` failed on, once its name is known. */
   host?: string;
   /** What to try in a terminal; only for `host_unreachable`. */
@@ -260,6 +264,44 @@ export type ForcePushReview =
   | { kind: "notOnRemote" }
   | { kind: "moved" };
 
+/** Where to go, as the user saw it. */
+export type SwitchTarget =
+  | ({ kind: "branch" } & RefAt)
+  /** Goes to the local branch of the same name, and makes one that follows the remote branch when there is none. */
+  | ({ kind: "remoteBranch" } & RemoteBranch)
+  /** Without a branch, as for `commit`. */
+  | ({ kind: "tag" } & RefAt)
+  | { kind: "commit"; commit: string }
+  | { kind: "newBranch"; name: string; commit: string };
+
+/** Why nothing was changed, although nothing went wrong. */
+export type NotNow =
+  /** The branch or tag is no longer where the user saw it, or follows another one. */
+  | { kind: "moved" }
+  /** Another worktree has the branch checked out, or will have it when a rebase or a bisect ends. */
+  | { kind: "elsewhere"; path: string };
+
+export type Switched =
+  /** `differs`: the local branch was there before, and is not at the commit of the remote branch. */
+  ({ kind: "switched"; differs?: true } & Done) | NotNow;
+
+/** Takes the branch to where its upstream is, if that loses nothing. */
+export type UpdateInput = WorkspaceInput & RefAt & { upstream: Pick<Upstream, "remote" | "branch"> };
+
+export type Updated =
+  | ({ kind: "updated" } & Done)
+  | { kind: "upToDate" }
+  /** Both have commits of their own. Nothing here was changed but the record of the remote branch. */
+  | { kind: "diverged"; ahead: number; behind: number; detail?: string }
+  | NotNow;
+
+export type OpenedWorktree =
+  | { kind: "opened" }
+  /** Orca has no workspace for the folder. With `truncated`, it may have one, but did not list them all. */
+  | { kind: "notListed"; truncated?: true }
+  /** The folder is not there anymore, or is no worktree of this repository. */
+  | { kind: "gone" };
+
 /** What came of the second half of `remote.fetch`, when the fetch itself has worked. */
 export type FetchedRemote = { remoteTags: Result<RemoteTags> };
 
@@ -280,7 +322,12 @@ declare module "orca" {
       output: Result<{ objectId: string | null }>;
     };
     "branch.create": { input: WorkspaceInput & { name: string; commit: string }; output: Result<null> };
+    "branch.update": { input: UpdateInput; output: Result<Updated> };
     "branch.rename": { input: WorkspaceInput & { name: string; newName: string }; output: Result<Done> };
+    /** Changes the files of the worktree, and keeps the changes that are not committed. */
+    "head.switch": { input: WorkspaceInput & { target: SwitchTarget }; output: Result<Switched> };
+    /** Shows the workspace of another worktree of this repository in Orca. */
+    "worktree.open": { input: WorkspaceInput & { path: string }; output: Result<OpenedWorktree> };
     "branch.lost": { input: LostInput; output: Result<LostCommits> };
     /** Compares the remote branch with the local one, and changes no ref. */
     "branch.reviewForcePush": { input: PushInput; output: Result<ForcePushReview> };
