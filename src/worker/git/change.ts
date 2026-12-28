@@ -1,5 +1,6 @@
+import type { AppError, Done } from "../../protocol";
 import { AppFailure } from "../errors";
-import { BASE_ENV, runGit, type Repo } from "./repo";
+import { BASE_ENV, gitFailure, type Repo } from "./repo";
 import { withWriteLock } from "./writeLock";
 
 /**
@@ -52,15 +53,33 @@ export function timeToChange(deadline: number): number {
   throw new AppFailure({ code: "timeout", message }, `${Math.round(left)} ms are left`);
 }
 
-/** Runs a Git command that changes refs or settings on the machine of the repository, and contacts no remote. */
+/**
+ * Runs a Git command that changes refs or settings on the machine of the repository, and contacts no remote. Returns
+ * what Git had to say although it worked.
+ */
 export async function writeGit(
   { runner, cwd }: Repo,
   argv: string[],
   { deadline, stdin }: { deadline: number; stdin?: string },
-): Promise<void> {
+): Promise<string> {
   const env = { ...BASE_ENV, GIT_NO_LAZY_FETCH: "1" };
+  const start = performance.now();
   // Without a `signal`: a change that has started runs to its end.
-  await orUnsettled(runGit(runner, argv, { cwd, env, stdin, timeoutMs: timeToChange(deadline) }));
+  return orUnsettled(
+    runner.run(argv, { cwd, env, stdin, timeoutMs: timeToChange(deadline) }).then((result) => {
+      if (result.exitCode !== 0) throw gitFailure(argv, result, performance.now() - start);
+      return result.stderr;
+    }),
+  );
+}
+
+/** Joins what two steps of a change have left behind. */
+export function both({ warning: first }: Done, { warning: second }: Done): Done {
+  if (!first || !second) return first || second ? { warning: first ?? second } : {};
+  const join = (key: "message" | "detail", separator: string) =>
+    [first[key], second[key]].filter(Boolean).join(separator);
+  const warning: AppError = { ...first, message: join("message", " "), detail: join("detail", "\n\n") };
+  return { warning };
 }
 
 /** For a command that changes something: the error says so when nobody saw the command end. */

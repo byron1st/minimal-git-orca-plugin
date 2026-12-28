@@ -262,6 +262,8 @@ button {
 }
 
 .branch-summary {
+  display: flex;
+  gap: 6px;
   font-size: 12px;
   line-height: 16px;
   color: var(--orca-muted-foreground);
@@ -1180,6 +1182,249 @@ button.row-content:hover {
 .detail-error + .button-outline,
 .detail-error + .git-output + .button-outline {
   margin-top: 8px;
+}
+
+/* Settings */
+
+/* A screen that another one can cover. */
+.screen {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.settings {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--orca-background);
+}
+
+.settings-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 44px;
+  padding: 0 12px 0 6px;
+  border-bottom: 1px solid var(--orca-border);
+}
+
+.settings-bar h1 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.settings-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.settings-note {
+  margin: 0;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--orca-border);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+  color: var(--orca-muted-foreground);
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 12px;
+  border-bottom: 1px solid var(--orca-border);
+}
+
+.settings-section > * {
+  margin: 0;
+}
+
+.settings-retry {
+  align-self: flex-start;
+}
+
+.settings-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-title h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.settings-title h2:focus-visible {
+  border-radius: 2px;
+}
+
+.settings-end {
+  padding: 16px 12px;
+}
+
+.settings-end .button {
+  height: 32px;
+  padding: 0 14px;
+}
+
+.field-row {
+  display: flex;
+  gap: 4px;
+}
+
+.field-row > input,
+.field-row > .select {
+  flex: 1;
+  min-width: 0;
+}
+
+.field input:read-only,
+.settings select:disabled {
+  color: var(--orca-muted-foreground);
+}
+
+.field input::placeholder {
+  color: var(--orca-muted-foreground);
+}
+
+.field input.field-url {
+  font-family: var(--orca-font-mono);
+  font-size: 12px;
+}
+
+.inherit-button {
+  width: 32px;
+  height: 32px;
+}
+
+.field-actions {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.field-actions .link-button {
+  color: var(--orca-foreground);
+}
+
+.link-button[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.switch-row label {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.switch-row .field-note {
+  display: block;
+  font-weight: 400;
+}
+
+.switch {
+  flex: none;
+  width: 32px;
+  height: 18px;
+  margin: 0;
+  border-radius: 9px;
+  appearance: none;
+  background: radial-gradient(circle at 9px 9px, var(--orca-background) 6.5px, var(--orca-ring) 7px);
+}
+
+.switch:checked {
+  background: radial-gradient(circle at 23px 9px, var(--orca-primary-foreground) 6.5px, var(--orca-primary) 7px);
+}
+
+.switch[aria-disabled="true"] {
+  opacity: 0.5;
+}
+
+.remotes,
+.upstreams {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.remote {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 0;
+  border-top: 1px solid var(--orca-border);
+}
+
+.remote-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.remote-name {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.remote-url {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+}
+
+.upstreams {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.upstream {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 14px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  /* There can be thousands, so the browser draws only what can be seen. */
+  contain-intrinsic-size: auto 28px;
+  content-visibility: auto;
+}
+
+.upstream .field-note {
+  grid-column: 1 / -1;
+}
+
+.upstream select {
+  width: 100%;
+  height: 28px;
+  padding: 0 24px 0 8px;
+  border: 1px solid var(--orca-input);
+  border-radius: var(--mg-control-radius);
+  font: inherit;
+  text-overflow: ellipsis;
+  color: inherit;
+  appearance: none;
+  background: var(--orca-background);
+}
+
+.upstream .select .icon {
+  top: 7px;
+  right: 6px;
 }
 
 /* Toasts */

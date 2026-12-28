@@ -96,15 +96,15 @@ export function useStart(isReady: boolean, run: () => void): void {
 
 /**
  * Describes the failure of a change. `action` is what was tried, such as `delete main`, and `done` the same as if it
- * had worked. `remote` is the remote that took part.
+ * had worked. `remote` is the remote that took part, and `place` where the result can be seen otherwise.
  */
 export function describeFailure(
   error: AppError,
-  { action, done, remote }: { action: string; done: string; remote?: string },
+  { action, done, remote, place = "the graph" }: { action: string; done: string; remote?: string; place?: string },
 ): Problem {
   const { message: text, detail } = error;
   if (!error.unsettled) return { title: `Could not ${action}`, text, detail };
-  const where = remote === undefined ? "Look at the graph" : `Refresh to see what ${remote} has`;
+  const where = remote === undefined ? `Look at ${place}` : `Refresh to see what ${remote} has`;
   return {
     title: "The result is not known",
     text: `${text} Git may still have ${done}, or may do so soon. ${where} before you try again.`,

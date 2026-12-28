@@ -85,8 +85,8 @@ test("an open workspace needs no more lookups and one round trip to check, until
   // The connection, `git version` and `git rev-parse`.
   expect(calls()).toHaveLength(3);
   await worker.request("repo.check", { workspaceId: "w", fingerprint: "" });
-  // At the same time: refs, worktrees and status.
-  expect(calls()).toHaveLength(6);
+  // At the same time: refs, worktrees, status and remotes.
+  expect(calls()).toHaveLength(7);
   expect(orca()).toEqual(["host list --json"]);
 
   const missing = await worker.request("commit.details", { workspaceId: "w", hash: "0".repeat(40) });

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { AppError, RemoteTags, RepoInfo } from "../../protocol";
 import type { PanelHost } from "../host/types";
 import { ask } from "./ask";
@@ -24,6 +24,8 @@ export type Refresh = {
   start(target: { workspaceId: string; repo: RepoInfo; remotes: string[] }): void;
   /** Notes what another request has found out about the tags of a remote. `known` is what was known before. */
   updateTags(repoKey: string, remote: string, change: (known?: RemoteTags) => RemoteTags): void;
+  /** Drops what is known about the tags of a remote, because that is another one now or gone. */
+  forgetTags(repoKey: string, remote: string): void;
   /** Shows a message of another action. */
   say(repoKey: string, toast: ToastMessage): void;
   dismiss(repoKey: string, toast: ToastMessage): void;
@@ -32,6 +34,9 @@ export type Refresh = {
 /** `onEnd` is called when the repository may have changed, also after failures. */
 export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
   const [states, setStates] = useState<ReadonlyMap<string, RefreshState>>(new Map());
+  /** How often the tags of a remote were forgotten. An answer to an earlier request is about another remote. */
+  const forgotten = useRef(new Map<string, number>());
+  const timesForgotten = (repoKey: string, remote: string) => forgotten.current.get(`${repoKey}\n${remote}`) ?? 0;
   const stateOf = (repoKey: string) => states.get(repoKey) ?? NEVER;
 
   function update(repoKey: string, change: (state: RefreshState) => Partial<RefreshState>): void {
@@ -56,6 +61,11 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
     update(repoKey, ({ tags }) => ({ tags: new Map(tags).set(remote, change(tags.get(remote))) }));
   }
 
+  function forgetTags(repoKey: string, remote: string): void {
+    forgotten.current.set(`${repoKey}\n${remote}`, timesForgotten(repoKey, remote) + 1);
+    update(repoKey, ({ tags }) => ({ tags: new Map([...tags].filter(([name]) => name !== remote)) }));
+  }
+
   async function run({ workspaceId, repo, remotes }: Parameters<Refresh["start"]>[0]): Promise<void> {
     const repoKey = repo.key;
     update(repoKey, ({ toasts }) => ({ running: true, toasts: withoutDone(toasts) }));
@@ -66,10 +76,12 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
         failures.push({ remote, error: lost, isFetched: false });
         continue;
       }
+      const times = timesForgotten(repoKey, remote);
       const fetched = await ask(host.request("remote.fetch", { workspaceId, remote }));
       const read = fetched.ok ? fetched.value.remoteTags : fetched;
-      if (read.ok) updateTags(repoKey, remote, () => read.value);
-      else {
+      if (read.ok) {
+        if (times === timesForgotten(repoKey, remote)) updateTags(repoKey, remote, () => read.value);
+      } else {
         failures.push({ remote, error: read.error, isFetched: fetched.ok });
         // The other remotes are reached from the same host.
         if (read.error.code === "host_unreachable") lost = read.error;
@@ -86,6 +98,7 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
       if (!stateOf(target.repo.key).running) void run(target);
     },
     updateTags,
+    forgetTags,
     say,
     dismiss,
   };

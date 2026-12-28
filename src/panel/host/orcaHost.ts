@@ -21,6 +21,10 @@ export function createOrcaHost(): PanelHost {
       const { showRemoteBranches, showTags } = await window.orca.settings.get();
       return { showRemoteBranches: showRemoteBranches !== false, showTags: showTags !== false };
     },
+    onSettings(handler) {
+      const subscription = window.orca.settings.onDidChange(() => handler());
+      return () => subscription.dispose();
+    },
     writeSetting: (key, value) => window.orca.settings.set(key, value),
   };
 }

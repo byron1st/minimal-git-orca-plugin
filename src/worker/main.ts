@@ -4,13 +4,20 @@ import {
   MAX_PAGE_COMMITS,
   MAX_QUERY_LENGTH,
   MAX_SEARCH_COMMITS,
+  SETTING_KEYS,
+  textProblem,
+  urlProblem,
   type DeleteInput,
+  type Link,
   type LostInput,
   type PushInput,
   type RefAt,
   type RemoteBranch,
   type Result,
   type SearchInput,
+  type SeenRemote,
+  type Setting,
+  type SettingKey,
   type SwitchTarget,
   type UpdateInput,
   type WorkspaceInput,
@@ -20,10 +27,12 @@ import { field } from "./field";
 import { createBranch, readLostCommits, renameBranch } from "./git/branch";
 import { requestDeadline } from "./git/change";
 import { readCommit } from "./git/commit";
+import { followBranch, isAllowed, readSettings, writeSetting } from "./git/config";
 import { deleteRef } from "./git/deleteRef";
 import { forcePush, pushRef, reviewForcePush } from "./git/push";
 import { fullName, requireValidName } from "./git/refName";
 import { fetchRemote, readRemoteRefs, readRemoteTags, requireRemote } from "./git/remote";
+import { addRemote, editRemote, removeRemote } from "./git/remoteConfig";
 import { readFingerprint, readGraphPage, readState, searchGraph } from "./git/state";
 import { switchTo } from "./git/switch";
 import { createTag } from "./git/tag";
@@ -70,6 +79,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const input = parse(rawInput);
       const result = await settle(name, signal, async () => run(await find(input.workspaceId, signal), input, signal));
       if (!result.ok) workspaces.forget(input.workspaceId);
+      const warning = result.ok ? field(result.value, "warning") : undefined;
+      if (warning !== undefined) orca.log(`${name}, warning: ${maskCredentials(JSON.stringify(warning))}`);
       return result;
     };
   }
@@ -189,6 +200,46 @@ export default function activate(orca: OrcaWorkerApi): void {
     "ref.delete",
     answer("ref.delete", parseDelete, ({ repo }, { deadline, ...refs }, signal) =>
       deleteRef(repo, refs, { deadline, signal }, (run) => settle("ref.delete, local", signal, run)),
+    ),
+  );
+  orca.panels.handle(
+    "settings.read",
+    answer("settings.read", parseWorkspace, ({ repo }, _input, signal) => readSettings(repo, signal)),
+  );
+  orca.panels.handle(
+    "settings.write",
+    answer("settings.write", parseSetting, ({ repo }, { deadline, ...setting }, signal) =>
+      writeSetting(repo, setting, { deadline, signal }),
+    ),
+  );
+  orca.panels.handle(
+    "remote.add",
+    answer("remote.add", parseNewRemote, ({ repo }, { deadline, ...remote }, signal) =>
+      addRemote(repo, remote, { deadline, signal }),
+    ),
+  );
+  orca.panels.handle(
+    "remote.edit",
+    answer("remote.edit", parseRemoteEdit, ({ repo }, { deadline, ...edit }, signal) =>
+      editRemote(repo, edit, { deadline, signal }),
+    ),
+  );
+  orca.panels.handle(
+    "remote.remove",
+    answer("remote.remove", parseSeenRemote, ({ repo }, { deadline, seen }, signal) =>
+      removeRemote(repo, seen, { deadline, signal }),
+    ),
+  );
+  orca.panels.handle(
+    "branch.follow",
+    answer("branch.follow", parseFollow, ({ repo }, { deadline, ...branch }, signal) =>
+      followBranch(repo, branch, { deadline, signal }),
+    ),
+  );
+  orca.panels.handle(
+    "config.open",
+    answer("config.open", parseWorkspace, (workspace, { workspaceId }, signal) =>
+      workspaces.openConfig(workspace, workspaceId, signal),
     ),
   );
 }
@@ -346,6 +397,57 @@ function parseDelete(input: unknown): Timed & DeleteInput {
 
 function parseRefAt(value: unknown): RefAt {
   return { name: parseText(value, "name"), objectId: parseHash(value, "objectId") };
+}
+
+function parseSetting(input: unknown): Timed & { key: SettingKey; seen: Setting["own"]; value: string | null } {
+  const key = SETTING_KEYS.find((each) => each === field(input, "key"));
+  if (!key) throw invalid("key");
+  const seen = field(input, "seen");
+  if (!isListOf(seen, (each) => each === null || typeof each === "string")) throw invalid("seen");
+  const value = field(input, "value") === null ? null : parseText(input, "value");
+  if (value !== null && (!isAllowed(key, value) || textProblem(value) !== null)) throw invalid("value");
+  return { ...parseTimed(input), key, seen, value };
+}
+
+function parseNewRemote(input: unknown): Timed & { name: string; url: string } {
+  return { ...parseTimed(input), name: parseText(input, "name"), url: parseUrl(input) };
+}
+
+function parseSeenRemote(input: unknown): Timed & { seen: SeenRemote } {
+  const seen = field(input, "seen");
+  const [urls, pushUrls] = [field(seen, "urls"), field(seen, "pushUrls")];
+  const isText = (value: unknown) => typeof value === "string";
+  if (!isListOf(urls, isText) || !isListOf(pushUrls, isText)) throw invalid("seen");
+  return { ...parseTimed(input), seen: { name: parseText(seen, "name"), urls, pushUrls } };
+}
+
+function parseRemoteEdit(input: unknown): Timed & { seen: SeenRemote; name: string; url: string | null } {
+  const url = field(input, "url") === null ? null : parseUrl(input);
+  return { ...parseSeenRemote(input), name: parseText(input, "name"), url };
+}
+
+function parseUrl(input: unknown): string {
+  const url = parseText(input, "url");
+  if (urlProblem(url) !== null) throw invalid("url");
+  return url;
+}
+
+function parseFollow(input: unknown): Timed & { name: string; seen: Link | null; upstream: Link | null } {
+  return {
+    ...parseTimed(input),
+    name: parseText(input, "name"),
+    seen: parseLink(input, "seen"),
+    upstream: parseLink(input, "upstream"),
+  };
+}
+
+function parseLink(input: unknown, name: string): Link | null {
+  const link = field(input, name);
+  return link === null ? null : { remote: parseText(link, "remote"), branch: parseText(link, "branch") };
+}
+
+function isListOf<T>(value: unknown, isItem: (item: unknown) => item is T): value is T[] {
+  return Array.isArray(value) && value.every(isItem);
 }
 
 function parseText(input: unknown, name: string): string {

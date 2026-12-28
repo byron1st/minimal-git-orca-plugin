@@ -2,7 +2,7 @@
   "name": "minimal-git-orca",
   "version": "0.0.0",
   "private": true,
-  "description": "MinimalGit: a commit graph with branch, tag and worktree actions for Orca",
+  "description": "MinimalGit: a commit graph with branch, tag, worktree and repository settings actions for Orca",
   "license": "MIT",
   "type": "module",
   "packageManager": "pnpm@12.30.1",

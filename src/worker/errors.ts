@@ -24,10 +24,29 @@ export function hostError(code: HostErrorCode, message: string): Error {
 
 /**
  * Hides the user info of every URL in `text`. After a `user:` up to the last `@`, because a
- * password can contain a `/` or an `@`. That can hide a part of the path too.
+ * password can contain a `/` or an `@`. That can hide a part of the path too. The second step is for `user:secret@host`
+ * without a scheme, or with a mistyped one such as `https:/`.
  */
 export function maskCredentials(text: string): string {
-  return text.replace(/:\/\/([^\s/:]*:\S*|[^\s/]*)@/g, "://***@");
+  return text
+    .replace(/\S+/g, (word) => upToLastAt(word, (part) => part.replace(/:\/\/([^\s/:]*:\S*|[^\s/]*)@/g, "://***@")))
+    .replace(/(^|[\s'"/@])[^\s'"/@:]*:[^\s'"/]*@/g, "$1***@");
+}
+
+/**
+ * The same for a text that is one URL as a whole, so that a space does not end it. It can have another URL in its path.
+ */
+export function maskUrl(url: string): string {
+  return upToLastAt(url, (part) => part.replace(/:\/\/([^/:]*:.*|[^/]*)@/gs, "://***@")).replace(
+    /(^|[/@])[^/@:]*:[^/]*@/g,
+    "$1***@",
+  );
+}
+
+/** What comes after the last `@` has nothing to hide, and to look there for another one takes minutes in a long text. */
+function upToLastAt(text: string, mask: (part: string) => string): string {
+  const end = text.lastIndexOf("@") + 1;
+  return mask(text.slice(0, end)) + text.slice(end);
 }
 
 /** Makes what a program printed safe to show and to log: masked first, so that the cut cannot split a URL. */
@@ -38,6 +57,14 @@ export function toDetail(output: string): string {
     : new TextDecoder().decode(bytes.subarray(0, MAX_DETAIL_BYTES), { stream: true });
 }
 
+/**
+ * The same for the output of a Git command, which can have that of an `ssh` in it. That names the user of the URL when
+ * the sign-in fails. `git` is the same for everyone.
+ */
+export function toGitDetail(output: string): string {
+  return toDetail(output.replace(/^(?!git@[^\s@]+: )\S+@(?=[^\s@]+: Permission denied)/gm, "***@"));
+}
+
 /** Git has no machine format for these failures. The texts are those of `LC_ALL=C`. */
 const GIT_FAILURES: { pattern: RegExp; code: ErrorCode; message: string }[] = [
   {
@@ -46,7 +73,7 @@ const GIT_FAILURES: { pattern: RegExp; code: ErrorCode; message: string }[] = [
     message: "This workspace is not in a Git repository.",
   },
   {
-    pattern: /\.lock': File exists|could not lock config file/,
+    pattern: /\.lock': File exists|could not lock config file (?!.*(Permission denied|Read-only file system))/,
     code: "repo_locked",
     message: "Another Git process is using this repository.",
   },
@@ -85,6 +112,6 @@ export function classifyGitFailure(stderr: string): AppError {
   return {
     code: known?.code ?? "git_failed",
     message: known?.message ?? "Git could not complete the request.",
-    detail: toDetail(stderr),
+    detail: toGitDetail(stderr),
   };
 }

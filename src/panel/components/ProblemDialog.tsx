@@ -14,13 +14,14 @@ const NEXT: Record<NonNullable<Problem["next"]>, { text: string; closeLabel: "Ca
 type Props = {
   problem: Problem;
   /** While something is read for the next step. */
-  busy: boolean;
-  onNext(next: NonNullable<Problem["next"]>): void;
+  busy?: boolean;
+  /** For a problem with a `next`. */
+  onNext?(next: NonNullable<Problem["next"]>): void;
   onClose(): void;
 };
 
 /** Says what went wrong, and offers what the user can do about it. */
-export default function ProblemDialog({ problem, busy, onNext, onClose }: Props) {
+export default function ProblemDialog({ problem, busy = false, onNext, onClose }: Props) {
   const { title, text, detail, files, filesTruncated, path, next } = problem;
   return (
     <Dialog
@@ -34,7 +35,7 @@ export default function ProblemDialog({ problem, busy, onNext, onClose }: Props)
             type="button"
             className={`button ${next === "review force push" ? "button-outline" : "button-primary"}`}
             aria-disabled={busy}
-            onClick={() => !busy && onNext(next)}
+            onClick={() => !busy && onNext?.(next)}
           >
             {next === "open workspace" && <Icon name="folder" size={14} />}
             {busy ? (next === "open workspace" ? "Opening…" : "Reading…") : NEXT[next].text}
