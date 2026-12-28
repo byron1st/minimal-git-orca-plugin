@@ -2,11 +2,11 @@
 
 MinimalGit will be an Orca sidebar plugin that shows a commit graph and runs the branch, tag, worktree and repository settings actions you use most.
 
-> **In development.** Nothing below "Planned" works yet. The plugin currently opens a placeholder panel that only checks the connection to its worker, so there is no reason to install it.
+> **In development.** The plugin shows the commit graph of a local repository in the focused Orca workspace. Nothing below "Planned" works yet.
 
 ## Planned
 
-- A commit graph of the repository in the focused Orca workspace, for local repositories and repositories on SSH hosts.
+- The commit graph for repositories on SSH hosts.
 - Pushing a branch or a tag without checking it out first.
 - Creating, renaming and deleting branches, and creating and deleting tags.
 - Editing a repository's user, remote, signing and upstream settings.

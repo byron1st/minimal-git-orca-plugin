@@ -32,6 +32,9 @@ export type ErrorCode =
   | "repo_locked"
   | "git_failed";
 
+/** The oldest Git that works: `git worktree list --porcelain -z` needs it. */
+export const MIN_GIT = { major: 2, minor: 36 };
+
 /** Every request names its workspace; the worker looks up the path and the host. */
 export type WorkspaceInput = { workspaceId: string };
 
@@ -121,8 +124,6 @@ export type GraphPage = {
 
 declare module "orca" {
   interface PluginRequests {
-    /** Answers when the worker is running. */
-    "app.ping": { output: { ok: boolean } };
     "repo.open": { input: WorkspaceInput; output: Result<RepoInfo> };
     "repo.state": { input: WorkspaceInput; output: Result<RepoState> };
     /** Whether HEAD, a ref, an upstream, a worktree or the number of changed files differs from `fingerprint`. */
