@@ -335,7 +335,7 @@ src/
   - merge 커밋을 cherry-pick하거나 revert할 때는 기준이 될 부모를 고르게 한다(`-m`).
   - **시작 조건:** 추적 중인 파일에 커밋하지 않은 변경이 있으면 시작하지 않고, stash(FR-12)를 제안한다. 그래야 중단했을 때 원래 상태로 돌아간다. Git은 rebase가 아니면 겹치지 않는 변경을 허용하기도 하지만, 네 동작에 똑같이 적용한다.
   - **무시된 파일:** 대상이 새로 추가하는 경로에 `.gitignore`로 무시된 파일이 있으면 시작 전에 멈추고 그 파일을 보인다. Git은 네 동작 모두에서 이런 파일을 말없이 덮어쓴다. `git merge --no-overwrite-ignore`도 fast-forward가 아니면 막지 못한다.
-  - 사용자 설정(`merge.ff`, `branch.<name>.mergeOptions`, `rebase.autoStash`, `rebase.updateRefs`, `rebase.rebaseMerges` 등)과 상관없이 화면에서 고른 대로 실행한다.
+  - 사용자 설정(`merge.ff`, `branch.<name>.mergeOptions`, `rebase.autoStash`, `rebase.updateRefs`, `rebase.rebaseMerges` 등)과 상관없이 화면에서 고른 대로 실행한다. rebase 설정은 `-c rebase.updateRefs=false`처럼 `-c`로 덮는다. `--no-update-refs` 같은 옵션은 최소 버전인 Git 2.36에 없어 실패한다.
   - 편집기를 띄우지 않는다(`GIT_EDITOR=true`). hook과 서명 설정은 그대로 따르고, 실패하면 출력을 보인다.
 - Edge cases:
   - detached HEAD에서는 rebase를 막는다. 나머지는 결과 커밋이 어느 브랜치에도 속하지 않는다고 알린다.
@@ -352,14 +352,18 @@ FR-10이 충돌로 멈추면 상태를 보이고 끝낼 방법을 준다. 아직
 - Input: 현재 worktree의 Git 상태
 - Output: 진행 중인 작업 이름, 대상, 충돌 파일 목록, 계속·건너뛰기·중단
 - Business rules:
-  - 상태는 매번 Git에서 읽고 워커 메모리에 두지 않는다. 진행 중인 작업은 worktree의 Git 폴더(`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge/`, `rebase-apply/`)로, 충돌 파일은 `git status --porcelain=v2 -z`로 안다. 터미널이나 에이전트가 시작한 작업도 똑같이 보인다.
+  - 상태는 매번 Git에서 읽고 워커 메모리에 두지 않는다. 충돌 파일은 `git status --porcelain=v2 -z`로, 진행 중인 작업은 worktree의 Git 폴더에 있는 다음 파일로 안다. 경로는 추가 worktree에서도 맞도록 `git rev-parse --git-path`로 얻는다. 터미널이나 에이전트가 시작한 작업도 똑같이 보인다.
+    - merge: `MERGE_HEAD`
+    - rebase: `rebase-merge/` 또는 `rebase-apply/rebasing`. `rebase-apply/applying`은 `git am`이다.
+    - cherry-pick, revert: `CHERRY_PICK_HEAD`, `REVERT_HEAD` 또는 `sequencer/`. 여러 커밋을 옮기다가 충돌을 직접 커밋하면 앞의 두 파일은 사라지고 `sequencer/`만 남는다. 이때 둘 중 무엇인지는 `sequencer/todo`로 안다.
+    - 위의 어느 것도 없는데 충돌 파일이 있으면 "해결되지 않은 충돌"이다. stash를 적용하다 충돌했을 때 이렇게 된다. 해결됨 표시만 주고 계속·건너뛰기·중단은 없다.
   - 진행 중이면 어느 탭에서든 작업 이름, 대상, 남은 충돌 파일 수를 보인다. rebase는 몇 번째 커밋인지도 보인다.
   - 충돌 파일에는 종류(양쪽 수정, 한쪽 삭제, 양쪽 추가 등)를 보인다. 고친 파일은 해결됨으로 표시하고(`git add` 또는 `git rm`), 다른 곳에서 표시한 것도 자동 확인으로 반영한다.
   - 양쪽은 "ours"와 "theirs"가 아니라 브랜치 이름이나 커밋으로 부른다. rebase에서는 Git의 두 말이 반대가 되기 때문이다.
   - **계속:** 충돌 파일이 모두 해결됨일 때만 켠다. 파일에 충돌 표시(`<<<<<<<`)가 남아 있으면 파일을 보이고 다시 확인받는다. Git은 표시가 남아 있어도 그대로 커밋한다. rebase는 다음 커밋에서 다시 충돌할 수 있다.
   - **건너뛰기:** rebase, cherry-pick, revert에만 있다. 지금 커밋의 변경이 빠진다고 알리고 확인받는다.
   - **중단:** 해결한 내용이 사라진다고 알리고 확인받은 뒤 `--abort`로 시작 전으로 돌아간다.
-  - 진행 중에는 전환, 현재 브랜치 최신화, FR-10의 새 작업, stash 저장과 적용을 막는다. 체크아웃이 필요 없는 푸시, tag, 다른 브랜치 작업은 그대로 된다.
+  - 진행 중이거나 해결되지 않은 충돌이 있으면 전환, 현재 브랜치 최신화, FR-10의 새 작업, stash 저장과 적용을 막는다. 체크아웃이 필요 없는 푸시, tag, 다른 브랜치 작업은 그대로 된다.
 - Edge cases:
   - 커밋하지 않은 변경이 있는 채로 터미널에서 시작한 merge는 중단해도 그 변경이 온전히 돌아오지 않을 수 있다고 알린다.
   - `git am`, bisect는 이름만 보이고 터미널에서 끝내라고 안내한다.
@@ -381,7 +385,7 @@ FR-10이 충돌로 멈추면 상태를 보이고 끝낼 방법을 준다. 아직
   - `stash@{n}`의 번호는 다른 곳에서 저장하거나 지우면 바뀐다. 사용자가 본 커밋 해시와 번호가 여전히 맞는지 실행 직전에 확인하고, 다르면 멈추고 목록을 다시 읽는다.
   - 같은 레포의 worktree는 stash를 함께 쓴다는 점을 화면에 알린다.
 - Edge cases:
-  - 적용하다 충돌하면 FR-11처럼 충돌 파일과 해결됨 표시를 보인다. Git에 이 상태의 계속이나 중단이 없으므로 두 버튼은 없다. pop이어도 stash는 남는다고 알린다.
+  - 적용하다 충돌하면 FR-11처럼 충돌 파일과 해결됨 표시를 보인다. Git에 이 상태의 계속이나 중단이 없으므로 버튼도 없다. 충돌 파일을 모두 해결됨으로 표시하면 끝난다. pop이어도 stash는 남는다고 알린다.
   - 지금 있는 변경과 겹치면 Git이 거절한다. 아무것도 바꾸지 않고 파일을 보인다.
   - 저장할 변경이 없으면 할 일이 없다고 알린다.
 
