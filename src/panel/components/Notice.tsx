@@ -25,7 +25,21 @@ export function Notice({
   );
 }
 
-/** For a folder without Git, and when no workspace is focused. */
+/**
+ * When Orca names no workspace: none is focused, or it cannot look the focused one up yet, as while it connects to a
+ * paired server. Nothing is known about a repository then, so this must not say that there is none.
+ */
+export function NoWorkspace() {
+  return (
+    <Notice
+      icon="folder"
+      title="No workspace to show"
+      text="Open a workspace that holds a Git repository and its graph appears here. If one on another machine is open, wait until Orca is connected to it, then switch to it again."
+    />
+  );
+}
+
+/** For a folder without Git (`not_a_repo`). */
 export function NoRepository() {
   return (
     <Notice

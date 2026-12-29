@@ -4,7 +4,7 @@ import { useRepository } from "../state/repository";
 import { useViewSettings } from "../state/viewSettings";
 import { RepoBar } from "./Header";
 import Loading from "./Loading";
-import { Failure, NoRepository } from "./Notice";
+import { Failure, NoRepository, NoWorkspace } from "./Notice";
 import RepositoryView from "./RepositoryView";
 
 export default function App({ host }: { host: PanelHost }) {
@@ -14,7 +14,7 @@ export default function App({ host }: { host: PanelHost }) {
 
   switch (view.kind) {
     case "none":
-      return <NoRepository />;
+      return <NoWorkspace />;
     case "loading":
       return (
         <>

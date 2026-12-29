@@ -74,7 +74,7 @@ export default defineConfig({
         test: {
           name: "panel",
           environment: "jsdom",
-          include: ["src/panel/**/*.test.{ts,tsx}"],
+          include: ["src/panel/**/*.test.{ts,tsx}", "test/**/*.test.tsx"],
           setupFiles: ["test/panelSetup.ts"],
         },
       },
