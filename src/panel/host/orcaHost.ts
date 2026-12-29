@@ -13,7 +13,7 @@ export function createOrcaHost(): PanelHost {
     },
     onWorkspace(handler) {
       const subscription = window.orca.on("workspace.changed", ({ context }) => {
-        handler(context?.workspaceId ? { id: context.workspaceId, name: context.displayName } : null);
+        handler(context ? { id: context.workspaceId ?? null, name: context.displayName } : null);
       });
       return () => subscription.dispose();
     },

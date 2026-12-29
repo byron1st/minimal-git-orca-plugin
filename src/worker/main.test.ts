@@ -62,6 +62,21 @@ test("rejects invalid input without looking at a workspace", async () => {
   await expect(worker.request("remote.fetch", { workspaceId: "w0", remote: "" })).rejects.toMatchObject(invalid);
 });
 
+test("workspace.focused names the focused workspace, and fails when Orca does not tell which one that is", async () => {
+  const context = { displayName: "orders", branch: "main", terminals: [] };
+  let answer: object | null = { ...context, workspaceId: "w0" };
+  const worker = await mountWorker(main, { host: mockHost({ results: { "workspace.readContext": () => answer } }) });
+  expect(await worker.request("workspace.focused")).toEqual({ ok: true, value: { id: "w0", name: "orders" } });
+  expect(worker.logs).toEqual([]);
+
+  const error = { code: "git_failed", message: "Orca did not say which workspace is focused." };
+  for (answer of [null, context]) {
+    expect(await worker.request("workspace.focused")).toEqual({ ok: false, error });
+  }
+  const logged: unknown = expect.stringContaining("workspace.focused: git_failed");
+  expect(worker.logs).toEqual([logged, logged]);
+});
+
 test("repo.open describes the repository of a folder, a subfolder, a symlink and a worktree", async () => {
   const repo = initRepo(newPath("my\napp"));
   repo.commit("first");

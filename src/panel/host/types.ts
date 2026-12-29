@@ -2,8 +2,11 @@ import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from "or
 
 export type RequestName = keyof PluginRequests;
 
-/** The focused Orca workspace. `name` is Orca's name for it, not the repository's. */
-export type FocusedWorkspace = { id: string; name: string };
+/**
+ * The focused Orca workspace. `name` is Orca's name for it, not the repository's. `id` is null when Orca keeps it from
+ * the panel; the worker can find it out (`workspace.focused`).
+ */
+export type FocusedWorkspace = { id: string | null; name: string };
 
 /** The settings that `orca-plugin.json` declares. */
 export type ViewSettings = { showRemoteBranches: boolean; showTags: boolean };

@@ -279,6 +279,7 @@ function serve(initial: DevRepository, settings = designSettings()): Handlers {
   const repository: ServedRepository = { ...initial, fingerprint: "1", tips: "1" };
   const remoteTags = originTags();
   return {
+    "workspace.focused": async () => ok({ id: "dev", name: "orders-api" }),
     "repo.open": async () => ok(repository.repo),
     "repo.state": async () => {
       const { state, fingerprint, tips } = repository;
