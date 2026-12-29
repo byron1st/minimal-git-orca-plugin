@@ -34,12 +34,33 @@ export function remoteOfBranch({ branches, remotes }: RepoState, branch: string 
   return preferred ?? remotes[0] ?? null;
 }
 
-/** Compares the tag objects, so an annotated tag differs from a lightweight one on the same commit. */
-function tagStatus({ name, objectId }: Tag, remote: Map<string, string>, truncated: boolean): TagStatus {
-  const remoteId = remote.get(name);
-  if (remoteId === undefined) return truncated ? "unknown" : "local";
-  return remoteId === objectId ? "same" : "differs";
+/**
+ * How each tag compares with `remoteTags`, those of the default remote; nothing when there is no remote. Compares the
+ * tag objects, so an annotated tag differs from a lightweight one on the same commit.
+ */
+export function tagStatuses(
+  { remotes }: RepoState,
+  remoteTags: RemoteTags | undefined,
+): (tag: Pick<Tag, "name" | "objectId">) => TagStatus | undefined {
+  if (remotes.length === 0) return () => undefined;
+  if (!remoteTags) return () => "unknown";
+  const remoteIds = new Map(remoteTags.tags.map(({ name, objectId }) => [name, objectId]));
+  return ({ name, objectId }) => {
+    const remoteId = remoteIds.get(name);
+    if (remoteId === undefined) return remoteTags.truncated ? "unknown" : "local";
+    return remoteId === objectId ? "same" : "differs";
+  };
 }
+
+const ON_REMOTE: Record<TagStatus, (remote: string) => string> = {
+  same: (remote) => `Same on ${remote}`,
+  local: (remote) => `Not on ${remote}`,
+  differs: (remote) => `Differs from ${remote}`,
+  unknown: (remote) => `Refresh to compare with ${remote}`,
+};
+
+/** The status of a tag in words. */
+export const describeTagStatus = (status: TagStatus, remote: string) => ON_REMOTE[status](remote);
 
 /**
  * The labels of every commit that has some, in the order they are drawn. `remoteTags` are those of the default remote,
@@ -80,14 +101,10 @@ export function labelsByCommit(
     }
   }
   if (settings.showTags) {
-    const remoteIds = new Map(remoteTags?.tags.map(({ name, objectId }) => [name, objectId]));
+    const statusOf = tagStatuses(state, remoteTags);
     for (const tag of state.tags) {
-      const label: Label = { kind: "tag", name: tag.name };
-      if (state.remotes.length > 0) {
-        label.status = remoteTags ? tagStatus(tag, remoteIds, remoteTags.truncated) : "unknown";
-        label.note = TAG_NOTES[label.status];
-      }
-      add(tag.commit, label);
+      const status = statusOf(tag);
+      add(tag.commit, { kind: "tag", name: tag.name, status, note: status && TAG_NOTES[status] });
     }
   }
   return labels;

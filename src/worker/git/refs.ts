@@ -5,7 +5,7 @@ import { readGit, type Repo } from "./repo";
 export type Refs = {
   branches: LocalBranch[];
   /** `path` is the ref name after `refs/remotes/`; `splitRemotePath` finds the remote in it. */
-  remoteBranches: { path: string; commit: string }[];
+  remoteBranches: { path: string; commit: string; at: number | null }[];
   tags: Tag[];
 };
 
@@ -18,6 +18,7 @@ const FIELDS = [
   "%(upstream)",
   "%(upstream:remotename)",
   "%(upstream:remoteref)",
+  "%(creatordate:unix)",
 ];
 
 /**
@@ -44,16 +45,19 @@ export async function readRefs(repo: Repo, { track }: { track: boolean }, signal
   const nestedTags: Tag[] = [];
   // A ref name cannot contain a newline.
   for (const line of output.split("\n").filter(Boolean)) {
-    const [ref, objectId, type, peeledId, peeledType, upstream, remote, remoteRef, counts = ""] = line.split("\0");
+    const [ref, objectId, type, peeledId, peeledType, upstream, remote, remoteRef, date, counts = ""] =
+      line.split("\0");
+    // Empty for a tag of a tree or a blob, and `Number("")` is 0.
+    const at = date === "" ? null : Number(date);
     if (ref.startsWith("refs/heads/")) {
-      const branch: LocalBranch = { name: ref.slice("refs/heads/".length), commit: objectId };
+      const branch: LocalBranch = { name: ref.slice("refs/heads/".length), commit: objectId, at };
       if (upstream) branch.upstream = parseUpstream(upstream, remote, remoteRef, counts);
       refs.branches.push(branch);
     } else if (ref.startsWith("refs/remotes/")) {
-      refs.remoteBranches.push({ path: ref.slice("refs/remotes/".length), commit: objectId });
+      refs.remoteBranches.push({ path: ref.slice("refs/remotes/".length), commit: objectId, at });
     } else {
       const commit = type === "commit" ? objectId : peeledType === "commit" ? peeledId : null;
-      const tag: Tag = { name: ref.slice("refs/tags/".length), objectId, commit };
+      const tag: Tag = { name: ref.slice("refs/tags/".length), objectId, commit, at };
       if (peeledType === "tag") nestedTags.push(tag);
       refs.tags.push(tag);
     }

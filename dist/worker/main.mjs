@@ -1504,7 +1504,8 @@ var FIELDS = [
 	"%(*objecttype)",
 	"%(upstream)",
 	"%(upstream:remotename)",
-	"%(upstream:remoteref)"
+	"%(upstream:remoteref)",
+	"%(creatordate:unix)"
 ];
 /**
 * Reads all branches and tags, newest first. Counting ahead and behind walks the history of every branch, so it
@@ -1527,24 +1528,28 @@ async function readRefs(repo, { track }, signal) {
 	};
 	const nestedTags = [];
 	for (const line of output.split("\n").filter(Boolean)) {
-		const [ref, objectId, type, peeledId, peeledType, upstream, remote, remoteRef, counts = ""] = line.split("\0");
+		const [ref, objectId, type, peeledId, peeledType, upstream, remote, remoteRef, date, counts = ""] = line.split("\0");
+		const at = date === "" ? null : Number(date);
 		if (ref.startsWith("refs/heads/")) {
 			const branch = {
 				name: ref.slice(11),
-				commit: objectId
+				commit: objectId,
+				at
 			};
 			if (upstream) branch.upstream = parseUpstream(upstream, remote, remoteRef, counts);
 			refs.branches.push(branch);
 		} else if (ref.startsWith("refs/remotes/")) refs.remoteBranches.push({
 			path: ref.slice(13),
-			commit: objectId
+			commit: objectId,
+			at
 		});
 		else {
 			const commit = type === "commit" ? objectId : peeledType === "commit" ? peeledId : null;
 			const tag = {
 				name: ref.slice(10),
 				objectId,
-				commit
+				commit,
+				at
 			};
 			if (peeledType === "tag") nestedTags.push(tag);
 			refs.tags.push(tag);
@@ -2040,9 +2045,10 @@ async function readStatus(repo, signal) {
 async function readState(repo, signal) {
 	const snapshot = await readSnapshot(repo, { track: true }, signal);
 	const { refs, worktrees, status, remotes } = snapshot;
-	const remoteBranches = refs.remoteBranches.map(({ path, commit }) => ({
+	const remoteBranches = refs.remoteBranches.map(({ path, commit, at }) => ({
 		...splitRemotePath(path, remotes),
-		commit
+		commit,
+		at
 	})).filter(isBranch);
 	let budget = RESPONSE_BUDGET - jsonBytes([
 		worktrees,

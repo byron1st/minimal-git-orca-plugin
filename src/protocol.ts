@@ -77,11 +77,16 @@ export type Upstream = {
   behind: number;
 };
 
-export type LocalBranch = { name: string; commit: string; upstream?: Upstream };
+/**
+ * When a ref was made, in Unix seconds: the date of its commit, or for an annotated tag that of the tag. The lists of refs
+ * are sorted by it. null when it names something without a date.
+ */
+type Dated = { at: number | null };
+export type LocalBranch = { name: string; commit: string; upstream?: Upstream } & Dated;
 /** `<remote>/HEAD` is left out. A remote name can contain `/`. */
 export type RemoteBranch = { remote: string; branch: string; commit: string };
 /** `objectId` is the tag object itself for an annotated tag. `commit` is null when the tag names a tree or a blob. */
-export type Tag = { name: string; objectId: string; commit: string | null };
+export type Tag = { name: string; objectId: string; commit: string | null } & Dated;
 
 export type Worktree = {
   path: string;
@@ -99,7 +104,7 @@ export type RepoState = {
   /** The three ref lists are newest first. A `…Truncated` flag says that older ones did not fit in the response. */
   branches: LocalBranch[];
   branchesTruncated: boolean;
-  remoteBranches: RemoteBranch[];
+  remoteBranches: (RemoteBranch & Dated)[];
   remoteBranchesTruncated: boolean;
   tags: Tag[];
   tagsTruncated: boolean;

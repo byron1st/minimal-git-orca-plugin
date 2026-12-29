@@ -18,6 +18,8 @@ const TAG_TITLES: Record<TagStatus, string> = {
   unknown: "Tag, remote not read yet",
 };
 
+export const iconOf = (kind: LabelKind): IconName => LOOKS[kind].icon;
+
 /** What the shape of a label says, in words. */
 export function kindOf({ kind, status }: Label): string {
   return status ? TAG_TITLES[status] : LOOKS[kind].title;
@@ -30,7 +32,7 @@ export default function RefLabel({ label, onClick, onContextMenu }: Props) {
   const title = kindOf(label);
   return (
     <span className={`label label-${kind}`} title={`${title}: ${name}`} onClick={onClick} onContextMenu={onContextMenu}>
-      <Icon name={LOOKS[kind].icon} size={11} />
+      <Icon name={iconOf(kind)} size={11} />
       <span className="visually-hidden">{title}: </span>
       <span className="ellipsis">{name}</span>
       {note && <span className={status === "differs" ? "label-note label-note-warning" : "label-note"}>{note}</span>}

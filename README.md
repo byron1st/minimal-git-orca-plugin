@@ -10,11 +10,12 @@ It follows the focused Orca workspace, on this machine, on an SSH host or on a p
 
 - **Graph:** commits with their branches, tags and worktrees, commit details, search, and a refresh that fetches every remote and compares its tags.
 - **Branches and tags:** create, rename and delete branches, create and delete tags, and push a branch or a tag without checking it out. A force push comes only after a list of what it would remove.
+- **Lists:** a tab for the branches and one for the tags, newest first, with a filter and what is not on the remote yet. A click on one shows its commit in the graph.
 - **Checkout:** switch to a branch, a tag or a commit, and update a branch from its upstream when that needs no merge. Nothing else changes your files.
 - **Worktrees:** a click on the label of another worktree shows its folder and a button that opens its Orca workspace.
 - **Repository settings:** user, signing, remotes, and the upstream of each branch, with where each value comes from. It writes only the config file of the repository, never your global Git settings. Sign-in details in a remote URL stay hidden. A button opens `.git/config` in Orca.
 
-Committing, merging, rebasing, stashing, diffs and pull requests are out of scope. The full requirements are in [docs/SPEC.md](docs/SPEC.md) (in Korean).
+Merging, rebasing, cherry-picking, reverting and stashing are planned. Writing commits, diffs and pull requests are out of scope. The full requirements are in [docs/SPEC.md](docs/SPEC.md) (in Korean).
 
 ## Repositories on other hosts
 

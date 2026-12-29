@@ -207,8 +207,7 @@ button {
   flex: none;
   align-items: center;
   gap: 6px;
-  padding: 8px 12px 10px;
-  border-bottom: 1px solid var(--orca-border);
+  padding: 8px 12px;
 }
 
 .branch-text {
@@ -223,7 +222,8 @@ button {
 
 /* Icons are enough in a narrow sidebar, where the name of the branch needs the room. */
 @media (max-width: 360px) {
-  .branch-bar .button {
+  .branch-bar .button,
+  .ref .button {
     width: 28px;
     padding: 0;
     border: 0;
@@ -231,21 +231,25 @@ button {
     background: transparent;
   }
 
-  .branch-bar .button:not([aria-disabled="true"]):hover {
+  .branch-bar .button:not([aria-disabled="true"]):hover,
+  .ref .button:hover {
     background: var(--orca-muted);
   }
 
-  .branch-bar .button:focus-visible {
+  .branch-bar .button:focus-visible,
+  .ref .button:focus-visible {
     box-shadow: 0 0 0 2px var(--orca-ring);
   }
 
-  .branch-bar .button .icon {
+  .branch-bar .button .icon,
+  .ref .button .icon {
     width: 16px;
     height: 16px;
   }
 
   /* Still the name of the button. */
-  .branch-bar .button span {
+  .branch-bar .button span,
+  .ref .button span {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -267,6 +271,37 @@ button {
   font-size: 12px;
   line-height: 16px;
   color: var(--orca-muted-foreground);
+}
+
+.tabs {
+  display: flex;
+  gap: 2px;
+  margin: 0 12px 8px;
+  padding: 2px;
+  border-radius: var(--orca-radius);
+  background: var(--orca-muted);
+}
+
+.tabs button {
+  flex: 1;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mg-control-radius);
+  font-weight: 600;
+  color: var(--orca-muted-foreground);
+  background: transparent;
+}
+
+.tabs [aria-current] {
+  color: var(--orca-foreground);
+  background: var(--orca-background);
+}
+
+.tabs [aria-current]:not(:focus-visible) {
+  box-shadow:
+    0 0 0 1px var(--orca-border),
+    var(--mg-shadow-low);
 }
 
 .stale {
@@ -789,6 +824,190 @@ mark {
   accent-color: var(--orca-primary);
 }
 
+/* The graph, and a list that covers it */
+
+.views {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.view {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Lists of branches and tags */
+
+.filter-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 12px;
+}
+
+.filter-bar:has(> .icon-button) {
+  padding-right: 8px;
+}
+
+.filter-bar-empty {
+  justify-content: flex-end;
+}
+
+.filter-bar > .icon-button {
+  width: 32px;
+  height: 32px;
+}
+
+.filter-bar .search-field {
+  padding-right: 6px;
+}
+
+.filter-bar .search-field:not(:focus-within) {
+  border-color: var(--orca-input);
+}
+
+.filter-bar .search-field input {
+  padding: 0 2px;
+}
+
+.filter-bar .search-field .icon {
+  color: var(--orca-muted-foreground);
+}
+
+.filter-bar .search-field .icon-button {
+  width: 20px;
+  height: 20px;
+}
+
+.refs {
+  /* Hidden texts are placed in it and not in the whole panel. */
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.refs:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--orca-ring);
+}
+
+/* The heights of the header, the gap and the rows are also in RefList.tsx. */
+.refs-section {
+  padding-bottom: 8px;
+}
+
+.refs-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: left;
+  background: transparent;
+}
+
+.refs-header .icon,
+.refs-count {
+  color: var(--orca-muted-foreground);
+}
+
+.refs-count {
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.refs-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.refs-none,
+.refs-missing {
+  margin: 0;
+  padding: 12px;
+  color: var(--orca-muted-foreground);
+}
+
+.refs-missing {
+  padding: 6px 12px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.ref {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 44px;
+  padding-right: 8px;
+}
+
+.ref:hover {
+  background: var(--orca-muted);
+}
+
+.ref-marked {
+  background: var(--orca-accent);
+}
+
+.ref-content {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 0 0 12px;
+  border: 0;
+  text-align: left;
+  background: transparent;
+}
+
+.ref-content:focus-visible,
+.refs-header:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--orca-ring);
+}
+
+.ref:not(.ref-current) .ref-content > .icon,
+.ref-missingWorktree .ref-name {
+  color: var(--orca-muted-foreground);
+}
+
+.ref-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.ref-name,
+.ref-note {
+  display: block;
+}
+
+.ref-current .ref-name {
+  font-weight: 500;
+}
+
+.ref-note {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+}
+
+.ref-differs {
+  color: var(--mg-warning-ink);
+}
+
 /* Graph */
 
 .graph {
@@ -989,7 +1208,8 @@ button.row-content:hover {
 
 .detail {
   display: flex;
-  flex: 0 0 min(448px, 60%);
+  /* A part of the whole panel, not of what is below the tabs. */
+  flex: 0 0 min(448px, 60vh);
   flex-direction: column;
   min-height: 0;
   border-top: 1px solid var(--orca-border);

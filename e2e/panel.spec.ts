@@ -241,6 +241,8 @@ async function confirm(page: Page, name: string) {
 }
 
 test("a double click does not confirm what the dialog says only after the first click", async ({ page }) => {
+  // The tag is in view: scrolling to it would close its menu.
+  await page.setViewportSize({ width: 380, height: 840 });
   await page.goto("/");
   const label = page.getByTitle(/^Tag.*: v2\.3\.0$/);
   await label.click({ button: "right" });
@@ -582,4 +584,172 @@ test("the settings fit in a narrow sidebar, also with long names", async ({ page
   await expect(page.getByLabel("Upstream of local")).toHaveText(/develop \(local\)$/);
   const body = page.locator(".settings-body");
   expect(await body.evaluate(({ scrollWidth, clientWidth }) => scrollWidth - clientWidth)).toBe(0);
+});
+
+const tab = (page: Page, name: string) =>
+  page.getByRole("navigation", { name: "Views" }).getByRole("button", { name, exact: true });
+
+test("the graph keeps its place and its details behind the lists, out of reach", async ({ page }) => {
+  await page.goto("/?scenario=large");
+  const graph = page.locator(".graph");
+  await expect(rows(page).first()).toBeVisible();
+  await graph.evaluate((element) => element.scrollTo(0, 3000));
+  await rows(page).filter({ hasText: "Older change 60" }).getByRole("button").click();
+  await expect(page.getByRole("region", { name: "Commit details" })).toBeVisible();
+  const before = await graph.evaluate(({ scrollTop }) => scrollTop);
+  expect(before).toBeGreaterThan(1000);
+
+  await tab(page, "Branches").click();
+  await expect(page.getByRole("main", { name: "Commit graph" })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Commit details" })).toHaveCount(0);
+  await tab(page, "Tags").focus();
+  await page.keyboard.press("Tab");
+  await expect(page.getByLabel("Filter branches")).toBeFocused();
+  await tab(page, "Tags").click();
+  await tab(page, "Graph").click();
+  expect(await graph.evaluate(({ scrollTop }) => scrollTop)).toBe(before);
+  await expect(page.getByRole("region", { name: "Commit details" })).toBeVisible();
+});
+
+test("a tag leads to its commit in the graph from its row and from its menu", async ({ page }) => {
+  await page.goto("/?scenario=refs");
+  const graph = page.getByRole("main", { name: "Commit graph" });
+  await tab(page, "Tags").click();
+  await page.getByRole("button", { name: "Show v2.2.0 in the graph" }).click();
+  await expect(rows(page).filter({ hasText: "Release 2.2.0" })).toBeInViewport({ ratio: 1 });
+  await expect(graph).toBeFocused();
+
+  await tab(page, "Branches").click();
+  await page.getByRole("button", { name: "More actions for develop", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Show in graph" }).click();
+  await expect(rows(page).filter({ hasText: "into develop" })).toBeInViewport({ ratio: 1 });
+  await expect(graph).toBeFocused();
+});
+
+test("hundreds of branches scroll and filter with few rows in the page", async ({ page }) => {
+  await page.setViewportSize({ width: 280, height: 760 });
+  await page.goto("/?scenario=settings-long");
+  await tab(page, "Branches").click();
+  const list = page.getByRole("main", { name: "Branches" });
+  const items = list.getByRole("listitem");
+  await expect(list.getByRole("button", { name: "Local 308" })).toBeVisible();
+  expect(await items.count()).toBeLessThan(50);
+  await list.evaluate((element) => element.scrollTo(0, element.scrollHeight));
+  await expect(page.getByRole("button", { name: "Show origin/main in the graph" })).toBeInViewport();
+  expect(await items.count()).toBeLessThan(50);
+  expect(await list.evaluate(({ scrollWidth, clientWidth }) => scrollWidth - clientWidth)).toBe(0);
+  // The heights that the script counts with are those of the styles.
+  const bottom = await list.evaluate(({ scrollHeight }) => scrollHeight);
+  expect(bottom).toBe(28 + 308 * 44 + 8 + 28 + 3 * 44 + 8);
+
+  await page.getByLabel("Filter branches").fill("-299");
+  await expect(items).toHaveCount(1);
+  await expect(items).toBeInViewport();
+});
+
+test("a branch is pushed from its row, which is an icon in a narrow sidebar", async ({ page }) => {
+  await page.setViewportSize({ width: 280, height: 760 });
+  await page.goto("/?scenario=refs");
+  await tab(page, "Branches").click();
+  const push = page.getByRole("button", { name: "Push fix/order-total" });
+  expect(await push.boundingBox()).toMatchObject({ width: 28, height: 28 });
+  await push.click();
+  await expect(page.getByText(/^Pushed fix\/order-total to origin/)).toBeVisible();
+  await expect(push).toHaveCount(0);
+});
+
+test("the filter of a list is typed in Korean, and Escape clears it only after the composition", async ({ page }) => {
+  await page.goto("/?scenario=refs");
+  await tab(page, "Tags").click();
+  const filter = page.getByLabel("Filter tags");
+  await filter.focus();
+  const keyboard = await page.context().newCDPSession(page);
+  await keyboard.send("Input.imeSetComposition", { text: "수", selectionStart: 1, selectionEnd: 1 });
+  await expect(filter).toHaveValue("수");
+  await page.keyboard.press("Escape");
+  await expect(filter).toHaveValue("수");
+  await page.keyboard.insertText("수정");
+  await expect(filter).toHaveValue("수정");
+  await expect(page.getByText("No tags match this filter.")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(filter).toHaveValue("");
+  await expect(filter).toBeFocused();
+});
+
+test("a scrolled list starts at its top when it is filtered, and stays filled when a section closes", async ({
+  page,
+}) => {
+  await page.goto("/?scenario=settings-long");
+  await tab(page, "Branches").click();
+  const list = page.getByRole("main", { name: "Branches" });
+  const top = () => list.evaluate(({ scrollTop }) => scrollTop);
+  await list.evaluate((element) => element.scrollTo(0, 6000));
+  await expect.poll(top).toBe(6000);
+  // Still more rows than fit, so the browser alone would not scroll.
+  await page.getByLabel("Filter branches").fill("name");
+  await expect.poll(top).toBe(0);
+  await expect(list.getByRole("listitem").first()).toBeInViewport();
+
+  await page.getByLabel("Filter branches").press("Escape");
+  await list.evaluate((element) => element.scrollTo(0, element.scrollHeight));
+  await page.getByRole("button", { name: "origin 3" }).click();
+  await expect(list.getByRole("listitem").last()).toHaveAttribute("aria-posinset", "308");
+  await expect(list.getByRole("listitem").last()).toBeInViewport({ ratio: 1 });
+});
+
+test("a menu or dialog of a list gives the focus back to what opened it", async ({ page }) => {
+  await page.goto("/?scenario=refs");
+  await tab(page, "Branches").click();
+  const more = page.getByRole("button", { name: "More actions for main", exact: true });
+  await more.click();
+  await page.keyboard.press("Escape");
+  await expect(more).toBeFocused();
+  await more.click();
+  await page.getByRole("menuitem", { name: "Rename…" }).click();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(more).toBeFocused();
+
+  const show = page.getByRole("button", { name: "Show main in the graph" });
+  await show.focus();
+  await page.keyboard.press("Shift+F10");
+  await expect(page.getByRole("menuitem", { name: "Show in graph" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(show).toBeFocused();
+  await page.keyboard.press("Shift+F10");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("main", { name: "Commit graph" })).toBeFocused();
+});
+
+test("the list takes the focus when an action removes what had it", async ({ page }) => {
+  await page.goto("/?scenario=refs");
+  await tab(page, "Branches").click();
+  const list = page.getByRole("main", { name: "Branches" });
+  await page.getByRole("button", { name: "Push fix/order-total" }).press("Enter");
+  await expect(page.getByRole("button", { name: "Push fix/order-total" })).toHaveCount(0);
+  await expect(list).toBeFocused();
+
+  await page.getByRole("button", { name: "More actions for main", exact: true }).press("Enter");
+  await page.getByRole("menuitem", { name: "Rename…" }).press("Enter");
+  await page.getByRole("dialog").getByRole("textbox").fill("trunk");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("button", { name: "Show trunk in the graph" })).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(list).toBeFocused();
+});
+
+test("another worktree that is opened from a list shows its list, still filtered", async ({ page }) => {
+  await page.goto("/?scenario=refs");
+  await tab(page, "Branches").click();
+  await page.getByLabel("Filter branches").fill("order");
+  await page.getByRole("button", { name: "More actions for fix/order-total" }).click();
+  await page.getByRole("menuitem", { name: "Switch to this branch" }).click();
+  await confirm(page, "Open workspace");
+  await expect(page.locator(".branch-text")).toContainText("fix/order-total");
+  await expect(tab(page, "Branches")).toHaveAttribute("aria-current", "page");
+  await expect(page.getByLabel("Filter branches")).toHaveValue("order");
+  // It is the current branch now.
+  await expect(page.getByRole("main", { name: "Branches" }).getByRole("listitem")).toHaveText(
+    /^fix\/order-totalNot on/,
+  );
 });
