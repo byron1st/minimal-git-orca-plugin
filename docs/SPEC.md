@@ -471,7 +471,7 @@ FR-10이 충돌로 멈추면 상태를 보이고 끝낼 방법을 준다. 아직
 
 아래는 클라우드에서 개발해 아직 실제 Orca로 확인하지 못했다. 코드에는 안 될 때의 대체 동작이 들어 있다.
 
-- **원격 레포의 충돌 파일 열기(FR-11):** `editor.open`이 SSH 호스트와 페어링된 서버의 파일을 여는지 확인한다. 안 되면 경로만 보인다.
+- **원격 레포의 충돌 파일 열기(FR-11):** 아직 구현 전이다. `editor.open`이 SSH 호스트와 페어링된 서버의 파일을 여는지 확인한다. 안 되면 경로만 보인다.
 - **원격 레포의 `.git/config` 열기:** `editor.open`이 SSH 호스트와 페어링된 서버의 `.git/config`를 여는지, 상대 경로를 받는지 확인한다. 안 되면 경로만 보인다.
 - **페어링된 서버의 작업 공간:** `workspace.readContext`가 주는 `workspaceId`가 `orca worktree list --environment`의 id와 맞는지, `workspace.open`으로 이동할 수 있는지 확인한다. `orca` CLI의 JSON 모양도 예상과 같은지 본다. 다르면 `host_unsupported`로 안내한다.
 - **해시 복사:** 사이드바 패널에서 `navigator.clipboard`를 쓸 수 있는지 확인한다. DiagramPad의 custom editor frame에서는 거부된다. 안 되면 커밋을 열어 해시를 선택하라고 안내한다.
