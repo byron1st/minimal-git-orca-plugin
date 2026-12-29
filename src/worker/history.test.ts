@@ -612,7 +612,7 @@ test("rebase review reports flatten and nothing-to-do, revert of a merge needs a
   const merge = repo.git("rev-parse", "HEAD");
   expect(valueOf(await review(worker, { action: "rebase", commit: topic, head: merge }))).toMatchObject({
     kind: "ready",
-    flattensMerges: true,
+    flattensMerges: 1,
   });
   expect(valueOf(await review(worker, { action: "revert", commit: merge, head: merge }))).toMatchObject({
     kind: "needsParent",
@@ -727,6 +727,7 @@ test("stash.list reports the message and branch the stash was saved with", async
   // The message and the branch are in the list of stashes, not in the commit of a stash.
   expect(entry.message).toContain("all");
   expect(entry.branch).toBe("main");
+  expect(entry.base).toEqual({ hash: repo.git("rev-parse", "HEAD"), subject: repo.git("log", "-1", "--format=%s") });
 
   repo.git("checkout", "--quiet", "--detach");
   repo.write("file", "detached\n");
@@ -2201,7 +2202,10 @@ test("a rebase is read whatever the user configured, in a merge of it, and befor
   repo.git("config", "submodule.recurse", "true");
   const worker = await mount(repo);
   valueOf(await run(worker, "rebase", { commit: topic, head }));
-  const [summary, current] = [{ kind: "rebase", onto: topic, step: 1, total: 1, conflicts: 1 }, { hash: head }];
+  const [summary, current] = [
+    { kind: "rebase", onto: topic, branch: "main", step: 1, total: 1, conflicts: 1 },
+    { hash: head },
+  ];
   expect(await readNow(worker)).toMatchObject({ summary, current, ours: { name: "topic" } });
   valueOf(await step(worker, "abort"));
 
@@ -2315,7 +2319,7 @@ test("a rebase review counts what moves and what of it is on the remote", async 
   expect(ready).toMatchObject({
     kind: "ready",
     commitCount: 3,
-    flattensMerges: true,
+    flattensMerges: 1,
     onRemote: { name: "origin/main", count: 1 },
   });
   const commits = ready.kind === "ready" ? ready.commits : [];
@@ -2412,7 +2416,7 @@ test("stash.list takes a few commands for many stashes and stops at the response
   const spy = vi.spyOn(localRunner, "run");
   onTestFinished(() => spy.mockRestore());
   const list = valueOf(await worker.request("stash.list", here));
-  expect(spy.mock.calls.filter(([argv]) => ["stash", "log", "ls-tree"].includes(argv[0] ?? ""))).toHaveLength(2);
+  expect(spy.mock.calls.filter(([argv]) => ["stash", "log", "ls-tree"].includes(argv[0] ?? ""))).toHaveLength(3);
   expect(list.truncated).toBe(true);
   expect(list.entries.length).toBeGreaterThan(0);
   expect(list.entries.length).toBeLessThan(13);
@@ -3149,10 +3153,10 @@ test.each(["apply", "branch"])("a stash %s does not run when HEAD or the branch 
       : worker.request("stash.branch", { ...seen, name: "from" });
 
   repo.git("switch", "--quiet", "-c", "other");
-  expect(valueOf(await request())).toEqual({ kind: "moved" });
+  expect(valueOf(await request())).toEqual({ kind: "moved", head: true });
   repo.git("switch", "--quiet", "main");
   repo.commit("moved");
-  expect(valueOf(await request())).toEqual({ kind: "moved" });
+  expect(valueOf(await request())).toEqual({ kind: "moved", head: true });
   expect(contentOf(repo, "file")).toBe("one\n");
   expect(stashes(repo)).toEqual([hash]);
 });
@@ -3228,7 +3232,7 @@ test("continue commits no comments of Git when Git picks the comment character",
   const worker = await mount(repo);
   expect(valueOf(await run(worker, "pick", { commit: topic, head }))).toEqual({ kind: "stopped" });
   valueOf(await resolve(worker, "file", "theirs"));
-  expect(valueOf(await step(worker, "continue"))).toEqual({ kind: "done" });
+  expect(valueOf(await step(worker, "continue"))).toMatchObject({ kind: "done" });
   expect(messageOf(repo)).toContain(TICKET);
   expect(messageOf(repo)).not.toMatch(/>8|Do not modify|Changes to be committed/);
 });
@@ -3297,4 +3301,173 @@ test("a stash can be applied before the first commit of a branch", async () => {
   const place = { head: "", branch: "fresh" };
   const answer = await worker.request("stash.apply", { ...here, index: 0, hash, ...place, drop: false });
   expect(answer.ok && answer.value.kind).not.toBe("moved");
+});
+
+test("a binary file in a conflict is marked as one, whatever side is on disk", async () => {
+  const repo = repoWith({ "a[1].bin": "\0base", text: "base\n" });
+  repo.git("switch", "--quiet", "-c", "topic");
+  repo.write("a[1].bin", "\0topic");
+  repo.write("text", "topic\n");
+  repo.git("commit", "--quiet", "-am", "topic");
+  const topic = repo.git("rev-parse", "HEAD");
+  repo.git("switch", "--quiet", "main");
+  repo.write("a[1].bin", "\0main");
+  repo.write("text", "main\n");
+  repo.git("commit", "--quiet", "-am", "main");
+  const worker = await mount(repo);
+  valueOf(await run(worker, "merge", { commit: topic, head: repo.git("rev-parse", "HEAD") }));
+  const files = [
+    { path: "a[1].bin", kind: "bothModified", binary: true },
+    { path: "text", kind: "bothModified" },
+  ];
+  expect((await readNow(worker)).files).toEqual(files);
+  repo.write("a[1].bin", "\0topic");
+  expect((await readNow(worker)).files).toEqual(files);
+});
+
+test("a rebase of a detached HEAD names no branch", async () => {
+  const { repo, topic } = conflicting();
+  repo.git("checkout", "--quiet", "--detach");
+  expect(() => repo.git("rebase", topic)).toThrow();
+  const worker = await mount(repo);
+  expect((await readNow(worker)).summary).toMatchObject({ kind: "rebase", branch: null });
+});
+
+test("the files that were resolved are read from Git, and only those of this commit of a rebase", async () => {
+  const repo = repoWith({ one: "1\n", two: "2\n" });
+  repo.git("switch", "--quiet", "-c", "topic");
+  for (const name of ["one", "two"]) {
+    repo.write(name, "topic\n");
+    repo.git("commit", "--quiet", "-am", name);
+  }
+  repo.git("switch", "--quiet", "main");
+  for (const name of ["one", "two"]) repo.write(name, "main\n");
+  repo.git("commit", "--quiet", "-am", "main");
+  const onto = repo.git("rev-parse", "HEAD");
+  repo.git("switch", "--quiet", "topic");
+  expect(() => repo.git("rebase", onto)).toThrow();
+  const worker = await mount(repo);
+  expect((await readNow(worker)).resolved).toEqual([]);
+  // In a terminal.
+  repo.write("one", "both\n");
+  repo.git("add", "one");
+  expect(await readNow(worker)).toMatchObject({ files: [], resolved: ["one"] });
+  expect(valueOf(await step(worker, "continue"))).toEqual({ kind: "stopped" });
+  expect(await readNow(worker)).toMatchObject({ files: [{ path: "two" }], resolved: [] });
+  valueOf(await resolve(worker, "two", "theirs"));
+  expect((await readNow(worker)).resolved).toEqual(["two"]);
+});
+
+test("a text that only a diff takes for a binary file is not marked as one", async () => {
+  const files = { "a[1].lock": "base\n", "b.lock": "\0base", "c.lock": "base\n", "d.lock": "base\n" };
+  const repo = repoWith({ ...files, ".gitattributes": "*.lock -diff\nc.lock binary\nd.lock merge=binary\n" });
+  const change = (side: string) => {
+    for (const [name, content] of Object.entries(files)) repo.write(name, content.replace("base", side));
+    repo.git("commit", "--quiet", "-am", side);
+  };
+  repo.git("switch", "--quiet", "-c", "topic");
+  change("topic");
+  const topic = repo.git("rev-parse", "HEAD");
+  repo.git("switch", "--quiet", "main");
+  change("main");
+  const worker = await mount(repo);
+  valueOf(await run(worker, "merge", { commit: topic, head: repo.git("rev-parse", "HEAD") }));
+  expect(contentOf(repo, "a[1].lock")).toContain("<<<<<<<");
+  expect((await readNow(worker)).files).toEqual([
+    { path: "a[1].lock", kind: "bothModified" },
+    { path: "b.lock", kind: "bothModified", binary: true },
+    { path: "c.lock", kind: "bothModified", binary: true },
+    { path: "d.lock", kind: "bothModified", binary: true },
+  ]);
+});
+
+test.each(["merge", "pick", "revert"] as const)(
+  "continue of a %s leaves the list of conflicts out when Git picks the comment character",
+  async (action) => {
+    const { repo, topic, head } = conflicting();
+    repo.git("config", "core.commentChar", "auto");
+    const worker = await mount(repo);
+    // A revert of the first change on `main`, which a second one is on top of.
+    if (action === "revert") {
+      repo.write("file", "later\n");
+      repo.git("commit", "--quiet", "-am", "later");
+    }
+    const target =
+      action === "revert" ? { commit: head, head: repo.git("rev-parse", "HEAD") } : { commit: topic, head };
+    expect(valueOf(await run(worker, action, target))).toEqual({ kind: "stopped" });
+    repo.write("file", "both\n");
+    repo.git("add", "file");
+    expect(valueOf(await step(worker, "continue"))).toEqual({ kind: "done" });
+    expect(repo.git("show", "HEAD:file")).toBe("both");
+    expect(messageOf(repo)).not.toContain("Conflicts");
+  },
+);
+
+test("continue tells of the list of conflicts when it cannot go without lines of the user", async () => {
+  const { repo, topic, head } = conflictingWithHashes();
+  repo.git("config", "core.commentChar", "auto");
+  const worker = await mount(repo);
+  expect(valueOf(await run(worker, "pick", { commit: topic, head }))).toEqual({ kind: "stopped" });
+  valueOf(await resolve(worker, "file", "theirs"));
+  const value = valueOf(await step(worker, "continue"));
+  const message = messageOf(repo);
+  expect(message).toContain(TICKET);
+  // Later versions of Git take the list out themselves.
+  const warning = { message: expect.stringContaining("list of the conflicts") as unknown };
+  expect(value).toEqual(
+    message.includes("# Conflicts:")
+      ? { kind: "done", warning: expect.objectContaining(warning) as unknown }
+      : { kind: "done" },
+  );
+});
+
+test("a revert has the title of the commit whatever the user configured", async () => {
+  const repo = repoWith();
+  repo.write("file", "two\n");
+  repo.git("commit", "--quiet", "-am", "second");
+  const head = repo.git("rev-parse", "HEAD");
+  repo.git("config", "revert.reference", "true");
+  const worker = await mount(repo);
+  expect(valueOf(await run(worker, "revert", { commit: head, head }))).toMatchObject({ kind: "done" });
+  expect(repo.git("log", "-1", "--format=%s")).toBe('Revert "second"');
+});
+
+test("a review of a merge of three branches counts the parents that cannot be chosen", async () => {
+  const repo = repoWith();
+  for (const name of ["a", "b"]) {
+    repo.git("switch", "--quiet", "-c", name, "main");
+    repo.write(name, name);
+    repo.git("add", name);
+    repo.commit(name);
+  }
+  repo.git("switch", "--quiet", "main");
+  repo.write("c", "c");
+  repo.git("add", "c");
+  repo.commit("c");
+  repo.git("merge", "--quiet", "--no-edit", "a", "b");
+  const head = repo.git("rev-parse", "HEAD");
+  const worker = await mount(repo);
+  const [first, second] = [{ hash: repo.git("rev-parse", "HEAD^1") }, { hash: repo.git("rev-parse", "a") }];
+  expect(valueOf(await review(worker, { action: "revert", commit: head, head }))).toMatchObject({
+    kind: "needsParent",
+    parents: [first, second],
+    more: 1,
+  });
+});
+
+test.each([
+  ["scissors", false],
+  ["whitespace", true],
+])("the list of conflicts with commit.cleanup=%s and any comment character", async (cleanup, isLeft) => {
+  const { repo, topic, head } = conflicting();
+  repo.git("config", "core.commentChar", "auto");
+  repo.git("config", "commit.cleanup", cleanup);
+  const worker = await mount(repo);
+  expect(valueOf(await run(worker, "merge", { commit: topic, head }))).toEqual({ kind: "stopped" });
+  valueOf(await resolve(worker, "file", "theirs"));
+  const value = valueOf(await step(worker, "continue"));
+  expect(value.kind).toBe("done");
+  expect(messageOf(repo).includes("Conflicts:")).toBe(isLeft);
+  expect(messageOf(repo).includes("Do not modify")).toBe(false);
+  expect("warning" in value).toBe(isLeft);
 });

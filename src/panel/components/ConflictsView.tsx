@@ -16,6 +16,7 @@ import {
   kindOfConflict,
   nameAt,
   nameOfOperation,
+  rebasing,
   sidesOf,
   stoppedProblem,
   titleOfOperation,
@@ -23,7 +24,8 @@ import {
   type Side,
 } from "../state/operation";
 import type { ToastMessage } from "../state/refresh";
-import Dialog, { CommitChip } from "./Dialog";
+import { capitalize } from "../text";
+import Dialog, { Caution, CommitChip, Words } from "./Dialog";
 import FileList from "./FileList";
 import FilePath from "./FilePath";
 import Icon from "./Icon";
@@ -51,7 +53,7 @@ type Shown = { read: OperationRead; branch: string | null };
 type Confirm = Shown &
   (
     | { kind: "side"; file: ConflictFile; side: ConflictSide }
-    | { kind: "continue" | "skip" | "abort" }
+    | { kind: "skip" | "abort" }
     | { kind: "markers" | "unstaged"; files: string[]; filesTruncated?: true }
   );
 
@@ -97,13 +99,10 @@ export default function ConflictsView({
   const [answered, setAnswered] = useState(0);
   const [read, setRead] = useState<OperationRead | null>(null);
   const [readError, setReadError] = useState<AppError | null>(null);
-  /** The files that were conflicted at the commit with this token. */
-  const [known, setKnown] = useState<{ token: string; paths: string[] }>({ token: "", paths: [] });
   const [operation, setOperation] = useState(state.operation);
   const [startProblem, setStartProblem] = useState(props.problem);
   const [menu, setMenu] = useState<{ at: Point; file: ConflictFile } | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
-  const [fallback, setFallback] = useState<{ path: string; reason?: string; detail?: string } | null>(null);
   /** The user has heard from us how things ended, so it was not someone outside this panel. */
   const isTold = useRef(false);
   const hasLeft = useRef(false);
@@ -115,13 +114,9 @@ export default function ConflictsView({
       setAnswered(wanted);
       setReadError(result.ok ? null : result.error);
       if (!result.ok) return;
-      const { token, summary, files } = result.value;
+      const { summary } = result.value;
       setRead(result.value);
       if (summary) setOperation(summary);
-      setKnown((before) => ({
-        token,
-        paths: [...new Set([...(before.token === token ? before.paths : []), ...files.map(({ path }) => path)])],
-      }));
     });
     return () => {
       isLate = true;
@@ -144,7 +139,7 @@ export default function ConflictsView({
   function sayEnded(): void {
     const ended = operation && inProgress(operation);
     say({
-      kind: "warning",
+      kind: "note",
       title: ended ? `The ${nameOfOperation(ended)} already ended` : "The conflicts are already resolved",
       text: `Someone ${ended ? "finished it" : "resolved them"} outside this panel. Nothing else was changed.`,
     });
@@ -159,13 +154,24 @@ export default function ConflictsView({
   });
 
   /** Sends a change, and reads the screen again whatever comes of it. null after a failure, which is shown. */
-  async function change<T>(request: Promise<Result<T>>, action: string, done: string): Promise<T | null> {
+  async function change<T>(
+    request: Promise<Result<T>>,
+    /** `button` is what the user pressed. */
+    { button, action, done }: { button: string; action: string; done: string },
+  ): Promise<T | null> {
     const result = await work.change(request);
     setConfirm(null);
     setWanted((count) => count + 1);
     if (result.ok) return result.value;
     isTold.current = true;
-    work.fail(describeFailure(result.error, { action, done, place: "the list" }));
+    const { code, message, detail, unsettled } = result.error;
+    // It is not known whether it was done, so this does not say that it failed.
+    if (unsettled) {
+      const title =
+        code !== "timeout" && hostName !== null ? `${hostName} stopped answering` : "The result is not known";
+      const text = `${code === "timeout" ? `${message} ` : ""}${button} may or may not have finished. The state shown here was read again.`;
+      say({ kind: "failed", title, text, detail });
+    } else work.fail(describeFailure(result.error, { action, done }));
     return null;
   }
 
@@ -174,15 +180,19 @@ export default function ConflictsView({
     work.fail(next);
   }
 
+  /** Nothing was done, because the state is not what the user saw. */
+  const sayChanged = (title: string, what = "state") =>
+    say({ kind: "note", icon: "refresh", title, text: `Nothing was changed. The ${what} shown here was read again.` });
+
   /** `shown` is what the screen showed when this was chosen, or when its confirmation opened. */
   async function resolve({ read }: Shown, path: string, side?: ConflictSide): Promise<void> {
     const input = { workspaceId, token: read.token, path, ...(side && { side }) };
     const name = fileName(path);
-    const value = await change(
-      host.request("conflict.resolve", input),
-      `mark ${name} resolved`,
-      `marked ${name} resolved`,
-    );
+    const value = await change(host.request("conflict.resolve", input), {
+      button: "Mark resolved",
+      action: `mark ${name} resolved`,
+      done: `marked ${name} resolved`,
+    });
     if (!value) return;
     switch (value.kind) {
       case "done":
@@ -190,10 +200,7 @@ export default function ConflictsView({
       case "stopped":
         return;
       case "moved":
-        return fail({
-          title: "The file or the operation has changed",
-          text: "Nothing was changed. The list was read again.",
-        });
+        return sayChanged("The file or the operation has changed", "list");
       case "nothing":
         sayEnded();
         isTold.current = true;
@@ -223,11 +230,11 @@ export default function ConflictsView({
       verb === "continue"
         ? host.request("operation.continue", { ...input, ...options })
         : host.request(verb === "skip" ? "operation.skip" : "operation.abort", input);
-    const value = await change(
-      request,
-      verb === "skip" ? "skip the commit" : `${verb} the ${name}`,
-      verb === "skip" ? "skipped the commit" : `${verb === "abort" ? "aborted" : "continued"} the ${name}`,
-    );
+    const value = await change(request, {
+      button: capitalize(verb),
+      action: verb === "skip" ? "skip the commit" : `${verb} the ${name}`,
+      done: verb === "skip" ? "skipped the commit" : `${verb === "abort" ? "aborted" : "continued"} the ${name}`,
+    });
     if (!value) return;
     switch (value.kind) {
       case "done":
@@ -252,15 +259,9 @@ export default function ConflictsView({
         if (work.isOpen()) return setConfirm({ read, branch, ...value });
         return fail({ title: `Could not continue the ${name}`, text: "Nothing was committed. Open Resolve again." });
       case "moved":
-        return fail({
-          title: "The operation has changed",
-          text: "Nothing was changed. The state shown now was read again.",
-        });
+        return sayChanged("The operation has changed");
       case "unresolved":
-        return fail({
-          title: "Some files are still conflicted",
-          text: "Nothing was changed. The list was read again.",
-        });
+        return sayChanged("Some files are still conflicted", "list");
       case "nothing":
         sayEnded();
         isTold.current = true;
@@ -294,17 +295,16 @@ export default function ConflictsView({
   // Not through `work`, which would say that no change is running while one is.
   async function openFile(path: string): Promise<void> {
     const result = await ask(host.request("conflict.open", { workspaceId, path }));
-    if (!result.ok) return setFallback({ path, reason: result.error.message, detail: result.error.detail });
-    switch (result.value.kind) {
-      case "opened":
-        return setFallback(null);
-      case "refused":
-        return setFallback({ path: result.value.path, detail: result.value.detail });
-      default: {
-        const _exhaustive: never = result.value;
-        return _exhaustive;
-      }
-    }
+    const opened = result.ok ? result.value : { kind: "refused" as const, path, detail: result.error.detail };
+    if (opened.kind === "opened") return;
+    say({
+      kind: "note",
+      icon: "file",
+      title: "Orca could not open this file",
+      path: hostName === null ? opened.path : `${hostName}:${opened.path}`,
+      text: result.ok ? undefined : result.error.message,
+      detail: opened.detail,
+    });
   }
 
   async function copyPath(path: string): Promise<void> {
@@ -320,7 +320,7 @@ export default function ConflictsView({
   const shown: Shown | null = read && { read, branch: state.head.kind === "detached" ? null : state.head.name };
   const summary = read ? read.summary : state.operation;
   const files = read?.files ?? [];
-  const resolved = known.paths.filter((path) => !files.some((file) => file.path === path));
+  const resolved = read?.resolved ?? [];
   const current = inProgress(read?.summary ?? null);
   const sides = read && sidesOf(read);
 
@@ -349,7 +349,12 @@ export default function ConflictsView({
             </p>
           )
         ) : shown.read.empty ? (
-          <Empty {...shown} />
+          <Empty
+            {...shown}
+            busy={busy}
+            onSkip={() => setConfirm({ ...shown, kind: "skip" })}
+            onAbort={() => setConfirm({ ...shown, kind: "abort" })}
+          />
         ) : (
           <Head {...shown} state={state} />
         )}
@@ -364,7 +369,7 @@ export default function ConflictsView({
             </h2>
             <ul className="conflict-list">
               {files.map((file) => (
-                <li key={file.path}>
+                <li key={file.path} className={menu?.file.path === file.path ? "row-marked" : undefined}>
                   <Icon name="warning" size={14} />
                   <button
                     type="button"
@@ -373,7 +378,7 @@ export default function ConflictsView({
                     onClick={() => void openFile(file.path)}
                   >
                     <FilePath path={file.path} />
-                    <span className="muted">{kindOfConflict(file.kind, sides)}</span>
+                    <span className="muted ellipsis">{kindOfConflict(file, sides)}</span>
                   </button>
                   <button
                     type="button"
@@ -381,9 +386,10 @@ export default function ConflictsView({
                     aria-label={`Mark ${file.path} resolved`}
                     title="Mark as resolved"
                     aria-disabled={busy}
-                    onClick={() => !busy && void resolve(shown, file.path)}
+                    // The end of a double click can be on the next file, which has moved up here.
+                    onClick={(event) => event.detail < 2 && !busy && void resolve(shown, file.path)}
                   >
-                    <Icon name="check" size={14} />
+                    <Icon name="check" />
                     <span>Mark resolved</span>
                   </button>
                   <button
@@ -418,24 +424,8 @@ export default function ConflictsView({
             </ul>
           </>
         )}
-        {fallback && (
-          <div className="conflict-fallback" role="status">
-            <p>Orca could not open this file</p>
-            <p className="mono">{hostName === null ? fallback.path : `${hostName}:${fallback.path}`}</p>
-            {fallback.reason && <p className="muted">{fallback.reason}</p>}
-            {fallback.detail && (
-              <details className="git-output">
-                <summary>Details</summary>
-                <pre>{fallback.detail}</pre>
-              </details>
-            )}
-            <button type="button" className="button button-outline" onClick={() => setFallback(null)}>
-              Dismiss
-            </button>
-          </div>
-        )}
       </div>
-      {current && shown && (
+      {current && shown && !shown.read.empty && (
         <div className="conflict-actions">
           <button
             type="button"
@@ -456,18 +446,16 @@ export default function ConflictsView({
               Skip…
             </button>
           )}
-          {!shown.read.empty && (
-            <button
-              type="button"
-              className="button button-primary conflict-continue"
-              aria-disabled={busy || files.length > 0}
-              onClick={() => !busy && files.length === 0 && setConfirm({ ...shown, kind: "continue" })}
-            >
-              <span>
-                Continue <span className="continue-what">{nameOfOperation(current)}</span>
-              </span>
-            </button>
-          )}
+          <button
+            type="button"
+            className="button button-primary conflict-continue"
+            aria-disabled={busy || files.length > 0}
+            onClick={() => !busy && files.length === 0 && void step("continue", shown)}
+          >
+            <span>
+              Continue <span className="continue-what">{nameOfOperation(current)}</span>
+            </span>
+          </button>
         </div>
       )}
       {menu && shown && (
@@ -491,6 +479,12 @@ export default function ConflictsView({
             // A new question ignores the end of a double click on the one before.
             key={`${confirm.kind} ${wanted}`}
             confirm={confirm}
+            isAmbiguous={
+              confirm.kind === "side" &&
+              [...files.map(({ path }) => path), ...resolved].filter(
+                (path) => fileName(path) === fileName(confirm.file.path),
+              ).length > 1
+            }
             busy={work.busy === "changing"}
             onClose={() => setConfirm(null)}
             onResolve={(path, side) => void resolve(confirm, path, side)}
@@ -507,7 +501,7 @@ export default function ConflictsView({
 }
 
 /** There is nothing to commit, so the operation can only be skipped or aborted. */
-function Empty({ read, branch }: Shown) {
+function Empty({ read, branch, busy, onSkip, onAbort }: Shown & { busy: boolean; onSkip(): void; onAbort(): void }) {
   const { summary, current, empty } = read;
   const [title, text] =
     empty === "resolved"
@@ -525,11 +519,26 @@ function Empty({ read, branch }: Shown) {
             "Cherry-picking this commit would change nothing here, so Git stopped.",
           ];
   return (
-    <div className="conflict-empty">
-      <Icon name="pick" size={24} />
+    <div className="notice">
+      <Icon name={summary?.kind === "revert" ? "revert" : "pick"} size={22} />
       <h2>{title}</h2>
       {current && <CommitChip hash={current.hash} subject={current.subject} />}
-      <p className="muted">{text}</p>
+      <p>{text}</p>
+      <div className="conflict-ways">
+        {current && (
+          <button
+            type="button"
+            className="button button-primary"
+            aria-disabled={busy}
+            onClick={() => !busy && onSkip()}
+          >
+            Skip commit…
+          </button>
+        )}
+        <button type="button" className="button button-outline" aria-disabled={busy} onClick={() => !busy && onAbort()}>
+          Abort…
+        </button>
+      </div>
     </div>
   );
 }
@@ -555,15 +564,19 @@ function FileMenu({ file, read, busy, at, onOpen, onMark, onChoose, onCopy, onCl
   const title = file.path;
   if (versions.length === 2) {
     const whole = (side: "ours" | "theirs", { name }: Side): MenuItem => ({
-      icon: "check",
+      icon: "branch",
       text: `Use the whole file from ${name}…`,
-      separated: side === "theirs",
       disabled: busy,
       onSelect: () => onChoose(side),
     });
     const mark: MenuItem = { icon: "check", text: "Mark as resolved", disabled: busy, onSelect: onMark };
-    const items = [open, mark, whole("theirs", theirs), whole("ours", ours), copy];
-    return <Menu title={title} items={items} at={at} onClose={onClose} />;
+    // The branch that the changes meet comes first: in a rebase that is the one it goes onto.
+    const [first, second] =
+      read.summary?.kind === "rebase"
+        ? [whole("ours", ours), whole("theirs", theirs)]
+        : [whole("theirs", theirs), whole("ours", ours)];
+    const items = [open, mark, { ...first, separated: true }, second, copy];
+    return <Menu title={title} isWide items={items} at={at} onClose={onClose} />;
   }
   // One side does not have the file, or neither has.
   const { has, lacks, added } = oneSided(file.kind, ours, theirs);
@@ -585,7 +598,7 @@ function FileMenu({ file, read, busy, at, onOpen, onMark, onChoose, onCopy, onCl
     onSelect: () => onChoose("delete"),
   };
   const items = versions.length === 0 ? [open, remove, copy] : [open, keep, remove, copy];
-  return <Menu title={title} items={items} at={at} onClose={onClose} />;
+  return <Menu title={title} isWide items={items} at={at} onClose={onClose} />;
 }
 
 /** What is in progress, and what to do about it. */
@@ -609,8 +622,7 @@ function Head({ read, branch, state }: Shown & { state: RepoState }) {
         isResolved ? "Every file is resolved. Continue to make the merge commit." : todo,
       );
     case "rebase": {
-      // HEAD is detached until the rebase ends, so the name of the branch is not known here.
-      const title = `Rebasing onto ${nameAt(state, summary.onto)}`;
+      const title = rebasing(summary, state);
       // Between two commits, the step would name one that is not waiting.
       if (!current) return block(title, isResolved ? "Continue to go on with the rebase." : todo);
       return block(
@@ -623,7 +635,7 @@ function Head({ read, branch, state }: Shown & { state: RepoState }) {
             <span>
               Commit {summary.step} of {summary.total}
             </span>
-            <progress aria-hidden="true" value={summary.step} max={summary.total} />
+            <Steps step={summary.step} total={summary.total} />
           </div>
           {chip}
         </>,
@@ -665,8 +677,32 @@ function Head({ read, branch, state }: Shown & { state: RepoState }) {
   }
 }
 
+/** More than this would be too thin to count. */
+const MAX_STEPS = 24;
+
+/** A piece for each commit: those that are done, the one in progress, and those to come. */
+function Steps({ step, total }: { step: number; total: number }) {
+  const isCounted = total <= MAX_STEPS;
+  const pieces = isCounted
+    ? Array.from({ length: total }, (_, index) => ({ kind: index + 1 - step, size: 1 }))
+    : [step - 1, 1, total - step].map((size, index) => ({ kind: index - 1, size }));
+  return (
+    <span className="steps" aria-hidden="true">
+      {pieces.map(({ kind, size }, index) => (
+        <span
+          key={index}
+          className={kind < 0 ? "steps-done" : kind === 0 ? "steps-current" : undefined}
+          style={{ flexGrow: size }}
+        />
+      ))}
+    </span>
+  );
+}
+
 type ConfirmProps = {
   confirm: Confirm;
+  /** Another file of the conflicts has the same name in another folder. */
+  isAmbiguous: boolean;
   busy: boolean;
   onClose(): void;
   onResolve(path: string, side: ConflictSide): void;
@@ -674,13 +710,13 @@ type ConfirmProps = {
   onOpen(path: string): void;
 };
 
-function ConfirmDialog({ confirm, busy, onClose, onResolve, onStep, onOpen }: ConfirmProps) {
+function ConfirmDialog({ confirm, isAmbiguous, busy, onClose, onResolve, onStep, onOpen }: ConfirmProps) {
   const button = (text: string, run: () => void, kind: "primary" | "danger" | "outline" = "primary") => (
     <button type="button" className={`button button-${kind}`} aria-disabled={busy} onClick={() => !busy && run()}>
       {busy ? "Working…" : text}
     </button>
   );
-  const dialog = (title: string, buttons: ReactNode, children: ReactNode, closeLabel?: string) => (
+  const dialog = (title: string, buttons: ReactNode, children: ReactNode, closeLabel?: string | null) => (
     <Dialog title={title} locked={busy} closeLabel={closeLabel} buttons={buttons} onClose={onClose}>
       {children}
     </Dialog>
@@ -692,7 +728,7 @@ function ConfirmDialog({ confirm, busy, onClose, onResolve, onStep, onOpen }: Co
     const { file, side } = confirm;
     const { ours, theirs } = sidesOf(read);
     const name = fileName(file.path);
-    const path = <p className="dialog-path mono">{file.path}</p>;
+    const path = isAmbiguous && <p className="dialog-path mono">{file.path}</p>;
     const run = () => onResolve(file.path, side);
     switch (side) {
       case "ours":
@@ -702,12 +738,13 @@ function ConfirmDialog({ confirm, busy, onClose, onResolve, onStep, onOpen }: Co
         const label = used.name.includes(" ") ? "Use that version" : `Use ${used.name}’s file`;
         return dialog(
           `Use all of ${name} from ${used.name}?`,
-          button(label, run),
+          button(label, run, "danger"),
           <>
             {path}
             <p>
-              What {dropped.name} changed in this file is dropped, and so are the edits you made while resolving it. The
-              file is then marked resolved.
+              <Words
+                text={`What ${dropped.name} changed in this file is dropped, and so are the edits you made while resolving it. The file is then marked resolved.`}
+              />
             </p>
           </>,
         );
@@ -759,20 +796,10 @@ function ConfirmDialog({ confirm, busy, onClose, onResolve, onStep, onOpen }: Co
   if (!current) return null;
   const name = nameOfOperation(current);
   const lostEdits = current.kind === "rebase" && (
-    <p className="dialog-warning">Edits to tracked files that you made since it stopped are lost too.</p>
+    <Caution>Edits to tracked files that you made since it stopped are lost too.</Caution>
   );
 
   switch (confirm.kind) {
-    case "continue":
-      return dialog(
-        "Continue?",
-        button("Continue", () => onStep("continue")),
-        <p>
-          {current.kind === "merge" || read.current
-            ? "Every file is resolved."
-            : `Git goes on with the rest of the ${name}.`}
-        </p>,
-      );
     case "markers": {
       const [first] = confirm.files;
       const one = confirm.files.length === 1;
@@ -791,6 +818,7 @@ function ConfirmDialog({ confirm, busy, onClose, onResolve, onStep, onOpen }: Co
           </p>
           <FileList files={confirm.files} truncated={confirm.filesTruncated} label="Files with conflict markers" />
         </>,
+        null,
       );
     }
     case "unstaged":
@@ -822,28 +850,26 @@ function ConfirmDialog({ confirm, busy, onClose, onResolve, onStep, onOpen }: Co
         );
       }
       const onto = branch ?? "the detached HEAD";
+      const left =
+        current.kind === "rebase"
+          ? `Its changes will not be on ${current.branch ?? "the detached HEAD"} after the rebase.`
+          : current.kind === "revert"
+            ? `It is not reverted, so ${onto} keeps its changes.`
+            : `Its changes will not be on ${onto}.`;
       return dialog(
         "Skip this commit?",
         button("Skip commit", () => onStep("skip"), "danger"),
         <>
           {read.current && <CommitChip hash={read.current.hash} subject={read.current.subject} />}
           <p>
-            {current.kind === "rebase"
-              ? "Its changes will not be on your branch after the rebase."
-              : current.kind === "revert"
-                ? `It is not reverted, so ${onto} keeps its changes.`
-                : `Its changes will not be on ${onto}.`}{" "}
-            What you resolved for it is lost.
+            <Words text={`${left} What you resolved for it is lost.`} />
           </p>
           {lostEdits}
         </>,
       );
     }
     case "abort": {
-      const whose =
-        current.kind === "rebase"
-          ? "Your branch and your files go"
-          : `${branch ?? "The detached HEAD"} and your files go`;
+      const whose = `${(current.kind === "rebase" ? current.branch : branch) ?? "The detached HEAD"} and your files go`;
       const still = {
         merge: "Keep merging",
         rebase: "Keep rebasing",
@@ -855,13 +881,13 @@ function ConfirmDialog({ confirm, busy, onClose, onResolve, onStep, onOpen }: Co
         button(`Abort ${name}`, () => onStep("abort"), "danger"),
         <>
           <p>
-            {whose} back to how they were before the {name}.{read.empty ? "" : " What you resolved so far is lost."}
+            <Words
+              text={`${whose} back to how they were before the ${name}.${read.empty ? "" : " What you resolved so far is lost."}`}
+            />
           </p>
           {lostEdits}
           {current.kind === "merge" && (
-            <p className="dialog-warning">
-              If this merge started with uncommitted changes, some of them may not come back.
-            </p>
+            <Caution>If this merge started with uncommitted changes, some of them may not come back.</Caution>
           )}
         </>,
         still,

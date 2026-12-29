@@ -13,7 +13,7 @@ test("the panel shows the graph without requests outside localhost", async ({ pa
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "orders-api" })).toBeVisible();
   await expect(page.getByText("2 to push, up to date with origin")).toBeVisible();
-  await expect(rows(page).first()).toHaveText("Uncommitted changes (3)");
+  await expect(rows(page).first()).toHaveText("Uncommitted changes (3)Stash…");
   await expect(rows(page).nth(1)).toContainText("Retry webhook delivery with backoff");
   expect(external).toEqual([]);
 });
@@ -200,15 +200,13 @@ test("the keyboard alone creates a branch and gets back to its row", async ({ pa
   const target = row(page, "Page orders by cursor").getByRole("button");
   await target.focus();
   await page.keyboard.press("Shift+F10");
-  await expect(menuItem(page, "Cherry-pick…")).toBeFocused();
+  await expect(menuItem(page, "Create branch…")).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(target).toBeFocused();
 
   await page.keyboard.press("Shift+F10");
   await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowUp");
   await expect(menuItem(page, "Create branch…")).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("dialog", { name: "Create branch" })).toBeVisible();
@@ -450,20 +448,20 @@ test("files in the way of a switch are listed, and the branch stays", async ({ p
   const dialog = page.getByRole("dialog", { name: "Your changes conflict with hotfix/mask-tokens" });
   await expect(dialog.getByRole("listitem")).toHaveText(["internal/webhook/sender.go", "internal/log/redact.go"]);
   await expect(dialog.getByRole("button", { name: "Stash changes…" })).toBeVisible();
-  await dialog.getByRole("button", { name: "Close" }).click();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByTitle("Checked out here: feature/webhook-retry")).toBeVisible();
 });
 
 test("a branch is updated from its menu, and one with its own commits is explained", async ({ page }) => {
   await page.goto("/?scenario=behind");
   await rightClick(page, "Local branch: develop");
-  await menuItem(page, "Update from origin").click();
+  await page.getByRole("menuitem", { name: /^Update from origin/ }).click();
   await expect(page.getByText("Updated develop from origin")).toBeVisible();
   await expect(row(page, "Merge branch").getByTitle("Local branch: develop")).toBeVisible();
   await page.goto("/?scenario=update-diverged");
   await button(page, "Update").click();
   const dialog = page.getByRole("dialog", { name: "feature/webhook-retry has its own commits" });
-  await expect(dialog.getByRole("button")).toHaveText(["Close", "Rebase…", "Merge…"]);
+  await expect(dialog.getByRole("button")).toHaveText(["Cancel", "Rebase…", "Merge…"]);
 });
 
 test("the label of a worktree opens its workspace, and the panel follows", async ({ page }) => {
@@ -804,7 +802,7 @@ test("a merge from a branch menu finishes, and uncommitted changes can be stashe
   await confirm(page, "Merge");
   await expect(page.getByText("Merged fix/order-total")).toBeVisible();
 
-  await page.getByRole("button", { name: "Uncommitted changes (3)" }).click();
+  await button(page, "Stash…").click();
   await expect(page.getByRole("dialog", { name: "Stash 2 changes" })).toBeVisible();
   await page.getByRole("checkbox", { name: /^Include 1 untracked file/ }).check();
   await expect(page.getByRole("dialog", { name: "Stash 3 changes" })).toBeVisible();
@@ -821,11 +819,8 @@ test("the last conflict can be marked resolved and the merge continued", async (
   for (const file of ["internal/webhook/sender.go", "docs/webhooks.md", "assets/flow.png"]) {
     await page.getByRole("button", { name: `Mark ${file} resolved` }).click();
   }
-  await expect(page.getByRole("heading", { name: "Resolved 3" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Resolved 5" })).toBeVisible();
   await next.click();
-  await expect(page.getByRole("dialog", { name: "Continue?" })).toBeVisible();
-  await page.waitForTimeout(600);
-  await page.getByRole("dialog").getByRole("button", { name: "Continue" }).click();
   await expect(page.getByText("Merged develop")).toBeVisible();
   await expect(page.getByRole("button", { name: "Resolve" })).toHaveCount(0);
 });
@@ -836,7 +831,7 @@ test("rebase is offered from a branch menu", async ({ page }) => {
   await page.getByRole("menuitem", { name: "Rebase current branch onto this…" }).click();
   await expect(page.getByRole("dialog", { name: "Rebase feature/webhook-retry onto fix/order-total?" })).toBeVisible();
   await confirm(page, "Rebase");
-  await expect(page.getByText("Rebased 1 commit onto fix/order-total")).toBeVisible();
+  await expect(page.getByText("Rebased 4 commits onto fix/order-total")).toBeVisible();
 });
 
 test("cherry-pick and revert finish from a commit menu", async ({ page }) => {
@@ -867,9 +862,6 @@ test("a merge in progress can be aborted, and a stash can be applied", async ({ 
   await tab(page, "Stashes").click();
   await page.getByRole("button", { name: /^WIP on / }).click();
   await page.getByRole("main", { name: "Stashes" }).getByRole("button", { name: "Apply", exact: true }).click();
-  await expect(page.getByRole("dialog", { name: "Apply this stash?" })).toBeVisible();
-  await page.waitForTimeout(600);
-  await page.getByRole("dialog").getByRole("button", { name: "Apply" }).click();
   await expect(page.getByText("Applied the stash")).toBeVisible();
 });
 
@@ -886,7 +878,9 @@ test("files in the way of a switch offer a stash, and a diverged update offers a
   await button(page, "Update").click();
   await expect(page.getByRole("dialog", { name: "feature/webhook-retry has its own commits" })).toBeVisible();
   await confirm(page, "Merge…");
-  await expect(page.getByRole("dialog", { name: "Merge origin into feature/webhook-retry?" })).toBeVisible();
+  await expect(
+    page.getByRole("dialog", { name: "Merge origin/feature/webhook-retry into feature/webhook-retry?" }),
+  ).toBeVisible();
 });
 
 test("a stash offered after an update is saved with its message", async ({ page }) => {
@@ -925,23 +919,25 @@ test("files in the way of a new branch offer a stash, which does not create the 
 test("a diverged update offers a rebase only for the current branch", async ({ page }) => {
   await page.goto("/?scenario=update-diverged");
   await rightClick(page, "Local branch: develop");
-  await menuItem(page, "Update from origin").click();
+  await page.getByRole("menuitem", { name: /^Update from origin/ }).click();
   const other = page.getByRole("dialog", { name: "develop has its own commits" });
   await expect(other.getByRole("button")).toHaveText(["Close"]);
   await button(page, "Close").click();
 
   await button(page, "Update").click();
   await confirm(page, "Rebase…");
-  await expect(page.getByRole("dialog", { name: "Rebase feature/webhook-retry onto origin?" })).toBeVisible();
+  await expect(
+    page.getByRole("dialog", { name: "Rebase feature/webhook-retry onto origin/feature/webhook-retry?" }),
+  ).toBeVisible();
   await confirm(page, "Rebase");
-  await expect(page.getByText("Rebased 1 commit onto origin")).toBeVisible();
+  await expect(page.getByText(/^Rebased \d+ commits onto origin\/feature\/webhook-retry$/)).toBeVisible();
 });
 
 test("a rebase that stopped names the commit, and says what skipping it loses", async ({ page }) => {
   await page.goto("/?scenario=rebasing");
   await page.getByRole("button", { name: "Resolve" }).click();
-  await expect(page.getByRole("heading", { name: "Rebasing onto develop" })).toBeVisible();
-  await expect(page.getByText("Commit 2 of 3")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Rebasing feature/webhook-retry onto develop" })).toBeVisible();
+  await expect(page.getByText("Commit 2 of 3", { exact: true })).toBeVisible();
   await expect(page.getByText("Add delivery attempt table", { exact: true }).last()).toBeVisible();
   await page.getByRole("button", { name: "Skip…" }).click();
   const dialog = page.getByRole("dialog", { name: "Skip this commit?" });
@@ -956,7 +952,7 @@ test("an empty cherry-pick offers to skip or abort", async ({ page }) => {
   await page.getByRole("button", { name: "Resolve" }).click();
   await expect(page.getByRole("heading", { name: "These changes are already on your branch" })).toBeVisible();
   await expect(page.getByRole("button", { name: /^Continue/ })).toHaveCount(0);
-  await page.getByRole("button", { name: "Skip…" }).click();
+  await page.getByRole("button", { name: "Skip commit…" }).click();
   await confirm(page, "Skip commit");
   await expect(page.getByText("Skipped the commit")).toBeVisible();
 });
@@ -967,9 +963,7 @@ test("a cherry-pick of a merge commit asks which side to take", async ({ page })
   await page.getByText("Merge branch ‘fix/order-total’ into develop").click({ button: "right" });
   await page.getByRole("menuitem", { name: "Cherry-pick…" }).click();
   await expect(page.getByRole("dialog", { name: "Cherry-pick which side of this merge?" })).toBeVisible();
-  await page.getByRole("radio", { name: /^What fix\/order-total added/ }).check();
-  await confirm(page, "Continue");
-  await expect(page.getByRole("dialog")).toContainText("Copies what fix/order-total added, compared with 2e91c05");
+  await expect(page.getByRole("radio", { name: /^What fix\/order-total added/ })).toBeChecked();
   await confirm(page, "Cherry-pick");
   await expect(page.getByText("Cherry-picked c8e52f1")).toBeVisible();
 });
@@ -999,7 +993,7 @@ test("a stash becomes a branch from its menu, and another one is applied and del
   await page.getByRole("textbox", { name: "Name" }).fill("spike/from-stash");
   await page.getByRole("button", { name: "Create and switch" }).click();
   await expect(page.getByText("Created and switched to spike/from-stash")).toBeVisible();
-  await expect(page.getByText(/^No stashes\./)).toBeVisible();
+  await expect(page.getByRole("heading", { name: "No stashes" })).toBeVisible();
 
   // The branch has the changes of the stash now, so they can be stashed again.
   await page.getByRole("button", { name: "Stash…", exact: true }).click();
@@ -1008,7 +1002,6 @@ test("a stash becomes a branch from its menu, and another one is applied and del
   await expect(page.getByText("Stashed the changes")).toBeVisible();
   await page.getByRole("button", { name: /Actions for/ }).click();
   await page.getByRole("menuitem", { name: /^Apply and delete/ }).click();
-  await confirm(page, "Apply and delete");
-  await expect(page.getByText("Applied and deleted the stash")).toBeVisible();
-  await expect(page.getByText(/^No stashes\./)).toBeVisible();
+  await expect(page.getByText("Applied, stash deleted")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "No stashes" })).toBeVisible();
 });

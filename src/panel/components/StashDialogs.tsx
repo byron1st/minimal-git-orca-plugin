@@ -1,11 +1,15 @@
 import { useState } from "react";
 import type { RepoState, StashEntry, StashPlace, StashResult } from "../../protocol";
 import type { PanelHost } from "../host/types";
-import { describeFailure, type DialogWork } from "../state/dialogWork";
+import { describeFailure, useStart, type DialogWork } from "../state/dialogWork";
 import { busyProblem } from "../state/operation";
+import type { ToastMessage } from "../state/refresh";
+import { titleOfStash } from "../state/targets";
 import { NameField, useName } from "./CreateDialog";
-import Dialog from "./Dialog";
+import Dialog, { CommitChip } from "./Dialog";
 import FileList from "./FileList";
+import Icon from "./Icon";
+import { Working } from "./MoveDialogs";
 import ProblemDialog from "./ProblemDialog";
 
 type Common = {
@@ -13,6 +17,7 @@ type Common = {
   workspaceId: string;
   state: RepoState;
   work: DialogWork;
+  say(toast: ToastMessage): void;
   onStopped(): void;
   onClose(): void;
 };
@@ -28,7 +33,7 @@ type Outcome = {
 
 /** Ends the dialog, or tells why the stash request did not do what was asked. */
 function settle(
-  { state, work, onStopped, onClose }: Common,
+  { state, work, say, onStopped, onClose }: Common,
   value: StashResult,
   { done, verb, kept = "The stash is still in Stashes." }: Outcome,
 ): void {
@@ -40,22 +45,17 @@ function settle(
     case "busy":
       return work.fail(busyProblem(state));
     case "moved":
-      // A deletion only depends on the list. The others also on HEAD and the current branch.
-      return work.fail(
-        verb === "deleted"
-          ? {
-              title: "The stash list changed",
-              text: "Nothing was deleted. This is the new list, so pick the stash again.",
-            }
-          : {
-              title: "The repository has changed",
-              text: `Nothing was ${verb}. The stashes, HEAD or the current branch are not what you saw, so pick the stash again.`,
-            },
-      );
+      if (work.isOpen()) onClose();
+      return say({
+        kind: "note",
+        icon: "refresh",
+        title: value.head ? "The current branch has changed" : "The stash list changed",
+        text: `Nothing was ${verb}. ${value.head ? "Look where you are now, then" : "This is the new list, so"} pick the stash again.`,
+      });
     case "overlap":
       return work.fail({
         title: "This stash overlaps your changes",
-        text: "These files are in the way. Nothing was changed. Commit, stash or move them, then try again.",
+        text: `${value.files.length === 1 ? "This file is" : "These files are"} in the way. Nothing was ${verb}. Commit, stash or move ${value.files.length === 1 ? "it" : "them"}, then ${verb === "applied" ? "apply" : "try"} again.`,
         files: value.files,
         filesTruncated: value.filesTruncated,
       });
@@ -117,6 +117,7 @@ export function StashSaveDialog(props: Common) {
           aria-disabled={cannot}
           onClick={() => !cannot && void save()}
         >
+          <Icon name="stash" size={14} />
           {busy ? "Stashing…" : "Stash"}
         </button>
       }
@@ -124,11 +125,11 @@ export function StashSaveDialog(props: Common) {
     >
       <NameField label="Message (optional)" value={message} error={null} onChange={setMessage} />
       {untrackedFiles > 0 && (
-        <label className="choice">
+        <label className="option option-alone">
           <input type="checkbox" checked={untracked} onChange={(event) => setUntracked(event.target.checked)} />
           <span>
             Include {untrackedFiles === 1 ? "1 untracked file" : `${untrackedFiles} untracked files`}
-            <span className="choice-note">Ignored files are never stashed</span>
+            <span className="option-note">Ignored files are never stashed</span>
           </span>
         </label>
       )}
@@ -137,10 +138,12 @@ export function StashSaveDialog(props: Common) {
   );
 }
 
+/**
+ * Applies a stash at once. Where it overlaps changes that are not committed, nothing happens. Where it conflicts with
+ * newer commits, the files are left with conflicts, which Git cannot abort. It is only deleted once it is applied.
+ */
 export function StashApplyDialog(props: Common & { entry: StashEntry; drop: boolean }) {
   const { host, workspaceId, state, work, entry, drop, onClose } = props;
-  if (work.problem) return <StashProblem {...props} />;
-  const busy = work.busy !== null;
   const apply = async () => {
     const result = await work.change(
       host.request("stash.apply", { workspaceId, index: entry.index, hash: entry.hash, ...placeOf(state), drop }),
@@ -149,29 +152,12 @@ export function StashApplyDialog(props: Common & { entry: StashEntry; drop: bool
       const action = { action: "apply the stash", done: "applied the stash", place: "your files and Stashes" };
       return work.fail(describeFailure(result.error, action));
     }
-    const done = drop ? "Applied and deleted the stash" : "Applied the stash";
+    const done = drop ? "Applied, stash deleted" : "Applied the stash";
     settle(props, result.value, { done, verb: "applied" });
   };
-  return (
-    <Dialog
-      title={drop ? "Apply and delete this stash?" : "Apply this stash?"}
-      locked={work.busy === "changing"}
-      buttons={
-        <button
-          type="button"
-          className="button button-primary"
-          aria-disabled={busy}
-          onClick={() => !busy && void apply()}
-        >
-          {busy ? "Applying…" : drop ? "Apply and delete" : "Apply"}
-        </button>
-      }
-      onClose={onClose}
-    >
-      <p>{entry.message}</p>
-      {drop && <p className="dialog-note">If files conflict, the stash is kept.</p>}
-    </Dialog>
-  );
+  useStart(true, () => void apply());
+  if (work.problem) return <StashProblem {...props} />;
+  return <Working title={`Apply ${titleOfStash(entry)}`} text="Applying…" onClose={onClose} />;
 }
 
 export function StashDropDialog(props: Common & { entry: StashEntry }) {
@@ -202,7 +188,7 @@ export function StashDropDialog(props: Common & { entry: StashEntry }) {
       }
       onClose={onClose}
     >
-      <p>{entry.message}</p>
+      <p>{titleOfStash(entry)}</p>
       <FileList files={entry.files} truncated={entry.filesTruncated} label="Files in the stash" />
       <p>These changes are not saved anywhere else.</p>
     </Dialog>
@@ -242,9 +228,9 @@ export function StashBranchDialog(props: Common & { entry: StashEntry }) {
       }
       onClose={onClose}
     >
-      <p>{entry.message}</p>
+      <CommitChip hash={entry.base.hash} subject={entry.base.subject} />
       <NameField label="Name" value={text} error={error} onChange={setText} />
-      <p>
+      <p className="dialog-note">
         The branch starts at the commit where you stashed. You switch to it, and the stash is applied. A stash that
         applies cleanly is then deleted.
       </p>

@@ -1925,11 +1925,14 @@ function summarize(files, conflicts) {
 		const number = Number(lineOf(file));
 		return Number.isInteger(number) ? number : 0;
 	};
+	const headName = lineOf("rebase-merge/head-name") || lineOf("rebase-apply/head-name");
+	const branch = headName.startsWith("refs/heads/") ? headName.slice(11) : null;
 	if ([...files.keys()].some((file) => file.startsWith("rebase-merge/"))) {
 		const [step, total] = [numberOf("rebase-merge/msgnum"), numberOf("rebase-merge/end")];
 		return {
 			kind: "rebase",
 			onto: lineOf("rebase-merge/onto"),
+			branch,
 			step,
 			total,
 			conflicts
@@ -1940,6 +1943,7 @@ function summarize(files, conflicts) {
 		return {
 			kind: "rebase",
 			onto: lineOf("rebase-apply/onto"),
+			branch,
 			step,
 			total,
 			conflicts
@@ -1978,23 +1982,94 @@ async function readOperationDetails(repo, signal) {
 	const { summary, token, conflicts, isEmpty } = operation;
 	const current = operation.current === "" ? void 0 : await readHistoryCommit(repo, operation.current, signal);
 	const sides = await sideNames(repo, operation, current, signal);
+	const resolved = await readResolved(repo, signal);
+	const open = new Set(conflicts.map(({ path }) => path));
 	return {
 		token,
 		summary,
-		files: conflicts.slice(0, 500),
+		files: await markBinary(repo, conflicts.slice(0, 500), signal),
 		...conflicts.length > 500 && { filesTruncated: true },
+		resolved: summary ? [...resolved].filter((path) => !open.has(path)).slice(0, 500) : [],
 		...sides,
 		...current && { current },
-		...isEmpty && { empty: await emptyBecause(repo, signal) }
+		...isEmpty && { empty: resolved.size > 0 ? "resolved" : "already" }
 	};
 }
-/** Git notes the files whose conflicts were resolved until it starts the next merge. */
-async function emptyBecause(repo, signal) {
-	return await readGit(repo, [
+/** Reads the files, so this is for the conflict screen and not for the automatic check. */
+async function markBinary(repo, files, signal) {
+	const onBothSides = files.filter(({ kind }) => kind === "bothModified" || kind === "bothAdded");
+	const options = [
+		"--numstat",
+		"-z",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--no-renames",
+		"--ignore-submodules"
+	];
+	const records = (await mapBatches(onBothSides.map(({ path }) => path), (batch) => Promise.all(["--ours", "--theirs"].map((side) => readGit(repo, [
+		"diff",
+		...options,
+		side,
+		"--",
+		...batch
+	], {
+		signal,
+		env: LITERAL_PATHS
+	})))).catch((cause) => {
+		if (cause instanceof AppFailure) return [];
+		throw cause;
+	})).flat().flatMap((output) => output.split("\0"));
+	const binary = new Set(records.flatMap((record) => record.startsWith("-	-	") ? [record.slice(4)] : []));
+	for (const path of await findMergedTexts(repo, [...binary], signal)) binary.delete(path);
+	return files.map((file) => binary.has(file.path) ? {
+		...file,
+		binary: true
+	} : file);
+}
+/**
+* The texts among files that a diff calls binary. With the attribute `-diff` it does so for a text too, but a merge does
+* not go by that and leaves conflict markers in it.
+*/
+async function findMergedTexts(repo, paths, signal) {
+	if (paths.length === 0) return [];
+	const fields = (await readGit(repo, [
+		"check-attr",
+		"-z",
+		"--stdin",
+		"diff",
+		"merge"
+	], {
+		signal,
+		stdin: paths.map((path) => `${path}\0`).join("")
+	})).split("\0");
+	const values = new Map(fields.flatMap((path, at) => at % 3 === 0 ? [[`${fields[at + 1]} ${path}`, fields[at + 2]]] : []));
+	const isMergedAsBinary = (path) => ["unset", "binary"].includes(values.get(`merge ${path}`) ?? "");
+	const unsure = paths.filter((path) => values.get(`diff ${path}`) === "unset" && !isMergedAsBinary(path));
+	const entries = (await mapBatches(unsure, (batch) => readGit(repo, [
+		"ls-files",
+		"--unmerged",
+		"--eol",
+		"-z",
+		"--",
+		...batch
+	], {
+		signal,
+		env: LITERAL_PATHS
+	}))).flatMap((output) => output.split("\0"));
+	const binary = new Set(entries.flatMap((entry) => {
+		const [, path] = /^\d+ \w+ [23]\ti\/-text [^\t]*\t(.*)$/s.exec(entry) ?? [];
+		return path === void 0 ? [] : [path];
+	}));
+	return unsure.filter((path) => !binary.has(path));
+}
+/** The files whose conflicts were resolved since Git stopped. Git notes them until it starts the next merge. */
+async function readResolved(repo, signal) {
+	const paths = (await readGit(repo, [
 		"ls-files",
 		"--resolve-undo",
 		"-z"
-	], { signal }) === "" ? "already" : "resolved";
+	], { signal })).split("\0").filter(Boolean);
+	return new Set(paths.map((entry) => entry.slice(entry.indexOf("	") + 1)));
 }
 async function readHistoryCommit(repo, hash, signal) {
 	const [commit] = await readHistoryCommits(repo, [hash], signal);
@@ -2965,10 +3040,12 @@ async function inspect(repo, input, signal) {
 	}
 	if (parents.length > 1 && !input.mainline) {
 		const [first, second] = await Promise.all(parents.slice(0, 2).map((hash) => describeParent(repo, hash, signal)));
+		const more = parents.length - 2;
 		return { review: {
 			kind: "needsParent",
 			target,
-			parents: [first, second]
+			parents: [first, second],
+			...more > 0 && { more }
 		} };
 	}
 	const review = await describeAction(repo, input, {
@@ -3022,7 +3099,6 @@ async function describeAction(repo, { action, commit, head, branch, noFf }, { ta
 				listMoving(repo, commit, signal),
 				listCommits(repo, [
 					"--merges",
-					"--max-count=1",
 					`${commit}..HEAD`,
 					"--"
 				], signal),
@@ -3049,7 +3125,7 @@ async function describeAction(repo, { action, commit, head, branch, noFf }, { ta
 					name: upstream.name,
 					count
 				} },
-				...merges.length > 0 && { flattensMerges: true }
+				...merges.length > 0 && { flattensMerges: merges.length }
 			};
 		}
 		case "pick":
@@ -3088,6 +3164,8 @@ async function listMoving(repo, onto, signal) {
 var KEEP_LINES = ["-c", "commit.cleanup=scissors"];
 /** With `submodule.recurse`, going back overwrites the changes inside of submodules. */
 var NO_RECURSE = ["-c", "submodule.recurse=false"];
+/** Otherwise Git leaves the title of a revert to the editor, and commits a placeholder without one. */
+var REVERT_CONFIG = ["-c", "revert.reference=false"];
 /** The user can have configured the opposite of these. */
 var REBASE_CONFIG = [
 	"autoStash",
@@ -3139,6 +3217,7 @@ async function commandOf(repo, input, signal) {
 		];
 		case "revert": return [
 			...config,
+			...REVERT_CONFIG,
 			"revert",
 			"--no-edit",
 			...parent,
@@ -3188,6 +3267,7 @@ var GIT_COMMENTS = [
 	" -----BEGIN ",
 	" This is a combination of"
 ];
+var CONFLICT_LIST = "# Conflicts:";
 var startsGitComments = (line, comment) => GIT_COMMENTS.some((start) => line.startsWith(comment + start));
 var isScissors = (line) => / -{24} >8 -{24}$/.test(line);
 /** Whether a message has lines that Git could take for comments. With `auto` it does not, and looks for no scissors. */
@@ -3211,6 +3291,37 @@ function canKeepLines(files, kind, rules) {
 	const message = files.get("MERGE_MSG") ?? [];
 	if (!hasComments(message, rules)) return false;
 	return message.some(isScissors) || kind !== "rebase" && !message.some((line) => startsGitComments(line, rules.comment));
+}
+/**
+* What `core.commentChar=auto` does to a stopped merge, cherry-pick or revert. Git puts its list of the conflicts under
+* the message with a `#`, then picks another character because of that, and commits the list as text. `strip` when
+* going back to `#` takes out only the list, and `keep` when it would take lines of the user too.
+*/
+function listedConflicts(files, kind, { comment, isAuto }) {
+	if (!isAuto || kind === "rebase") return null;
+	const message = files.get("MERGE_MSG") ?? [];
+	const at = message.findLastIndex((line) => line.startsWith(CONFLICT_LIST));
+	if (at === -1) return null;
+	const scissors = message.findIndex(isScissors);
+	return message.slice(0, scissors === -1 ? at : Math.min(scissors, at)).some((line) => line.startsWith(comment)) ? "keep" : "strip";
+}
+/** The warning for a commit whose message has ended up with the list of Git. */
+async function keptList(repo) {
+	const lines = (await readGit(repo, [
+		"log",
+		"-1",
+		"--format=%B",
+		"--no-show-signature",
+		"HEAD",
+		"--"
+	])).split("\n");
+	const at = lines.findLastIndex((line) => line.startsWith(CONFLICT_LIST));
+	if (at === -1) return {};
+	return { warning: {
+		code: "git_failed",
+		message: "Git left its list of the conflicts in the commit message, because of your settings core.commentChar or commit.cleanup.",
+		detail: toDetail(lines.slice(at).join("\n"))
+	} };
 }
 /** The warning for lines of the message that Git has taken for comments and left out of the commit. */
 function droppedLines(files, kind, { comment, isAuto, isStripping }) {
@@ -3329,7 +3440,7 @@ var COMMANDS = {
 	merge: ["merge"],
 	rebase: [...REBASE_CONFIG, "rebase"],
 	cherryPick: ["cherry-pick"],
-	revert: ["revert"]
+	revert: [...REVERT_CONFIG, "revert"]
 };
 async function continueOperation(repo, { token, restage, confirmMarkers }, limits) {
 	return step(repo, {
@@ -3397,10 +3508,12 @@ async function step(repo, { token, verb }, limits, check) {
 		await keepUnseen(repo, operation.kind, verb, before, limits.signal);
 		const rules = verb === "abort" ? null : await readMessageRules(repo, limits.signal);
 		const keeps = rules !== null && canKeepLines(before.files, operation.kind, rules);
+		const list = verb === "continue" && rules ? listedConflicts(before.files, operation.kind, rules) : null;
 		const isCommit = verb === "continue" && (operation.kind === "cherryPick" || operation.kind === "revert");
 		const ran = await runHistory(repo, {
 			argv: [
 				...keeps ? KEEP_LINES : [],
+				...list === "strip" ? ["-c", "core.commentChar=#"] : [],
 				...NO_RECURSE,
 				...COMMANDS[operation.kind],
 				`--${verb}`,
@@ -3411,7 +3524,9 @@ async function step(repo, { token, verb }, limits, check) {
 		const { failure, stderr } = ran;
 		if (failure?.error.unsettled) throw failure;
 		const after = await afterChange(readOperation(repo));
-		const lost = verb === "continue" && commitOf(after) !== commitOf(before) && rules && !keeps ? droppedLines(before.files, operation.kind, rules) : {};
+		const isCommitted = verb === "continue" && commitOf(after) !== commitOf(before);
+		const dropped = isCommitted && rules && !keeps ? droppedLines(before.files, operation.kind, rules) : {};
+		const lost = isCommitted && list !== null ? await afterChange(keptList(repo)) : dropped;
 		const stopped = stoppedBy(ran, after, verb, token);
 		if (stopped) return {
 			...stopped,
@@ -3466,15 +3581,6 @@ function keptCommits(stderr) {
 		message: "HEAD has moved since this started, so Git left the new commits where they are.",
 		detail: toDetail(stderr)
 	} };
-}
-/** The files whose conflicts were resolved since Git stopped. */
-async function readResolved(repo, signal) {
-	const paths = (await readGit(repo, [
-		"ls-files",
-		"--resolve-undo",
-		"-z"
-	], { signal })).split("\0").filter(Boolean);
-	return new Set(paths.map((entry) => entry.slice(entry.indexOf("	") + 1)));
 }
 /** The files with conflict markers in what Git would commit. Those that the operation did not change are not looked at. */
 async function readMarkers(repo, signal) {
@@ -3692,14 +3798,21 @@ async function listStashes(repo, signal) {
 		], { signal });
 	});
 	const untracked = new Map(logs.flatMap((log) => parseLog(log, 1)).map(({ fields: [hash], paths }) => [hash, paths]));
+	const commits = (await mapBatches([...new Set(stashes.map(({ fields: [, , parents] }) => parents.split(" ")[0]).filter(Boolean))], (batch) => readHistoryCommits(repo, batch, signal))).flat();
+	const subjects = new Map(commits.map(({ hash, subject }) => [hash, subject]));
 	const entries = stashes.map(({ fields: [hash, at, parents, message], paths }, index) => {
 		const branch = /^(?:WIP on|On) ([^:]+):/.exec(message)?.[1];
-		const files = [.../* @__PURE__ */ new Set([...paths, ...untracked.get(parents.split(" ")[2]) ?? []])].sort();
+		const [base, , third] = parents.split(" ");
+		const files = [.../* @__PURE__ */ new Set([...paths, ...untracked.get(third) ?? []])].sort();
 		return {
 			index,
 			hash,
 			message,
 			branch: branch === void 0 || branch === "(no branch)" ? null : branch,
+			base: {
+				hash: base,
+				subject: subjects.get(base) ?? ""
+			},
 			at: Number(at),
 			files: files.slice(0, 500),
 			fileCount: files.length,
@@ -3771,7 +3884,10 @@ async function applyStash(repo, seen, limits) {
 	return changeFiles(repo, limits, async () => {
 		if (isBusy((await readOperation(repo, limits.signal)).summary)) return { kind: "busy" };
 		if (!await stillSeen(repo, seen, limits.signal)) return { kind: "moved" };
-		if (!await isAtPlace(repo, seen, limits.signal)) return { kind: "moved" };
+		if (!await isAtPlace(repo, seen, limits.signal)) return {
+			kind: "moved",
+			head: true
+		};
 		const { written, restored, inTheWay } = await planStash(repo, seen.hash, false, limits.signal);
 		if (inTheWay.length > 0) return {
 			kind: "overlap",
@@ -3834,7 +3950,10 @@ async function branchFromStash(repo, seen, limits) {
 	return changeFiles(repo, limits, async () => {
 		if (isBusy((await readOperation(repo, limits.signal)).summary)) return { kind: "busy" };
 		if (!await stillSeen(repo, seen, limits.signal)) return { kind: "moved" };
-		if (!await isAtPlace(repo, seen, limits.signal)) return { kind: "moved" };
+		if (!await isAtPlace(repo, seen, limits.signal)) return {
+			kind: "moved",
+			head: true
+		};
 		await requireNewName(repo, "branch", seen.name, { signal: limits.signal });
 		const { base, written, restored, inTheWay } = await planStash(repo, seen.hash, true, limits.signal);
 		if (inTheWay.length > 0) return {

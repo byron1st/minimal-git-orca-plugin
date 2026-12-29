@@ -1,29 +1,41 @@
 import type { LostCommits } from "../../protocol";
 
-/** The commits that an action would lose. */
-export default function CommitList({
+type Commit = LostCommits["commits"][number];
+
+type Props<T> = {
+  title: string;
+  list: Omit<LostCommits, "commits"> & { commits: T[] };
+  /** What is at the end of a row; the author when it is missing. */
+  noteOf?(commit: T): string;
+  /** The word before the number of those that are left out. */
+  more?: "and" | "And";
+};
+
+/** The commits that an action would lose, add or move. */
+export default function CommitList<T extends Commit>({
   title,
   list: { commits, total, isPartial },
-}: {
-  title: string;
-  list: LostCommits;
-}) {
+  noteOf = ({ author }) => author,
+  more = "and",
+}: Props<T>) {
   return (
     <div className="commit-list">
       <h3 className="ellipsis">{title}</h3>
       {/* It can scroll, so the keyboard has to reach it. */}
       <ul tabIndex={0} aria-label={title}>
-        {commits.map(({ hash, subject, author }) => (
-          <li key={hash}>
-            <span className="mono">{hash.slice(0, 7)}</span>
-            <span className="commit-list-subject ellipsis" title={subject}>
-              {subject}
+        {commits.map((commit) => (
+          <li key={commit.hash}>
+            <span className="mono">{commit.hash.slice(0, 7)}</span>
+            <span className="commit-list-subject ellipsis" title={commit.subject}>
+              {commit.subject}
             </span>
-            <span className="muted ellipsis">{author}</span>
+            {noteOf(commit) && <span className="muted ellipsis">{noteOf(commit)}</span>}
           </li>
         ))}
         {total > commits.length && (
-          <li className="muted">and {(total - commits.length).toLocaleString("en-US")} more</li>
+          <li className="muted">
+            {more} {(total - commits.length).toLocaleString("en-US")} more
+          </li>
         )}
         {isPartial && <li className="muted">This clone has only a part of the history, so this list can be wrong.</li>}
       </ul>

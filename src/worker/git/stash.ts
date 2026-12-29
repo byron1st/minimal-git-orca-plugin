@@ -12,7 +12,7 @@ import {
   refuseFiles,
   type IndexEntry,
 } from "./inTheWay";
-import { isBusy, readOperation, readStashIndex } from "./operation";
+import { isBusy, readHistoryCommits, readOperation, readStashIndex } from "./operation";
 import { findRef, fullName, requireNewName } from "./refName";
 import { BASE_ENV, readGit, runGit, type Repo } from "./repo";
 import { porcelainPath } from "./status";
@@ -44,15 +44,21 @@ export async function listStashes(repo: Repo, signal?: AbortSignal): Promise<Sta
     return readGit(repo, [...log, "--no-show-signature", "--format=%x00%H", ...batch, "--"], { signal });
   });
   const untracked = new Map(logs.flatMap((log) => parseLog(log, 1)).map(({ fields: [hash], paths }) => [hash, paths]));
+  // Several stashes can start at the same commit.
+  const bases = [...new Set(stashes.map(({ fields: [, , parents] }) => parents.split(" ")[0]).filter(Boolean))];
+  const commits = (await mapBatches(bases, (batch) => readHistoryCommits(repo, batch, signal))).flat();
+  const subjects = new Map(commits.map(({ hash, subject }) => [hash, subject]));
 
   const entries = stashes.map(({ fields: [hash, at, parents, message], paths }, index): StashEntry => {
     const branch = /^(?:WIP on|On) ([^:]+):/.exec(message)?.[1];
-    const files = [...new Set([...paths, ...(untracked.get(parents.split(" ")[2]) ?? [])])].sort();
+    const [base, , third] = parents.split(" ");
+    const files = [...new Set([...paths, ...(untracked.get(third) ?? [])])].sort();
     return {
       index,
       hash,
       message,
       branch: branch === undefined || branch === "(no branch)" ? null : branch,
+      base: { hash: base, subject: subjects.get(base) ?? "" },
       at: Number(at),
       files: files.slice(0, MAX_CHANGED_FILES),
       fileCount: files.length,
@@ -125,7 +131,7 @@ export async function applyStash(
   return changeFiles(repo, limits, async (): Promise<StashResult> => {
     if (isBusy((await readOperation(repo, limits.signal)).summary)) return { kind: "busy" };
     if (!(await stillSeen(repo, seen, limits.signal))) return { kind: "moved" };
-    if (!(await isAtPlace(repo, seen, limits.signal))) return { kind: "moved" };
+    if (!(await isAtPlace(repo, seen, limits.signal))) return { kind: "moved", head: true };
     const { written, restored, inTheWay } = await planStash(repo, seen.hash, false, limits.signal);
     if (inTheWay.length > 0) return { kind: "overlap", ...firstOf(inTheWay) };
     // By its hash: the numbers can change at any time, because all worktrees share the list.
@@ -171,7 +177,7 @@ export async function branchFromStash(
   return changeFiles(repo, limits, async (): Promise<StashResult> => {
     if (isBusy((await readOperation(repo, limits.signal)).summary)) return { kind: "busy" };
     if (!(await stillSeen(repo, seen, limits.signal))) return { kind: "moved" };
-    if (!(await isAtPlace(repo, seen, limits.signal))) return { kind: "moved" };
+    if (!(await isAtPlace(repo, seen, limits.signal))) return { kind: "moved", head: true };
     await requireNewName(repo, "branch", seen.name, { signal: limits.signal });
     const { base, written, restored, inTheWay } = await planStash(repo, seen.hash, true, limits.signal);
     if (inTheWay.length > 0) return { kind: "overlap", ...firstOf(inTheWay) };

@@ -9,9 +9,9 @@ const NEXT: Record<NonNullable<Problem["next"]>, { text: string; closeLabel: "Ca
   push: { text: "Push again", closeLabel: "Close" },
   "open workspace": { text: "Open workspace", closeLabel: "Cancel" },
   "review force push": { text: "Review force push…", closeLabel: "Cancel" },
-  stash: { text: "Stash changes…", closeLabel: "Close" },
-  merge: { text: "Merge…", closeLabel: "Close" },
-  rebase: { text: "Rebase…", closeLabel: "Close" },
+  stash: { text: "Stash changes…", closeLabel: "Cancel" },
+  merge: { text: "Merge…", closeLabel: "Cancel" },
+  rebase: { text: "Rebase…", closeLabel: "Cancel" },
   resolve: { text: "Resolve", closeLabel: "Close" },
 };
 
@@ -49,11 +49,12 @@ export default function ProblemDialog({ problem, busy = false, onNext, onClose }
             {next && (
               <button
                 type="button"
-                className={`button ${next === "review force push" || next === "rebase" ? "button-outline" : "button-primary"}`}
+                className={`button ${next === "review force push" || next === "stash" || next === "merge" ? "button-outline" : "button-primary"}`}
                 aria-disabled={busy}
                 onClick={() => !busy && onNext?.(next)}
               >
                 {next === "open workspace" && <Icon name="folder" size={14} />}
+                {next === "stash" && <Icon name="stash" size={14} />}
                 {busy ? (next === "open workspace" ? "Opening…" : "Reading…") : NEXT[next].text}
               </button>
             )}

@@ -19,13 +19,17 @@ type Props = {
   title: string;
   /** Whether the menu shows its title, too. */
   showTitle?: boolean;
+  /** For items that name branches. */
+  isWide?: boolean;
+  /** Why items are dimmed that have no note of their own. */
+  notice?: string;
   items: MenuItem[];
   at: Point;
   onClose(): void;
 };
 
 /** A context menu. Closes on Escape, Tab, a click outside, a scroll, and when the panel loses the focus. */
-export default function Menu({ title, showTitle = true, items, at, onClose }: Props) {
+export default function Menu({ title, showTitle = true, isWide = false, notice, items, at, onClose }: Props) {
   const element = useFloating(at, onClose);
 
   function onKeyDown(event: KeyboardEvent): void {
@@ -37,6 +41,8 @@ export default function Menu({ title, showTitle = true, items, at, onClose }: Pr
       Home: 0,
       End: buttons.length - 1,
     };
+    // Enter that is still held from what opened the menu is not for its first item.
+    if (event.key === "Enter" && event.repeat) return event.preventDefault();
     if (event.key === "Escape" || event.key === "Tab") onClose();
     else if (event.key in next) buttons[next[event.key]].focus();
     else return;
@@ -46,7 +52,7 @@ export default function Menu({ title, showTitle = true, items, at, onClose }: Pr
   return (
     <div
       ref={element}
-      className="menu"
+      className={isWide ? "menu menu-wide" : "menu"}
       role="menu"
       aria-label={`Actions for ${title}`}
       onKeyDown={onKeyDown}
@@ -57,6 +63,7 @@ export default function Menu({ title, showTitle = true, items, at, onClose }: Pr
           {title}
         </div>
       )}
+      {notice && <div className="menu-notice">{notice}</div>}
       {items.map(({ icon, text, note, danger, separated, disabled, onSelect }) => (
         <button
           key={text}

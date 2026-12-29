@@ -3,8 +3,20 @@ import type { AppError, RemoteTags, RepoInfo } from "../../protocol";
 import type { PanelHost } from "../host/types";
 import { ask } from "./ask";
 
-/** `warning`: it is done, but not all of it. `detail` is what Git printed. */
-export type ToastMessage = { kind: "done" | "warning" | "failed"; title: string; text?: string; detail?: string };
+/**
+ * `warning`: it is done, but not all of it. `note`: something is not as the user saw it, and nothing was changed.
+ * `detail` is what Git or Orca printed.
+ */
+export type ToastMessage = {
+  kind: "done" | "note" | "warning" | "failed";
+  title: string;
+  text?: string;
+  /** A file to open by hand, with its host. */
+  path?: string;
+  detail?: string;
+  /** Instead of the icon of the kind. */
+  icon?: "refresh" | "file";
+};
 
 /** What refreshing one repository has brought so far, and the messages about it. Lives only as long as the panel. */
 export type RefreshState = {
@@ -105,9 +117,9 @@ export function useRefresh(host: PanelHost, onEnd: () => void): Refresh {
 }
 
 /** What a message says, without the output of Git. */
-export const toastKey = ({ kind, title, text }: ToastMessage) => JSON.stringify([kind, title, text]);
+export const toastKey = ({ kind, title, text, path }: ToastMessage) => JSON.stringify([kind, title, text, path]);
 
-/** A failure or a warning stays until the user dismisses it. */
+/** Any other message stays until the user dismisses it. */
 const withoutDone = (toasts: ToastMessage[]) => toasts.filter(({ kind }) => kind !== "done");
 
 /** `known` with the tag `name` at `objectId`, or without it when that is null. */

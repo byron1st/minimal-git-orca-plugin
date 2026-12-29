@@ -20,6 +20,7 @@ import {
   readHistoryCommit,
   readHistoryCommits,
   readOperation,
+  readResolved,
   type OperationSnapshot,
 } from "./operation";
 import { findRef, invalidName, isRefName, readObjectId } from "./refName";
@@ -120,7 +121,8 @@ async function inspect(repo: Repo, input: Seen, signal?: AbortSignal): Promise<I
   }
   if (parents.length > 1 && !input.mainline) {
     const [first, second] = await Promise.all(parents.slice(0, 2).map((hash) => describeParent(repo, hash, signal)));
-    return { review: { kind: "needsParent", target, parents: [first, second] } };
+    const more = parents.length - 2;
+    return { review: { kind: "needsParent", target, parents: [first, second], ...(more > 0 && { more }) } };
   }
 
   const review = await describeAction(repo, input, { target, bases }, signal);
@@ -169,7 +171,7 @@ async function describeAction(
     case "rebase": {
       const [moving, merges, upstream] = await Promise.all([
         listMoving(repo, commit, signal),
-        listCommits(repo, ["--merges", "--max-count=1", `${commit}..HEAD`, "--"], signal),
+        listCommits(repo, ["--merges", `${commit}..HEAD`, "--"], signal),
         branch === null ? null : readRemoteUpstream(repo, branch, signal),
       ]);
       const isOnTop = bases.includes(commit) && merges.length === 0;
@@ -184,7 +186,7 @@ async function describeAction(
         commits: shown.map((each) => ({ ...each, ...(isOnRemote(each.hash) && { onRemote: true as const }) })),
         commitCount: moving.length,
         ...(upstream && count > 0 && { onRemote: { name: upstream.name, count } }),
-        ...(merges.length > 0 && { flattensMerges: true }),
+        ...(merges.length > 0 && { flattensMerges: merges.length }),
       };
     }
     case "pick":
@@ -217,6 +219,9 @@ const KEEP_LINES = ["-c", "commit.cleanup=scissors"];
 /** With `submodule.recurse`, going back overwrites the changes inside of submodules. */
 const NO_RECURSE = ["-c", "submodule.recurse=false"];
 
+/** Otherwise Git leaves the title of a revert to the editor, and commits a placeholder without one. */
+const REVERT_CONFIG = ["-c", "revert.reference=false"];
+
 /** The user can have configured the opposite of these. */
 const REBASE_CONFIG = ["autoStash", "updateRefs", "rebaseMerges"].flatMap((key) => ["-c", `rebase.${key}=false`]);
 
@@ -248,8 +253,8 @@ async function commandOf(repo: Repo, input: Seen, signal?: AbortSignal): Promise
       return [...keep, ...config, "cherry-pick", "--no-edit", ...parent, commit];
     }
     case "revert":
-      // Git writes the message of a revert, and no line of that starts with a `#`.
-      return [...config, "revert", "--no-edit", ...parent, commit];
+      // With this config, no line of the message that Git writes starts with a `#`.
+      return [...config, ...REVERT_CONFIG, "revert", "--no-edit", ...parent, commit];
     default: {
       const _exhaustive: never = action;
       return _exhaustive;
@@ -297,6 +302,8 @@ async function readMessageRules(repo: Repo, signal?: AbortSignal): Promise<Messa
 /** How the comments start that Git itself puts under a message, after the comment character. */
 const GIT_COMMENTS = [" Conflicts:", " gpg", " -----BEGIN ", " This is a combination of"];
 
+const CONFLICT_LIST = "# Conflicts:";
+
 const startsGitComments = (line: string, comment: string) =>
   GIT_COMMENTS.some((start) => line.startsWith(comment + start));
 
@@ -323,6 +330,38 @@ function canKeepLines(files: OperationSnapshot["files"], kind: InProgress["kind"
   return (
     message.some(isScissors) || (kind !== "rebase" && !message.some((line) => startsGitComments(line, rules.comment)))
   );
+}
+
+/**
+ * What `core.commentChar=auto` does to a stopped merge, cherry-pick or revert. Git puts its list of the conflicts under
+ * the message with a `#`, then picks another character because of that, and commits the list as text. `strip` when
+ * going back to `#` takes out only the list, and `keep` when it would take lines of the user too.
+ */
+function listedConflicts(
+  files: OperationSnapshot["files"],
+  kind: InProgress["kind"],
+  { comment, isAuto }: MessageRules,
+): "strip" | "keep" | null {
+  if (!isAuto || kind === "rebase") return null;
+  const message = files.get("MERGE_MSG") ?? [];
+  // The last one: the message of the user can have such a list from an earlier merge.
+  const at = message.findLastIndex((line) => line.startsWith(CONFLICT_LIST));
+  if (at === -1) return null;
+  // From the scissors on, it is all from Git.
+  const scissors = message.findIndex(isScissors);
+  const own = message.slice(0, scissors === -1 ? at : Math.min(scissors, at));
+  return own.some((line) => line.startsWith(comment)) ? "keep" : "strip";
+}
+
+/** The warning for a commit whose message has ended up with the list of Git. */
+async function keptList(repo: Repo): Promise<Done> {
+  const message = await readGit(repo, ["log", "-1", "--format=%B", "--no-show-signature", "HEAD", "--"]);
+  const lines = message.split("\n");
+  const at = lines.findLastIndex((line) => line.startsWith(CONFLICT_LIST));
+  if (at === -1) return {};
+  const text =
+    "Git left its list of the conflicts in the commit message, because of your settings core.commentChar or commit.cleanup.";
+  return { warning: { code: "git_failed", message: text, detail: toDetail(lines.slice(at).join("\n")) } };
 }
 
 /** The warning for lines of the message that Git has taken for comments and left out of the commit. */
@@ -458,7 +497,7 @@ const COMMANDS: Record<InProgress["kind"], string[]> = {
   merge: ["merge"],
   rebase: [...REBASE_CONFIG, "rebase"],
   cherryPick: ["cherry-pick"],
-  revert: ["revert"],
+  revert: [...REVERT_CONFIG, "revert"],
 };
 
 export async function continueOperation(
@@ -519,9 +558,11 @@ async function step(
     await keepUnseen(repo, operation.kind, verb, before, limits.signal);
     const rules = verb === "abort" ? null : await readMessageRules(repo, limits.signal);
     const keeps = rules !== null && canKeepLines(before.files, operation.kind, rules);
+    const list = verb === "continue" && rules ? listedConflicts(before.files, operation.kind, rules) : null;
     const isCommit = verb === "continue" && (operation.kind === "cherryPick" || operation.kind === "revert");
     const argv = [
       ...(keeps ? KEEP_LINES : []),
+      ...(list === "strip" ? ["-c", "core.commentChar=#"] : []),
       ...NO_RECURSE,
       ...COMMANDS[operation.kind],
       `--${verb}`,
@@ -533,7 +574,8 @@ async function step(
     if (failure?.error.unsettled) throw failure;
     const after = await afterChange(readOperation(repo));
     const isCommitted = verb === "continue" && commitOf(after) !== commitOf(before);
-    const lost = isCommitted && rules && !keeps ? droppedLines(before.files, operation.kind, rules) : {};
+    const dropped = isCommitted && rules && !keeps ? droppedLines(before.files, operation.kind, rules) : {};
+    const lost = isCommitted && list !== null ? await afterChange(keptList(repo)) : dropped;
     const stopped = stoppedBy(ran, after, verb, token);
     if (stopped) return { ...stopped, ...lost };
     const said = failure
@@ -587,14 +629,6 @@ async function keepUnseen(
 function keptCommits(stderr: string): Done {
   const message = "HEAD has moved since this started, so Git left the new commits where they are.";
   return { warning: { code: "git_failed", message, detail: toDetail(stderr) } };
-}
-
-/** The files whose conflicts were resolved since Git stopped. */
-async function readResolved(repo: Repo, signal?: AbortSignal): Promise<Set<string>> {
-  // `mode hash stage`, a tab, and the path.
-  const output = await readGit(repo, ["ls-files", "--resolve-undo", "-z"], { signal });
-  const paths = output.split("\0").filter(Boolean);
-  return new Set(paths.map((entry) => entry.slice(entry.indexOf("\t") + 1)));
 }
 
 /** The files with conflict markers in what Git would commit. Those that the operation did not change are not looked at. */

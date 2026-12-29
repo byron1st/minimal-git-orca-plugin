@@ -35,6 +35,8 @@ type Props = {
   onStash(): void;
   onStopped(problem?: Problem): void;
   onCreateBranch(): void;
+  /** A merge has made this commit. */
+  onMerged(commit: string): void;
   onOffer(next: "stash" | "merge" | "rebase" | "resolve"): void;
   onClose(): void;
 };
@@ -42,7 +44,7 @@ type Props = {
 /** The dialog of an action, and the problem that it ran into. */
 export default function RefDialog(props: Props) {
   const { host, workspaceId, subjectOf, onChanged, onRefresh, onAddRemote, onRemoteTags, say, onClose } = props;
-  const { onSettings, onStash, onStopped, onCreateBranch, onOffer } = props;
+  const { onSettings, onStash, onStopped, onCreateBranch, onMerged, onOffer } = props;
   const work = useDialogWork({ onChanged, say, onClose });
   // What the user looks at stays as it is until they review it again, also when the graph behind it changes.
   const [seen, setSeen] = useState({ action: props.action, state: props.state, remoteTags: props.remoteTags });
@@ -115,20 +117,29 @@ export default function RefDialog(props: Props) {
           onSettings={onSettings}
           onStash={onStash}
           onCreateBranch={onCreateBranch}
+          onMerged={onMerged}
+          say={say}
           onStopped={onStopped}
         />
       );
     case "stashSave":
       // It counts what there is now: the offer that led here can be newer than what the panel had read.
-      return <StashSaveDialog {...common} state={props.state} onStopped={onStopped} />;
+      return <StashSaveDialog {...common} state={props.state} onStopped={onStopped} say={say} />;
     case "stashApply":
       return (
-        <StashApplyDialog {...common} state={state} entry={action.entry} drop={action.drop} onStopped={onStopped} />
+        <StashApplyDialog
+          {...common}
+          state={state}
+          entry={action.entry}
+          drop={action.drop}
+          onStopped={onStopped}
+          say={say}
+        />
       );
     case "stashDrop":
-      return <StashDropDialog {...common} state={state} entry={action.entry} onStopped={onStopped} />;
+      return <StashDropDialog {...common} state={state} entry={action.entry} onStopped={onStopped} say={say} />;
     case "stashBranch":
-      return <StashBranchDialog {...common} state={state} entry={action.entry} onStopped={onStopped} />;
+      return <StashBranchDialog {...common} state={state} entry={action.entry} onStopped={onStopped} say={say} />;
     default:
       break;
   }

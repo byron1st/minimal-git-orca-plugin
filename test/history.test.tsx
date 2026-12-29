@@ -67,7 +67,6 @@ const enabled = (name: string) =>
 async function continueOperation(name: "merge" | "cherry-pick"): Promise<void> {
   await enabled(`Continue ${name}`);
   await click(`Continue ${name}`);
-  await confirm("Continue");
 }
 
 /** Cherry-picks the commit of the graph with this subject, and waits for the conflicts. */
@@ -134,7 +133,7 @@ test("a rebase that conflicts skips one commit and goes on with the next", async
 
   await chooseOnLabel("main", /^Rebase current branch onto this/);
   await confirm("Rebase");
-  await screen.findByRole("heading", { name: "Rebasing onto main" }, SLOW);
+  await screen.findByRole("heading", { name: "Rebasing topic onto main" }, SLOW);
   await click("Skip…");
   await confirm("Skip commit");
 
@@ -153,9 +152,8 @@ test("a stash that is popped into a conflict is resolved and stays in the list",
   await openPanel(repo);
 
   await click(/^Stashes/);
-  await click(/^Actions for On main: work in progress/);
+  await click("Actions for work in progress");
   fireEvent.click(screen.getByRole("menuitem", { name: /^Apply and delete/ }));
-  await confirm("Apply and delete");
 
   await screen.findByRole("heading", { name: "1 file has unresolved conflicts" }, SLOW);
   expect(screen.getByText(/it is still in Stashes/i)).toBeTruthy();
@@ -243,7 +241,7 @@ test("a skip that dropped its commit is not told as one that could not skip", as
   await openPanel(repo);
   await chooseOnLabel("main", /^Rebase current branch onto this/);
   await confirm("Rebase");
-  await screen.findByRole("heading", { name: "Rebasing onto main" }, SLOW);
+  await screen.findByRole("heading", { name: "Rebasing topic onto main" }, SLOW);
   await click("Skip…");
   await confirm("Skip commit");
 
@@ -271,7 +269,6 @@ test("between two commits of a rebase no skip is offered, and Continue applies w
   expect(document.querySelector(".commit-chip")).toBeNull();
 
   await click("Continue rebase");
-  await confirm("Continue");
   await screen.findByText("Rebased onto main", {}, SLOW);
   expect(repo.git("log", "--format=%s", "main..topic")).toContain("second on topic");
 }, 60_000);
@@ -288,7 +285,7 @@ test("a cherry-pick resolved to what the branch has says that nothing is left, a
   await screen.findByRole("heading", { name: "Nothing left to commit" }, SLOW);
   expect(screen.getByText(/resolved the conflicts to what main already has/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Continue cherry-pick" })).toBeNull();
-  await click("Skip…");
+  await click("Skip commit…");
   await confirm("Skip commit");
 
   await screen.findByText("Skipped the commit", {}, SLOW);

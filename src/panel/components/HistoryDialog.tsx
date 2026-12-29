@@ -2,9 +2,12 @@ import { useId, useState } from "react";
 import type { HistoryAction, HistoryParent, HistoryReview, RepoState } from "../../protocol";
 import type { PanelHost } from "../host/types";
 import { describeFailure, useStart, type DialogWork, type Problem } from "../state/dialogWork";
-import { busyProblem, stoppedProblem, type InProgress } from "../state/operation";
-import Dialog, { CommitChip } from "./Dialog";
+import { busyProblem, nameAt, stoppedProblem, type InProgress } from "../state/operation";
+import type { ToastMessage } from "../state/refresh";
+import CommitList from "./CommitList";
+import Dialog, { Caution, CommitChip, Words } from "./Dialog";
 import FileList from "./FileList";
+import Icon, { type IconName } from "./Icon";
 import ProblemDialog from "./ProblemDialog";
 
 type Props = {
@@ -22,6 +25,9 @@ type Props = {
   onSettings(): void;
   onStash(): void;
   onCreateBranch(): void;
+  /** A merge has made this commit. */
+  onMerged(commit: string): void;
+  say(toast: ToastMessage): void;
   /** Goes to the conflicts, with why it stopped unless that is what Git does for the user. */
   onStopped(problem?: Problem): void;
   onClose(): void;
@@ -53,25 +59,28 @@ const WORDS: Record<HistoryAction, Words> = {
 /** Which side of a merge commit a cherry-pick or a revert takes: what `added` has and `base` has not. */
 type Choice = { mainline: 1 | 2; added: string; base: string };
 
-/** `-m 1` compares with the first parent, so it takes what the second one added, and the other way round. */
-function choicesOf([first, second]: [HistoryParent, HistoryParent]): [Choice, Choice] {
+/**
+ * `-m 1` compares with the first parent, so it takes what the second one added, and the other way round. The changes of
+ * all further parents come with both.
+ */
+function choicesOf([first, second]: [HistoryParent, HistoryParent], more = 0): [Choice, Choice] {
+  const others = more === 0 ? "" : ` and ${more === 1 ? "1 other parent" : `${more} other parents`}`;
   const titleOf = ({ hash, subject }: HistoryParent) => `${hash.slice(0, 7)} ${subject}`;
   const nameOf = (parent: HistoryParent) => parent.name ?? titleOf(parent);
   return [
-    { mainline: 1, added: nameOf(second), base: titleOf(first) },
-    { mainline: 2, added: nameOf(first), base: titleOf(second) },
+    { mainline: 1, added: nameOf(second) + others, base: titleOf(first) },
+    { mainline: 2, added: nameOf(first) + others, base: titleOf(second) },
   ];
 }
 
 /** Reviews a history action, then runs it after the user confirms. */
 export default function HistoryDialog(props: Props) {
   const { host, workspaceId, state, action, commit, name, targetRef, work } = props;
-  const { onChanged, onSettings, onStash, onCreateBranch, onStopped, onClose } = props;
-  const [review, setReview] = useState<Exclude<HistoryReview, { kind: "busy" }> | null>(null);
+  const { onChanged, onSettings, onStash, onCreateBranch, onMerged, onStopped, onClose, say } = props;
+  const [review, setReview] = useState<Exclude<HistoryReview, { kind: "busy" | "moved" }> | null>(null);
   const [noFf, setNoFf] = useState(false);
-  /** The side that the radio buttons are on, and the one that was confirmed with them. */
-  const [picked, setPicked] = useState<Choice | null>(null);
-  const [choice, setChoice] = useState<Choice | null>(null);
+  /** Which parent of a merge commit the action compares with. */
+  const [mainline, setMainline] = useState<1 | 2>(1);
   const groupId = useId();
   const branch = state.head.kind === "branch" ? state.head.name : null;
   const current = branch ?? "HEAD";
@@ -91,15 +100,27 @@ export default function HistoryDialog(props: Props) {
         ? `${current} has no commits to move onto ${name}`
         : `Nothing to ${words.action}`;
 
-  async function load(mainline?: 1 | 2): Promise<void> {
-    const result = await work.read(host.request("history.review", { ...seen, ...(mainline && { mainline }) }));
+  async function load(): Promise<void> {
+    const result = await work.read(host.request("history.review", seen));
     if (!result.ok) return work.fail(describeFailure(result.error, { action: words.action, done: words.done }));
     if (result.value.kind === "nothing") return work.finish(nothing);
     // These say that the repository is not as the panel last read it, and what they offer goes by that.
     const { kind } = result.value;
     if (kind === "moved" || kind === "dirty" || kind === "busy") onChanged();
+    if (result.value.kind === "moved") return sayMoved();
     if (result.value.kind === "busy") return work.fail(busyProblem(state));
     setReview(result.value);
+  }
+
+  function sayMoved(): void {
+    // The user can have closed this one, and opened another.
+    if (work.isOpen()) onClose();
+    say({
+      kind: "note",
+      icon: "refresh",
+      title: "The repository has changed",
+      text: "Nothing was changed. Look at the graph, then try again.",
+    });
   }
 
   useStart(true, () => void load());
@@ -116,56 +137,7 @@ export default function HistoryDialog(props: Props) {
     );
   }
 
-  if (review.kind === "needsParent") {
-    const { target, parents } = review;
-    return (
-      <Dialog
-        key="parent"
-        title={`${words.title} which side of this merge?`}
-        buttons={
-          <button
-            type="button"
-            className="button button-primary"
-            aria-disabled={picked === null}
-            onClick={() => {
-              if (picked === null) return;
-              setChoice(picked);
-              setReview(null);
-              void load(picked.mainline);
-            }}
-          >
-            Continue
-          </button>
-        }
-        onClose={onClose}
-      >
-        <CommitChip hash={target.hash} subject={target.subject} />
-        <div role="radiogroup" className="choices" aria-labelledby={groupId}>
-          <p id={groupId}>
-            {action === "revert" ? "Undo on" : "Copy to"} {current}
-          </p>
-          {choicesOf(parents).map((each) => (
-            <label key={each.mainline} className="choice">
-              <input
-                type="radio"
-                name="mainline"
-                checked={picked?.mainline === each.mainline}
-                onChange={() => setPicked(each)}
-              />
-              <span>
-                What {each.added} added
-                <span className="choice-note">
-                  {action === "revert" ? "Goes back to" : "Compared with"} {each.base}
-                </span>
-              </span>
-            </label>
-          ))}
-        </div>
-      </Dialog>
-    );
-  }
-
-  if (review.kind !== "ready") {
+  if (review.kind !== "ready" && review.kind !== "needsParent") {
     return (
       <Blocked review={review} words={words} name={name} onSettings={onSettings} onStash={onStash} onClose={onClose} />
     );
@@ -176,7 +148,7 @@ export default function HistoryDialog(props: Props) {
       host.request(`history.${action}`, {
         ...seen,
         ...(noFf && { noFf: true }),
-        ...(choice && { mainline: choice.mainline }),
+        ...(review.kind === "needsParent" && { mainline }),
       }),
     );
     if (!result.ok) {
@@ -184,7 +156,9 @@ export default function HistoryDialog(props: Props) {
     }
     switch (result.value.kind) {
       case "done": {
-        const n = review.commitCount;
+        const n = review.kind === "ready" ? review.commitCount : 1;
+        // After a fast-forward, the commit is one that the graph had before.
+        if (action === "merge" && result.value.commit !== commit && work.isOpen()) onMerged(result.value.commit);
         const title =
           action === "merge"
             ? `Merged ${name}`
@@ -204,10 +178,7 @@ export default function HistoryDialog(props: Props) {
       case "nothing":
         return work.finish(nothing);
       case "moved":
-        return work.fail({
-          title: "The repository has changed",
-          text: "Nothing was changed. Look at the graph, then try again.",
-        });
+        return sayMoved();
       case "busy":
         return work.fail(busyProblem(state));
       case "dirty":
@@ -215,6 +186,8 @@ export default function HistoryDialog(props: Props) {
       case "noIdentity":
       case "detachedRebase":
       case "needsParent":
+        // Without the dialog, nothing else tells that it did not run.
+        if (!work.isOpen()) return work.fail(refusalOf(result.value, words));
         return setReview(result.value);
       default: {
         const _exhaustive: never = result.value;
@@ -224,6 +197,67 @@ export default function HistoryDialog(props: Props) {
   };
 
   const busy = work.busy !== null;
+  const icon = { merge: "merge", rebase: "rebase", pick: "pick", revert: "revert" }[action] as IconName;
+  const buttonsOf = (isDetached: boolean) => (
+    <>
+      {isDetached && (
+        <button
+          type="button"
+          className="button button-outline"
+          aria-disabled={busy}
+          onClick={() => !busy && onCreateBranch()}
+        >
+          Create branch…
+        </button>
+      )}
+      <button type="button" className="button button-primary" aria-disabled={busy} onClick={() => !busy && void run()}>
+        {!isDetached && <Icon name={icon} size={14} />}
+        {busy ? "Working…" : words.title}
+      </button>
+    </>
+  );
+  const noBranch = (
+    <Caution>No branch is current, so the new commit will not belong to one. Create a branch first to keep it.</Caution>
+  );
+
+  if (review.kind === "needsParent") {
+    const { target, parents, more } = review;
+    return (
+      <Dialog
+        key="parent"
+        title={`${words.title} which side of this merge?`}
+        locked={work.busy === "changing"}
+        buttons={buttonsOf(branch === null)}
+        onClose={onClose}
+      >
+        <CommitChip hash={target.hash} subject={target.subject} />
+        <fieldset className="scope">
+          <legend>
+            {action === "revert" ? "Undo on" : "Copy to"} {current}
+          </legend>
+          {choicesOf(parents, more).map((each) => (
+            <label key={each.mainline} className="option">
+              <input
+                type="radio"
+                name={groupId}
+                checked={mainline === each.mainline}
+                disabled={busy}
+                onChange={() => setMainline(each.mainline)}
+              />
+              <span>
+                What {each.added} added
+                <span className="option-note">
+                  {action === "revert" ? "Goes back to" : "Compared with"} {each.base}
+                </span>
+              </span>
+            </label>
+          ))}
+        </fieldset>
+        {branch === null && noBranch}
+      </Dialog>
+    );
+  }
+
   const isFastForward = review.fastForward === true && !noFf;
   // A fast-forward makes no commit that could be lost.
   const isDetached = review.detached === true && !isFastForward;
@@ -236,81 +270,87 @@ export default function HistoryDialog(props: Props) {
         : action === "pick"
           ? `Cherry-pick onto ${current}?`
           : `Revert ${commit.slice(0, 7)}?`;
+  /** Where the commit is, when a branch ends there. */
+  const home = nameAt(state, commit) === commit.slice(0, 7) ? null : nameAt(state, commit);
   const onOrigin = review.onRemote && onRemoteOf(review.onRemote.name, state.remotes);
   return (
     <Dialog
       key="ready"
       title={title}
       locked={work.busy === "changing"}
-      buttons={
-        <>
-          {isDetached && (
-            <button type="button" className="button button-outline" aria-disabled={busy} onClick={onCreateBranch}>
-              Create branch…
-            </button>
-          )}
-          <button
-            type="button"
-            className="button button-primary"
-            aria-disabled={busy}
-            onClick={() => !busy && void run()}
-          >
-            {busy ? "Working…" : words.title}
-          </button>
-        </>
-      }
+      buttons={buttonsOf(isDetached)}
       onClose={onClose}
     >
-      <p>{summaryOf(review, { action, name, current, choice })}</p>
-      {review.commits.map((each) => (
-        <CommitChip
-          key={each.hash}
-          hash={each.hash}
-          subject={each.subject}
-          note={each.onRemote && onOrigin ? `on ${onOrigin}` : undefined}
+      {action === "merge" || action === "rebase" ? (
+        <CommitList
+          // The title does not name the target on a detached HEAD.
+          title={`${action === "merge" ? "Adds" : "Moves"} ${countOf(review.commitCount)}${isDetached ? ` from ${name}` : ""}`}
+          list={{ commits: review.commits, total: review.commitCount }}
+          noteOf={({ author, onRemote }) =>
+            action === "merge" ? author : onRemote && onOrigin ? `on ${onOrigin}` : ""
+          }
+          more="And"
         />
-      ))}
-      {review.commitCount > review.commits.length && <p>And {review.commitCount - review.commits.length} more</p>}
-      {action === "merge" && !review.fastForward && <p>Both branches have new commits, so Git makes a merge commit.</p>}
-      {review.flattensMerges && (
-        <p className="dialog-warning">Merge commits go away. The commits they joined end up in one line.</p>
+      ) : (
+        <>
+          <CommitChip hash={review.target.hash} subject={review.target.subject} />
+          <p>
+            <Words
+              text={
+                action === "pick"
+                  ? `A copy of this commit is added to ${branch === null ? "HEAD" : "your current branch"}. The original stays ${home ? `on ${home}` : "where it is"}.`
+                  : `A new commit on ${current} undoes these changes. The original stays in the history.`
+              }
+            />
+          </p>
+        </>
+      )}
+      {action === "merge" && !review.fastForward && !isDetached && (
+        <p className="dialog-note">Both branches have new commits, so Git makes a merge commit.</p>
+      )}
+      {review.flattensMerges !== undefined && (
+        <Caution>
+          {review.flattensMerges === 1
+            ? "1 merge commit goes away. The commits it joined end up in one line."
+            : `${review.flattensMerges} merge commits go away. The commits they joined end up in one line.`}
+        </Caution>
       )}
       {review.onRemote && (
-        <p className="dialog-warning">
+        <Caution>
           {alreadyOn(review.onRemote.count, review.commitCount)} already on {onOrigin}, so the next push will need a
           force push.
-        </p>
+        </Caution>
       )}
-      {action === "rebase" && <p className="dialog-note">Other branches stay where they are.</p>}
-      {isDetached && (
-        <p className="dialog-warning">
-          No branch is current, so the new commit will not belong to one. Create a branch first to keep it.
-        </p>
+      {action === "rebase" && review.flattensMerges === undefined && (
+        <p className="dialog-note">Other branches stay where they are.</p>
       )}
+      {isDetached && noBranch}
       {review.fastForward && (
-        <div role="radiogroup" className="choices" aria-labelledby={groupId}>
-          <p id={groupId}>How to merge</p>
-          <label className="choice">
-            <input type="radio" name="ff" checked={!noFf} onChange={() => setNoFf(false)} />
+        <fieldset className="scope">
+          <legend>How to merge</legend>
+          <label className="option">
+            <input type="radio" name={groupId} checked={!noFf} disabled={busy} onChange={() => setNoFf(false)} />
             <span>
               Fast-forward
-              <span className="choice-note">
+              <span className="option-note">
                 {current} moves to {name}, with no extra commit
               </span>
             </span>
           </label>
-          <label className="choice">
-            <input type="radio" name="ff" checked={noFf} onChange={() => setNoFf(true)} />
+          <label className="option">
+            <input type="radio" name={groupId} checked={noFf} disabled={busy} onChange={() => setNoFf(true)} />
             <span>
               Always create a merge commit
-              <span className="choice-note">The merge stays visible in the graph</span>
+              <span className="option-note">The merge stays visible in the graph</span>
             </span>
           </label>
-        </div>
+        </fieldset>
       )}
     </Dialog>
   );
 }
+
+const countOf = (count: number) => (count === 1 ? "1 commit" : `${count.toLocaleString("en-US")} commits`);
 
 /** The remote of a remote branch such as `origin/main`. The name of a remote can contain `/`. */
 function onRemoteOf(branch: string, remotes: string[]): string {
@@ -323,27 +363,26 @@ function alreadyOn(count: number, all: number): string {
   return count === 1 ? "1 of them is" : `${count} of them are`;
 }
 
-function summaryOf(
-  review: Extract<HistoryReview, { kind: "ready" }>,
-  { action, name, current, choice }: { action: HistoryAction; name: string; current: string; choice: Choice | null },
-): string {
-  const n = review.commitCount;
-  const commits = n === 1 ? "1 commit" : `${n} commits`;
-  switch (action) {
-    case "merge":
-      // The title does not name the target on a detached HEAD.
-      return `Adds ${commits} from ${name}`;
-    case "rebase":
-      return `Moves ${commits}`;
-    case "pick":
-      if (choice) return `Copies what ${choice.added} added, compared with ${choice.base}.`;
-      return `A copy of this commit is added to ${review.detached ? "HEAD" : "your current branch"}. The original stays where it is.`;
-    case "revert":
-      if (choice)
-        return `A new commit on ${current} undoes what ${choice.added} added. It goes back to ${choice.base}.`;
-      return `A new commit on ${current} undoes these changes. The original stays in the history.`;
+/** What `Blocked` says, as a message for when the dialog was closed in the meantime. */
+function refusalOf(
+  review: Extract<HistoryReview, { kind: "dirty" | "ignored" | "noIdentity" | "detachedRebase" | "needsParent" }>,
+  { action }: Words,
+): Problem {
+  const title = `The ${action} did not start`;
+  const textOf = (reason: string) => `${reason} Nothing was changed.`;
+  switch (review.kind) {
+    case "dirty":
+      return { title, text: textOf("These files have uncommitted changes."), files: review.files };
+    case "ignored":
+      return { title, text: textOf("Git would overwrite these ignored files."), files: review.files };
+    case "noIdentity":
+      return { title, text: textOf("This repository has no user name or email to put on a commit.") };
+    case "detachedRebase":
+      return { title, text: textOf("Rebase needs a current branch.") };
+    case "needsParent":
+      return { title, text: textOf("This is a merge commit, and a side of it has to be chosen first.") };
     default: {
-      const _exhaustive: never = action;
+      const _exhaustive: never = review;
       return _exhaustive;
     }
   }
@@ -358,7 +397,7 @@ function Blocked({
   onStash,
   onClose,
 }: {
-  review: Exclude<HistoryReview, { kind: "ready" | "needsParent" | "busy" }>;
+  review: Exclude<HistoryReview, { kind: "ready" | "needsParent" | "busy" | "moved" }>;
   words: Words;
   name: string;
   onSettings(): void;
@@ -370,6 +409,8 @@ function Blocked({
       <p>{text}</p>
     </Dialog>
   );
+  // A rebase also writes the commits that it moves, and a revert what was there before.
+  const adds = words.kind === "merge" || words.kind === "cherryPick";
   switch (review.kind) {
     case "dirty":
       return (
@@ -378,6 +419,7 @@ function Blocked({
           title="Stash your changes first"
           buttons={
             <button type="button" className="button button-primary" onClick={onStash}>
+              <Icon name="stash" size={14} />
               Stash changes…
             </button>
           }
@@ -392,10 +434,16 @@ function Blocked({
       );
     case "ignored":
       return (
-        <Dialog key={review.kind} title="Ignored files are in the way" closeLabel="Close" onClose={onClose}>
+        <Dialog
+          key={review.kind}
+          title={`${adds ? name : words.doing} would overwrite ignored files`}
+          closeLabel="Close"
+          onClose={onClose}
+        >
           <p>
-            Git would overwrite or delete these ignored files. Move or rename them, then {words.action} again. Nothing
-            was changed.
+            Git ignores your copies of these files, but{" "}
+            {adds ? `${name} adds them` : `the ${words.action} writes there`}. Move or rename yours, then {words.action}{" "}
+            again. Nothing was changed.
           </p>
           <FileList files={review.files} truncated={review.filesTruncated} label="Ignored files" />
         </Dialog>
@@ -407,6 +455,7 @@ function Blocked({
           title="Git needs your name and email"
           buttons={
             <button type="button" className="button button-primary" onClick={onSettings}>
+              <Icon name="settings" size={14} />
               Open settings
             </button>
           }
@@ -435,8 +484,6 @@ function Blocked({
       );
     case "nothing":
       return cannot("There is nothing to do.");
-    case "moved":
-      return cannot("The branch or the target has changed. Nothing was changed. Look at the graph, then try again.");
     case "detachedRebase":
       return cannot("Rebase needs a current branch.");
     default: {

@@ -133,11 +133,19 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
     });
     return { ...serve(ordersApi()), "head.switch": refuse, "branch.update": refuse };
   },
-  "update-diverged": () => ({
-    ...serve(ordersApi()),
-    "branch.update": async () =>
-      ok({ kind: "diverged", ahead: 2, behind: 1, detail: "fatal: Not possible to fast-forward, aborting." }),
-  }),
+  /** Someone has pushed a commit to `feature/webhook-retry`: that of `hotfix/mask-tokens`. */
+  "update-diverged": () => {
+    const orders = ordersApi();
+    const { commit } = orders.state.branches[3];
+    const remoteBranches = orders.state.remoteBranches.map((each) =>
+      each.branch === "feature/webhook-retry" ? { ...each, commit } : each,
+    );
+    return {
+      ...serve({ ...orders, state: { ...orders.state, remoteBranches } }),
+      "branch.update": async () =>
+        ok({ kind: "diverged", ahead: 2, behind: 1, detail: "fatal: Not possible to fast-forward, aborting." }),
+    };
+  },
   /** Someone else is faster than the user. */
   moved: () => ({
     ...serve(ordersApi()),
@@ -250,7 +258,14 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
   rebasing: () => {
     const orders = detachedOrdersApi();
     const onto = orders.state.branches[1].commit;
-    const operation = { kind: "rebase" as const, onto, step: 2, total: 3, conflicts: 1 };
+    const operation = {
+      kind: "rebase" as const,
+      onto,
+      branch: "feature/webhook-retry",
+      step: 2,
+      total: 3,
+      conflicts: 1,
+    };
     return serve({ ...orders, state: { ...orders.state, operation } });
   },
   /** A cherry-pick of `hotfix/mask-tokens` that would change nothing. */

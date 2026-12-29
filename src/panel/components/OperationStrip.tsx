@@ -22,12 +22,19 @@ export default function OperationStrip({ operation, state, onResolve, ref }: Pro
         : operation.conflicts === 1
           ? "1 file to resolve"
           : `${operation.conflicts} files to resolve`;
+  const step = operation.kind === "rebase" && operation.step > 0 && `Commit ${operation.step} of ${operation.total} · `;
+  const title = stripOf(operation, state);
   return (
     <div role="status" className="stale operation-strip">
-      <Icon name="warning" size={14} />
+      <Icon name="warning" />
       <span className="stale-text">
-        <strong>{stripOf(operation, state)}</strong>
-        <span>{files}</span>
+        <strong className="ellipsis" title={title}>
+          {title}
+        </strong>
+        <span className="ellipsis">
+          {step}
+          {files}
+        </span>
       </span>
       {canResolve && (
         <button ref={ref} type="button" className="button button-outline" onClick={() => onResolve()}>

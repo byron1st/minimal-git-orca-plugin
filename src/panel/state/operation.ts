@@ -1,4 +1,4 @@
-import type { AppError, ConflictKind, OperationRead, OperationSummary, RepoState } from "../../protocol";
+import type { AppError, ConflictFile, OperationRead, OperationSummary, RepoState } from "../../protocol";
 import type { Problem } from "./dialogWork";
 
 export function busyNote(state: RepoState): string | undefined {
@@ -82,12 +82,23 @@ export function nameAt({ branches }: RepoState, hash: string): string {
   return name ?? hash.slice(0, 7);
 }
 
+/** Without the branch when HEAD was detached. */
+export const rebasing = ({ branch, onto }: Extract<OperationSummary, { kind: "rebase" }>, state: RepoState) =>
+  `Rebasing ${branch === null ? "" : `${branch} `}onto ${nameAt(state, onto)}`;
+
+/** What the actions of a menu wait for that an operation dims. */
+export function waitNote({ operation }: RepoState): string | undefined {
+  if (!operation) return undefined;
+  if (operation.kind === "conflicts") return "Dimmed actions wait until the conflicts are resolved.";
+  return `Dimmed actions wait until ${operation.kind === "am" ? "" : "the "}${nameOfOperation(operation)} ends.`;
+}
+
 export function stripOf(operation: OperationSummary, state: RepoState): string {
   switch (operation.kind) {
     case "merge":
       return `Merging ${nameAt(state, operation.target)}`;
     case "rebase":
-      return `Rebasing onto ${nameAt(state, operation.onto)} · ${operation.step} of ${operation.total}`;
+      return rebasing(operation, state);
     case "cherryPick":
       // Between two commits there is none to name.
       return operation.commit ? `Cherry-picking ${operation.commit.slice(0, 7)}` : titleOfOperation(operation);
@@ -127,14 +138,14 @@ export function sidesOf({ summary, ours, theirs }: OperationRead): { ours: Side;
   return { ours: sideOf(ours), theirs: { name: before, place: before } };
 }
 
-export function kindOfConflict(kind: ConflictKind, { ours, theirs }: { ours: Side; theirs: Side }): string {
+export function kindOfConflict({ kind, binary }: ConflictFile, { ours, theirs }: { ours: Side; theirs: Side }): string {
   // What a revert brings in is a state of the past, where nothing was "deleted" or "added".
   const isPast = theirs.place.startsWith("before ");
   switch (kind) {
     case "bothModified":
-      return "Changed on both sides";
+      return binary ? "Binary, changed on both sides" : "Changed on both sides";
     case "bothAdded":
-      return "Added on both sides";
+      return binary ? "Binary, added on both sides" : "Added on both sides";
     case "deletedByUs":
       return `Deleted ${ours.place}`;
     case "deletedByThem":

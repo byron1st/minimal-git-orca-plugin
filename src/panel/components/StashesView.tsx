@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 import type { AppError, RepoState, StashEntry, StashList } from "../../protocol";
 import type { PanelHost } from "../host/types";
 import { ask } from "../state/ask";
-import { busyNote } from "../state/operation";
+import { busyNote, waitNote } from "../state/operation";
+import { titleOfStash } from "../state/targets";
 import Age from "./Age";
 import FilePath from "./FilePath";
 import { useNow } from "./hooks";
@@ -22,6 +23,14 @@ type Props = {
 };
 
 const counted = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
+
+/**
+ * The focus comes back to these buttons after an apply. An Enter that is still held, like the end of a double click,
+ * would then apply the stash again, and say that nothing was applied.
+ */
+function dropHeldEnter(event: KeyboardEvent): void {
+  if (event.repeat && event.key === "Enter") event.preventDefault();
+}
 
 /** The fourth tab: the stashes of this repository. */
 export default function StashesView({ host, workspaceId, repoName, state, onSave, onApply, onBranch, onDrop }: Props) {
@@ -93,11 +102,15 @@ export default function StashesView({ host, workspaceId, repoName, state, onSave
         </p>
       )}
       {list && list.entries.length === 0 && (
-        <p className="muted">No stashes. Stash uncommitted changes to set them aside and bring them back later.</p>
+        <div className="notice">
+          <Icon name="stash" size={22} />
+          <h2>No stashes</h2>
+          <p>Stash uncommitted changes to set them aside and bring them back later.</p>
+        </div>
       )}
       <ul className="stash-list">
         {list?.entries.map((entry) => (
-          <li key={entry.hash}>
+          <li key={entry.hash} className={menu?.entry.hash === entry.hash ? "row-marked" : undefined}>
             <button
               type="button"
               className="stash-row"
@@ -105,7 +118,9 @@ export default function StashesView({ host, workspaceId, repoName, state, onSave
               onClick={() => setOpen(open === entry.hash ? null : entry.hash)}
             >
               <Icon name={open === entry.hash ? "chevronDown" : "chevronRight"} size={14} />
-              <span className="ellipsis">{entry.message}</span>
+              <span className="ellipsis" title={titleOfStash(entry)}>
+                {titleOfStash(entry)}
+              </span>
               <span className="muted">
                 {entry.branch ?? "detached"} · <Age at={entry.at} now={now} /> ·{" "}
                 {counted(entry.fileCount, "file", "files")}
@@ -114,7 +129,7 @@ export default function StashesView({ host, workspaceId, repoName, state, onSave
             <button
               type="button"
               className="icon-button"
-              aria-label={`Actions for ${entry.message}`}
+              aria-label={`Actions for ${titleOfStash(entry)}`}
               onClick={(event) => {
                 const { left, bottom } = event.currentTarget.getBoundingClientRect();
                 setMenu({ at: { x: left, y: bottom + 4 }, entry });
@@ -136,7 +151,8 @@ export default function StashesView({ host, workspaceId, repoName, state, onSave
                   type="button"
                   className="button button-outline"
                   aria-disabled={Boolean(blocked)}
-                  onClick={() => !blocked && onApply(entry, false)}
+                  onKeyDown={dropHeldEnter}
+                  onClick={(event) => event.detail < 2 && !blocked && onApply(entry, false)}
                 >
                   Apply
                 </button>
@@ -144,7 +160,8 @@ export default function StashesView({ host, workspaceId, repoName, state, onSave
                   type="button"
                   className="button button-outline"
                   aria-disabled={Boolean(blocked)}
-                  onClick={() => !blocked && onApply(entry, true)}
+                  onKeyDown={dropHeldEnter}
+                  onClick={(event) => event.detail < 2 && !blocked && onApply(entry, true)}
                 >
                   Apply and delete
                 </button>
@@ -154,29 +171,30 @@ export default function StashesView({ host, workspaceId, repoName, state, onSave
         ))}
       </ul>
       {list?.truncated && <p className="muted">Older stashes are not listed here.</p>}
-      <p className="muted">Every worktree of {repoName} shares these stashes.</p>
+      {list?.entries.length !== 0 && <p className="muted">Every worktree of {repoName} shares these stashes.</p>}
       {menu && (
         <Menu
-          title={menu.entry.message}
+          title={titleOfStash(menu.entry)}
+          showTitle={false}
+          notice={waitNote(state)}
           items={[
             {
-              icon: "stash",
+              icon: "check",
               text: "Apply",
-              note: blocked ?? "Keeps the stash",
+              note: blocked ? undefined : "Keeps the stash",
               disabled: Boolean(blocked),
               onSelect: () => onApply(menu.entry, false),
             },
             {
-              icon: "stash",
+              icon: "download",
               text: "Apply and delete",
-              note: blocked ?? "Keeps it if files conflict",
+              note: blocked ? undefined : "Keeps it if files conflict",
               disabled: Boolean(blocked),
               onSelect: () => onApply(menu.entry, true),
             },
             {
               icon: "branch",
-              text: "Create branch from stash…",
-              note: blocked,
+              text: `Create branch from stash${blocked ? "" : "…"}`,
               disabled: Boolean(blocked),
               onSelect: () => onBranch(menu.entry),
             },

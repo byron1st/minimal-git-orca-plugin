@@ -27,11 +27,14 @@ export type HistoryAnswers = {
 const ok = <T>(value: T): Result<T> => ({ ok: true, value });
 const hoursAgo = (hours: number) => Math.floor(Date.now() / 1000) - hours * 3600;
 
+/** Where the stashes of the design screen start. */
+const BASE = { hash: "2e91c05".padEnd(40, "0"), subject: "Return 409 on duplicate order keys" };
+
 /** The conflicts of the design screens. An operation with `n` conflicts has the first `n`. */
 const CONFLICTS: ConflictFile[] = [
   { path: "internal/webhook/sender.go", kind: "bothModified" },
   { path: "docs/webhooks.md", kind: "deletedByThem" },
-  { path: "assets/flow.png", kind: "bothModified" },
+  { path: "assets/flow.png", kind: "bothModified", binary: true },
 ];
 
 /** In-memory merge, rebase, cherry-pick, revert, conflicts and stashes for the panel. */
@@ -41,6 +44,7 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
     hash: `${index}`.padEnd(40, "a"),
     message: `WIP on ${repository.state.head.kind === "branch" ? repository.state.head.name : "HEAD"}`,
     branch: repository.state.head.kind === "branch" ? repository.state.head.name : null,
+    base: BASE,
     at: hoursAgo(2),
     files: ["internal/webhook/sender.go"],
     fileCount: 1,
@@ -48,6 +52,9 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
   const operation = repository.state.operation;
   let files =
     operation && operation.kind !== "am" && operation.kind !== "bisect" ? CONFLICTS.slice(0, operation.conflicts) : [];
+
+  /** Two were resolved before the panel was opened, as on the design screens. */
+  let resolved = operation?.kind === "merge" ? ["internal/order/store.go", "go.sum"] : [];
 
   function bump(): void {
     repository.fingerprint += "+";
@@ -80,7 +87,7 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
       subject: null,
     };
     const incoming = { name: "Incoming files", hash: null, subject: null };
-    const base = { token: tokenNow(), summary, files, ours, theirs: incoming };
+    const base = { token: tokenNow(), summary, files, resolved, ours, theirs: incoming };
     if (summary?.kind === "merge") return { ...base, theirs: sideOf(summary.target) };
     if (summary?.kind === "cherryPick" || summary?.kind === "revert") {
       const current = chipOf(summary.commit);
@@ -96,9 +103,60 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
     return base;
   }
 
+  /** The commits that `from` has and `without` has not, newest first. */
+  function onlyOn(from: string, without: string): typeof repository.commits {
+    const ancestorsOf = (start: string) => {
+      const found = new Set([start]);
+      // Parents come after their children.
+      for (const { hash, parents } of repository.commits)
+        if (found.has(hash)) parents.forEach((each) => found.add(each));
+      return found;
+    };
+    const [own, others] = [ancestorsOf(from), ancestorsOf(without)];
+    return repository.commits.filter(({ hash }) => own.has(hash) && !others.has(hash));
+  }
+
+  /** What a merge adds or a rebase moves. */
+  function reviewOf(action: "merge" | "rebase", commit: string): HistoryReview {
+    const target = chipOf(commit);
+    const here = headCommit();
+    if (action === "merge") {
+      const commits = onlyOn(commit, here);
+      if (commits.length === 0) return { kind: "nothing" };
+      return {
+        kind: "ready",
+        target,
+        commits: commits.slice(0, 3).map(({ hash }) => chipOf(hash)),
+        commitCount: commits.length,
+        ...(onlyOn(here, commit).length === 0 && { fastForward: true as const }),
+      };
+    }
+    const range = onlyOn(here, commit);
+    const moving = range.filter(({ parents }) => parents.length < 2);
+    if (moving.length === 0) return { kind: "nothing" };
+    const upstream = repository.state.branches.find((each) => each.commit === here)?.upstream;
+    const pushed = repository.state.remoteBranches.find((each) => each.branch === upstream?.branch);
+    const local = new Set(
+      pushed ? onlyOn(here, pushed.commit).map(({ hash }) => hash) : moving.map(({ hash }) => hash),
+    );
+    const count = moving.filter(({ hash }) => !local.has(hash)).length;
+    const merges = range.length - moving.length;
+    return {
+      kind: "ready",
+      target,
+      commits: moving
+        .slice(0, 3)
+        .map(({ hash }) => ({ ...chipOf(hash), ...(!local.has(hash) && { onRemote: true as const }) })),
+      commitCount: moving.length,
+      ...(pushed && count > 0 && { onRemote: { name: `${pushed.remote}/${pushed.branch}`, count } }),
+      ...(merges > 0 && { flattensMerges: merges }),
+    };
+  }
+
   function finish(): void {
     repository.state = { ...repository.state, operation: null, changedFiles: 0, untrackedFiles: 0 };
     files = [];
+    resolved = [];
     bump();
   }
 
@@ -125,15 +183,12 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
       if ((action === "pick" || action === "revert") && second !== undefined && !mainline) {
         return ok({ kind: "needsParent", target, parents: [parentOf(first), parentOf(second)] });
       }
-      const review: HistoryReview = {
-        kind: "ready",
-        target,
-        commits: [target],
-        commitCount: 1,
-        ...(action === "merge" && { fastForward: true as const }),
-        ...(repository.state.head.kind === "detached" && action !== "rebase" && { detached: true as const }),
-      };
-      return ok(review);
+      const review: HistoryReview =
+        action === "merge" || action === "rebase"
+          ? reviewOf(action, commit)
+          : { kind: "ready", target, commits: [target], commitCount: 1 };
+      const isDetached = review.kind === "ready" && repository.state.head.kind === "detached";
+      return ok(isDetached ? { ...review, detached: true } : review);
     },
     "history.merge": done,
     "history.rebase": done,
@@ -156,6 +211,7 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
     async "conflict.resolve"({ path, token }) {
       if (token !== tokenNow() || !files.some((file) => file.path === path)) return ok({ kind: "moved" });
       files = files.filter((file) => file.path !== path);
+      resolved = [...resolved, path].sort();
       const summary = repository.state.operation;
       // Without an operation there is nothing left once the last conflict is resolved.
       if (summary?.kind === "conflicts" && files.length === 0) {
@@ -184,6 +240,7 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
         hash: "b".repeat(40),
         message: message || "WIP",
         branch: head.kind === "branch" ? head.name : null,
+        base: chipOf(headCommit()),
         at: hoursAgo(0),
         files: ["internal/webhook/sender.go"],
         fileCount: 1,

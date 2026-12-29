@@ -1,3 +1,4 @@
+import Icon from "./Icon";
 import { useId, useLayoutEffect, useRef, type MouseEvent, type ReactNode } from "react";
 
 /** Longer than between the two clicks of a double click. */
@@ -7,8 +8,8 @@ type Props = {
   title: string;
   /** While a change runs, the dialog stays open. */
   locked?: boolean;
-  /** The label of the button that only closes. */
-  closeLabel?: string;
+  /** The label of the button that only closes. Without one, the other buttons and Escape do. */
+  closeLabel?: string | null;
   /** The buttons after that one. */
   buttons?: ReactNode;
   children: ReactNode;
@@ -46,18 +47,23 @@ export default function Dialog(props: Props) {
 
   const content = (
     <>
-      <h2 id={titleId}>{title}</h2>
+      <h2 id={titleId}>
+        <Words text={title} />
+      </h2>
       {children}
       <div className="dialog-buttons">
-        <button
-          ref={closeButton}
-          type="button"
-          className="button button-outline"
-          aria-disabled={locked}
-          onClick={() => !locked && onClose()}
-        >
-          {closeLabel}
-        </button>
+        {closeLabel !== null && (
+          <button
+            ref={closeButton}
+            type="button"
+            className="button button-outline"
+            aria-disabled={locked}
+            // The end of a double click on what opened the dialog is not for it.
+            onClick={(event) => event.detail < 2 && !locked && onClose()}
+          >
+            {closeLabel}
+          </button>
+        )}
         <div className="dialog-actions" onClickCapture={dropHastyClick}>
           {buttons}
         </div>
@@ -99,15 +105,37 @@ export default function Dialog(props: Props) {
   );
 }
 
+/** A text that breaks between its words, and not inside of a name such as `feature/webhook-retry` while that fits. */
+export function Words({ text }: { text: string }) {
+  return text.split(/(\S*[-/]\S*)/).map((part, index) =>
+    index % 2 === 0 ? (
+      part
+    ) : (
+      <span key={index} className="whole">
+        {part}
+      </span>
+    ),
+  );
+}
+
+/** What to know before the button is pressed. */
+export function Caution({ children }: { children: ReactNode }) {
+  return (
+    <div className="dialog-caution">
+      <Icon name="warning" size={14} />
+      <span>{children}</span>
+    </div>
+  );
+}
+
 /** The commit that a dialog is about. */
-export function CommitChip({ hash, subject, note }: { hash: string; subject: string | undefined; note?: string }) {
+export function CommitChip({ hash, subject }: { hash: string; subject: string | undefined }) {
   return (
     <div className="commit-chip">
       <span className="mono">{hash.slice(0, 7)}</span>
       <span className="ellipsis" title={subject}>
         {subject}
       </span>
-      {note && <span className="commit-chip-note muted">{note}</span>}
     </div>
   );
 }

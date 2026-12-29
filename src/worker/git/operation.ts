@@ -1,8 +1,9 @@
-import type { HistoryCommit, OperationRead, OperationSummary, SideName } from "../../protocol";
+import type { ConflictFile, HistoryCommit, OperationRead, OperationSummary, SideName } from "../../protocol";
 import { MAX_CHANGED_FILES } from "../../protocol";
 import { AppFailure } from "../errors";
 import { digest } from "./digest";
-import { readGit, type Repo } from "./repo";
+import { mapBatches } from "./budget";
+import { LITERAL_PATHS, readGit, type Repo } from "./repo";
 import { readStatus, type Status } from "./status";
 
 export type OperationSnapshot = {
@@ -124,14 +125,17 @@ function summarize(files: Map<string, string[]>, conflicts: number): OperationSu
     const number = Number(lineOf(file));
     return Number.isInteger(number) ? number : 0;
   };
+  // For a detached HEAD, `head-name` says so in words.
+  const headName = lineOf("rebase-merge/head-name") || lineOf("rebase-apply/head-name");
+  const branch = headName.startsWith("refs/heads/") ? headName.slice("refs/heads/".length) : null;
   // First: a rebase also has the notes of the merge or the cherry-pick that it stopped in.
   if ([...files.keys()].some((file) => file.startsWith("rebase-merge/"))) {
     const [step, total] = [numberOf("rebase-merge/msgnum"), numberOf("rebase-merge/end")];
-    return { kind: "rebase", onto: lineOf("rebase-merge/onto"), step, total, conflicts };
+    return { kind: "rebase", onto: lineOf("rebase-merge/onto"), branch, step, total, conflicts };
   }
   if (files.has("rebase-apply/head-name")) {
     const [step, total] = [numberOf("rebase-apply/next"), numberOf("rebase-apply/last")];
-    return { kind: "rebase", onto: lineOf("rebase-apply/onto"), step, total, conflicts };
+    return { kind: "rebase", onto: lineOf("rebase-apply/onto"), branch, step, total, conflicts };
   }
   if (files.has("MERGE_HEAD")) return { kind: "merge", target: lineOf("MERGE_HEAD"), conflicts };
   if (files.has("CHERRY_PICK_HEAD")) return { kind: "cherryPick", commit: lineOf("CHERRY_PICK_HEAD"), conflicts };
@@ -153,20 +157,83 @@ export async function readOperationDetails(repo: Repo, signal?: AbortSignal): Pr
   const { summary, token, conflicts, isEmpty } = operation;
   const current = operation.current === "" ? undefined : await readHistoryCommit(repo, operation.current, signal);
   const sides = await sideNames(repo, operation, current, signal);
+  const resolved = await readResolved(repo, signal);
+  const open = new Set(conflicts.map(({ path }) => path));
   return {
     token,
     summary,
-    files: conflicts.slice(0, MAX_CHANGED_FILES),
+    files: await markBinary(repo, conflicts.slice(0, MAX_CHANGED_FILES), signal),
     ...(conflicts.length > MAX_CHANGED_FILES && { filesTruncated: true as const }),
+    resolved: summary ? [...resolved].filter((path) => !open.has(path)).slice(0, MAX_CHANGED_FILES) : [],
     ...sides,
     ...(current && { current }),
-    ...(isEmpty && { empty: await emptyBecause(repo, signal) }),
+    ...(isEmpty && { empty: resolved.size > 0 ? ("resolved" as const) : ("already" as const) }),
   };
 }
 
-/** Git notes the files whose conflicts were resolved until it starts the next merge. */
-async function emptyBecause(repo: Repo, signal?: AbortSignal): Promise<"already" | "resolved"> {
-  return (await readGit(repo, ["ls-files", "--resolve-undo", "-z"], { signal })) === "" ? "already" : "resolved";
+/** Reads the files, so this is for the conflict screen and not for the automatic check. */
+async function markBinary(repo: Repo, files: ConflictFile[], signal?: AbortSignal): Promise<ConflictFile[]> {
+  const onBothSides = files.filter(({ kind }) => kind === "bothModified" || kind === "bothAdded");
+  const options = ["--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules"];
+  // Git compares the file on disk with one side. At first that is one of them, which has no difference.
+  const outputs = await mapBatches(
+    onBothSides.map(({ path }) => path),
+    (batch) =>
+      Promise.all(
+        ["--ours", "--theirs"].map((side) =>
+          readGit(repo, ["diff", ...options, side, "--", ...batch], { signal, env: LITERAL_PATHS }),
+        ),
+      ),
+  ).catch((cause: unknown) => {
+    // A partial clone may not have the contents. The conflicts are the same without this mark.
+    if (cause instanceof AppFailure) return [];
+    throw cause;
+  });
+  // In the place of a number of lines, a binary file has a dash.
+  const records = outputs.flat().flatMap((output) => output.split("\0"));
+  const binary = new Set(records.flatMap((record) => (record.startsWith("-\t-\t") ? [record.slice(4)] : [])));
+  for (const path of await findMergedTexts(repo, [...binary], signal)) binary.delete(path);
+  return files.map((file) => (binary.has(file.path) ? { ...file, binary: true } : file));
+}
+
+/**
+ * The texts among files that a diff calls binary. With the attribute `-diff` it does so for a text too, but a merge does
+ * not go by that and leaves conflict markers in it.
+ */
+async function findMergedTexts(repo: Repo, paths: string[], signal?: AbortSignal): Promise<string[]> {
+  if (paths.length === 0) return [];
+  const attributes = await readGit(repo, ["check-attr", "-z", "--stdin", "diff", "merge"], {
+    signal,
+    stdin: paths.map((path) => `${path}\0`).join(""),
+  });
+  // Path, attribute and value, over and over.
+  const fields = attributes.split("\0");
+  const values = new Map(
+    fields.flatMap((path, at) => (at % 3 === 0 ? [[`${fields[at + 1]} ${path}`, fields[at + 2]]] : [])),
+  );
+  // With these, a merge leaves our side as it is.
+  const isMergedAsBinary = (path: string) => ["unset", "binary"].includes(values.get(`merge ${path}`) ?? "");
+  const unsure = paths.filter((path) => values.get(`diff ${path}`) === "unset" && !isMergedAsBinary(path));
+  // Goes by the contents and not by `-diff`: `mode hash stage`, a tab, `i/-text` for a binary one and more, a tab, the path.
+  const outputs = await mapBatches(unsure, (batch) =>
+    readGit(repo, ["ls-files", "--unmerged", "--eol", "-z", "--", ...batch], { signal, env: LITERAL_PATHS }),
+  );
+  const entries = outputs.flatMap((output) => output.split("\0"));
+  const binary = new Set(
+    entries.flatMap((entry) => {
+      const [, path] = /^\d+ \w+ [23]\ti\/-text [^\t]*\t(.*)$/s.exec(entry) ?? [];
+      return path === undefined ? [] : [path];
+    }),
+  );
+  return unsure.filter((path) => !binary.has(path));
+}
+
+/** The files whose conflicts were resolved since Git stopped. Git notes them until it starts the next merge. */
+export async function readResolved(repo: Repo, signal?: AbortSignal): Promise<Set<string>> {
+  // `mode hash stage`, a tab, and the path.
+  const output = await readGit(repo, ["ls-files", "--resolve-undo", "-z"], { signal });
+  const paths = output.split("\0").filter(Boolean);
+  return new Set(paths.map((entry) => entry.slice(entry.indexOf("\t") + 1)));
 }
 
 export async function readHistoryCommit(repo: Repo, hash: string, signal?: AbortSignal): Promise<HistoryCommit> {

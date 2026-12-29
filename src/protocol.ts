@@ -109,7 +109,8 @@ export type ConflictKind =
  */
 export type OperationSummary =
   | { kind: "merge"; target: string; conflicts: number }
-  | { kind: "rebase"; onto: string; step: number; total: number; conflicts: number }
+  /** `branch` is the one that moves, null for a detached HEAD. */
+  | { kind: "rebase"; onto: string; branch: string | null; step: number; total: number; conflicts: number }
   | { kind: "cherryPick"; commit: string; conflicts: number }
   | { kind: "revert"; commit: string; conflicts: number }
   | { kind: "conflicts"; conflicts: number }
@@ -469,8 +470,11 @@ export type HistoryRefusal =
   | { kind: "moved" }
   | { kind: "noIdentity" }
   | { kind: "detachedRebase" }
-  /** `target` is a merge commit, and the user has to choose a `mainline`: the index of the parent plus 1. */
-  | { kind: "needsParent"; target: HistoryCommit; parents: [HistoryParent, HistoryParent] };
+  /**
+   * `target` is a merge commit, and the user has to choose a `mainline`: the index of the parent plus 1. Only the first
+   * two can be chosen. `more` is how many others there are, whose changes come with either choice.
+   */
+  | { kind: "needsParent"; target: HistoryCommit; parents: [HistoryParent, HistoryParent]; more?: number };
 
 /** Why a history action cannot start, or what the confirmation shows. */
 export type HistoryReview =
@@ -484,7 +488,8 @@ export type HistoryReview =
       fastForward?: true;
       /** Rebase only: how many of the commits are already on the upstream of the current branch, and its name. */
       onRemote?: { name: string; count: number };
-      flattensMerges?: true;
+      /** Rebase only: how many merge commits go away. */
+      flattensMerges?: number;
       detached?: true;
     }
   /** Merge only. `detail` is what Git says. */
@@ -499,7 +504,8 @@ export type Stopped = { kind: "stopped"; error?: AppError } & Done;
 
 export type HistoryResult = ({ kind: "done"; commit: string } & Done) | Stopped | HistoryRefusal;
 
-export type ConflictFile = { path: string; kind: ConflictKind };
+/** `binary`: both sides have the file, and it is no text. */
+export type ConflictFile = { path: string; kind: ConflictKind; binary?: true };
 
 /**
  * `keep` and `delete` are for a file that one side does not have. `ours` and `theirs` are those of Git, which can be the
@@ -515,6 +521,8 @@ export type OperationRead = {
   summary: OperationSummary | null;
   files: ConflictFile[];
   filesTruncated?: true;
+  /** The files whose conflicts were resolved since Git stopped, here or elsewhere. */
+  resolved: string[];
   ours: SideName;
   /** For a revert this is the state before the commit, and has no hash. */
   theirs: SideName;
@@ -548,6 +556,8 @@ export type StashEntry = {
   hash: string;
   message: string;
   branch: string | null;
+  /** The commit that it was made at. */
+  base: Pick<Commit, "hash" | "subject">;
   at: number;
   files: string[];
   fileCount: number;
@@ -569,7 +579,8 @@ export type StashResult =
   | ({ kind: "done" } & Done)
   | { kind: "nothing" }
   | { kind: "busy" }
-  | { kind: "moved" }
+  /** `head`: the list is as it was, but HEAD or the current branch is not. */
+  | { kind: "moved"; head?: true }
   /** Conflicts are left to resolve. `kept`: the stash is still in the list. */
   | { kind: "stopped"; kept?: true }
   /** These files are in the way. Nothing was changed. */
