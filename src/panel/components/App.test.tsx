@@ -4876,3 +4876,76 @@ test("a repository without commits has no tabs", async () => {
   expect(screen.getByText("No commits yet")).toBeTruthy();
   expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
 });
+
+test("a list gives way to the failure of another worktree, and is there again once that can be reached", async () => {
+  const main = fakeRepository(ordersApi());
+  const fake = fakeHost({ a: main, b: { ...main, state: detachedOrdersApi().state } });
+  const openNow = fake.answers["repo.open"];
+  fake.answers["repo.open"] = async (input) =>
+    input.workspaceId === "b" ? { ok: false, error: unreachable } : openNow(input);
+  const triesOfB = () => fake.inputsOf("repo.open").filter((input) => JSON.stringify(input).includes('"b"')).length;
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  await click(button("Branches"));
+  await click(button("More actions for main"));
+
+  await fake.focus("b");
+  const isFailure = () => {
+    expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+    expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
+    expect(screen.queryByRole("main", { name: "Branches" })).toBeNull();
+    expect(screen.queryByRole("menu")).toBeNull();
+  };
+  isFailure();
+  // While it waits, events change nothing on the screen.
+  await fake.focus("b");
+  await wait(19_999);
+  isFailure();
+  expect(triesOfB()).toBe(1);
+  // The one that waited has failed too, and the next one is 40 seconds away.
+  await wait(1);
+  isFailure();
+  expect(triesOfB()).toBe(2);
+
+  fake.answers["repo.open"] = openNow;
+  await click(button("Try again"));
+  expect(triesOfB()).toBe(3);
+  expect(graph()).toBeTruthy();
+  await click(button("Branches"));
+  expect(screen.getByText("Detached at 2e91c05")).toBeTruthy();
+  expect(refRow("main")).toBeTruthy();
+});
+
+test("a list whose host is lost keeps its filter, and only its button checks before the interval is over", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.repo.host = "build-01";
+  const { answers, focus, takeRequests } = await openList("Branches", repository);
+  type("Filter branches", "main");
+  const check = answers["repo.check"];
+  answers["repo.check"] = async () => ({ ok: false, error: unreachable });
+  await wait(10_000);
+  expect(screen.getByRole("status").textContent).toContain("build-01 is not answering.");
+  takeRequests();
+  await focus("a");
+  await wait(19_000);
+  expect(takeRequests()).toEqual([]);
+
+  answers["repo.check"] = check;
+  await click(button("Try again"));
+  expect(takeRequests()).toEqual(["repo.check"]);
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(refTexts(list("Branches"))).toHaveLength(2);
+});
+
+test("a failed id lookup keeps the open list and its filter", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  render(<App host={fake.host} />);
+  await fake.focusWithoutId("workspace a");
+  await click(button("Branches"));
+  type("Filter branches", "main");
+  fake.answers["workspace.focused"] = async () => ({ ok: false, error: offline });
+  await fake.focusWithoutId("workspace a");
+  expect(screen.getByRole("status").textContent).toContain(offline.message);
+  expect(refTexts(list("Branches"))).toHaveLength(2);
+  expect(fake.inputsOf("repo.open")).toHaveLength(1);
+});
