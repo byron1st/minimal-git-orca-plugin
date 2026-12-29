@@ -2,14 +2,14 @@
 
 Orca sidebar plugin that shows a commit graph and runs the branch, tag, worktree and repository settings actions people use most, for local repositories and repositories on SSH hosts.
 Stack: TypeScript (strict), React 19, Vite 8 (panel and worker bundled separately), system `git` and `ssh`, pnpm 12.30.1, Node 26.
-Status: the panel shows the commit graph of the focused workspace, commit details, search, and a refresh that fetches every remote and compares tags. Two more tabs list the branches and the tags, with a filter, their state on the remote and the actions of their labels. It creates, renames and deletes branches and creates and deletes tags, and it pushes a branch or a tag without a checkout. It switches to a branch, a remote branch, a tag or a commit, updates a branch from its upstream (fast-forward only), and opens the workspace of another worktree. The settings screen changes the user, signing, remotes and upstreams of the repository and opens its config file. All of that works for repositories on this machine, on SSH hosts and on paired Orca servers. With that, everything in `docs/SPEC.md` is built. There is no release yet.
+Status: the panel shows the commit graph of the focused workspace, commit details, search, and a refresh that fetches every remote and compares tags. Two more tabs list the branches and the tags, with a filter, their state on the remote and the actions of their labels. It creates, renames and deletes branches and creates and deletes tags, and it pushes a branch or a tag without a checkout. It switches to a branch, a remote branch, a tag or a commit, updates a branch from its upstream (fast-forward only), and opens the workspace of another worktree. The settings screen changes the user, signing, remotes and upstreams of the repository and opens its config file. All of that works for repositories on this machine, on SSH hosts and on paired Orca servers. Not built yet: FR-10 to FR-13 of `docs/SPEC.md` (merge, rebase, cherry-pick, revert, conflicts, stash, interactive rebase). There is no release yet.
 
 ## Key Requirements
 
 - Minimal Dependencies: Prefer the standard library over external ones. `react` and `react-dom` are the only runtime packages.
-- User-Driven Checkout: Working files change only when the user picks checkout or "update current branch". Push, tag and branch actions never need a checkout.
+- User-Driven Checkout: Working files change only when the user picks an action that changes them: checkout, "update current branch", merge, rebase, cherry-pick, revert or stash. Push, tag and branch actions never need a checkout.
 - Git-Native Only: Offer only what Git supports. Never imitate a missing operation (moving a tag, renaming a remote branch) with several commands.
-- Small Scope: Commit, merge, rebase, stash, diff, PR/MR and CI views are out of scope.
+- Small Scope: Authoring commits, diff, PR/MR and CI views are out of scope. So is everything under "이후 후보" (later candidates) in `docs/SPEC.md`.
 - Fast Graph: With 10,000 commits, first view within 1s locally and 3s over an open SSH connection; lane layout within 100ms.
 - Stateless Worker: Orca stops an idle worker and restarts it on the next request, so losing its memory must be harmless.
 - Install Size: Stay inside Orca limits (2000 files, 50 MiB total).

@@ -15,7 +15,7 @@ It follows the focused Orca workspace, on this machine, on an SSH host or on a p
 - **Worktrees:** a click on the label of another worktree shows its folder and a button that opens its Orca workspace.
 - **Repository settings:** user, signing, remotes, and the upstream of each branch, with where each value comes from. It writes only the config file of the repository, never your global Git settings. Sign-in details in a remote URL stay hidden. A button opens `.git/config` in Orca.
 
-Committing, merging, rebasing, stashing, diffs and pull requests are out of scope. The full requirements are in [docs/SPEC.md](docs/SPEC.md) (in Korean).
+Merging, rebasing, cherry-picking, reverting and stashing are planned. Writing commits, diffs and pull requests are out of scope. The full requirements are in [docs/SPEC.md](docs/SPEC.md) (in Korean).
 
 ## Repositories on other hosts
 
