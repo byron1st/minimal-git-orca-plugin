@@ -184,7 +184,7 @@ export function settingsAnswers(repository: ServedRepository, settings = designS
         settings.remotes.filter((each) => each !== found),
         {
           branches: branches.map((each) =>
-            each.upstream?.remote === seen.name ? { name: each.name, commit: each.commit } : each,
+            each.upstream?.remote === seen.name ? { ...each, upstream: undefined } : each,
           ),
           remoteBranches: remoteBranches.filter((each) => each.remote !== seen.name),
         },

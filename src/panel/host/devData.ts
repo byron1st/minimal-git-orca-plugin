@@ -48,6 +48,12 @@ const COMMITS: [string, string, string, string, number][] = [
 /** Makes a full hash of a short one. */
 const hash = (short: string) => short.padEnd(40, "0");
 
+/** What a ref on this commit has. */
+const datedOf = ({ commits }: Pick<DevRepository, "commits">, commit: string) => ({
+  commit,
+  at: commits.find((each) => each.hash === commit)?.committedAt ?? null,
+});
+
 export function ordersApi(): DevRepository {
   // Half a minute more, so that the ages stay the same while a test runs.
   const now = Date.now() / 1000 - 30;
@@ -60,32 +66,34 @@ export function ordersApi(): DevRepository {
     ahead,
     behind: 0,
   });
-  const tag = (name: string, commit: string) => ({ name, objectId: hash(commit), commit: hash(commit) });
+  const commits = COMMITS.map(([short, parents, subject, author, age]) => ({
+    hash: hash(short),
+    parents: parents.split(" ").filter(Boolean).map(hash),
+    subject,
+    author,
+    committedAt: Math.floor(now - age),
+  }));
+  const at = (short: string) => datedOf({ commits }, hash(short));
+  const tag = (name: string, commit: string) => ({ name, objectId: hash(commit), ...at(commit) });
   const worktree = { current: false, prunable: false };
   return {
     repo: { name: "orders-api", key: `local:${path}/.git`, host: null, worktreePath: path },
-    commits: COMMITS.map(([short, parents, subject, author, age]) => ({
-      hash: hash(short),
-      parents: parents.split(" ").filter(Boolean).map(hash),
-      subject,
-      author,
-      committedAt: Math.floor(now - age),
-    })),
+    commits,
     state: {
       head: { kind: "branch", name: "feature/webhook-retry", commit: hash("9f3c1e2") },
       branches: [
-        { name: "feature/webhook-retry", commit: hash("9f3c1e2"), upstream: origin("feature/webhook-retry", 2) },
-        { name: "develop", commit: hash("c8e52f1"), upstream: origin("develop") },
-        { name: "fix/order-total", commit: hash("b07a9d4") },
-        { name: "hotfix/mask-tokens", commit: hash("3bb7d29"), upstream: origin("hotfix/mask-tokens", 1) },
-        { name: "main", commit: hash("e64f7d8"), upstream: origin("main") },
-        { name: "spike/pool", commit: hash("88b1c3a") },
+        { name: "feature/webhook-retry", ...at("9f3c1e2"), upstream: origin("feature/webhook-retry", 2) },
+        { name: "develop", ...at("c8e52f1"), upstream: origin("develop") },
+        { name: "fix/order-total", ...at("b07a9d4") },
+        { name: "hotfix/mask-tokens", ...at("3bb7d29"), upstream: origin("hotfix/mask-tokens", 1) },
+        { name: "main", ...at("e64f7d8"), upstream: origin("main") },
+        { name: "spike/pool", ...at("88b1c3a") },
       ],
       branchesTruncated: false,
       remoteBranches: [
-        { remote: "origin", branch: "develop", commit: hash("c8e52f1") },
-        { remote: "origin", branch: "feature/webhook-retry", commit: hash("7ac4410") },
-        { remote: "origin", branch: "main", commit: hash("e64f7d8") },
+        { remote: "origin", branch: "develop", ...at("c8e52f1") },
+        { remote: "origin", branch: "feature/webhook-retry", ...at("7ac4410") },
+        { remote: "origin", branch: "main", ...at("e64f7d8") },
       ],
       remoteBranchesTruncated: false,
       tags: [tag("v2.4.0-rc.1", "2e91c05"), tag("v2.3.1", "e64f7d8"), tag("v2.3.0", "d7719ab")],
@@ -114,10 +122,54 @@ export function behindOrdersApi(): DevRepository {
   const orders = ordersApi();
   const branches = orders.state.branches.map((branch) =>
     branch.name === "develop" && branch.upstream
-      ? { ...branch, commit: hash("2e91c05"), upstream: { ...branch.upstream, behind: 3 } }
+      ? { ...branch, ...datedOf(orders, hash("2e91c05")), upstream: { ...branch.upstream, behind: 3 } }
       : branch,
   );
   return { ...orders, state: { ...orders.state, branches } };
+}
+
+/** Tag, hash of the commit, subject, author and age in days. */
+const OLD_RELEASES: [string, string, string, string, number][] = [
+  ["v2.2.4", "a90d2c7", "Release 2.2.4", "Jonas Weber", 31],
+  ["v2.2.3", "5be4f18", "Release 2.2.3", "Mina Park", 38],
+  ["v2.2.2", "c37a6e0", "Release 2.2.2", "Jonas Weber", 52],
+  ["v2.2.1", "18f9b5d", "Release 2.2.1", "Priya Nair", 60],
+  ["v2.2.0", "e06c4a3", "Release 2.2.0", "Jonas Weber", 74],
+];
+
+/** The branches and tags of the design screens that list them: `ordersApi` with one more remote branch and more tags. */
+export function refsOrdersApi(): DevRepository {
+  const orders = ordersApi();
+  const { remoteBranches, tags } = orders.state;
+  const now = Date.now() / 1000 - 30;
+  const older = OLD_RELEASES.map(([, short, subject, author, days], index): Commit => {
+    const next = OLD_RELEASES.at(index + 1);
+    const parents = next ? [hash(next[1])] : [];
+    return { hash: hash(short), parents, subject, author, committedAt: Math.floor(now - days * DAY) };
+  });
+  const [first, ...newer] = orders.commits.toReversed();
+  const commits = [...newer.toReversed(), { ...first, parents: [older[0].hash] }, ...older];
+  const release = datedOf(orders, hash("e64f7d8"));
+  return {
+    ...orders,
+    commits,
+    state: {
+      ...orders.state,
+      remoteBranches: [
+        ...remoteBranches.slice(0, 2),
+        { remote: "origin", branch: "hotfix/mask-tokens", ...release },
+        ...remoteBranches.slice(2),
+      ],
+      tags: [
+        ...tags,
+        ...OLD_RELEASES.map(([name], index) => ({
+          name,
+          objectId: older[index].hash,
+          ...datedOf({ commits }, older[index].hash),
+        })),
+      ],
+    },
+  };
 }
 
 export function emptyOrdersApi(): DevRepository {
@@ -211,12 +263,11 @@ export function detailsOf({ commits }: DevRepository, hash: string): CommitDetai
 }
 
 /** The tags on `origin` in the design screens: `v2.4.0-rc.1` is only here, and `v2.3.0` is another one there. */
-export function originTags(): RemoteTags {
+export function originTags({ state } = ordersApi()): RemoteTags {
   return {
-    tags: [
-      { name: "v2.3.1", objectId: hash("e64f7d8") },
-      { name: "v2.3.0", objectId: hash("62cc0e4") },
-    ],
+    tags: state.tags
+      .filter(({ name }) => name !== "v2.4.0-rc.1")
+      .map(({ name, objectId }) => ({ name, objectId: name === "v2.3.0" ? hash("62cc0e4") : objectId })),
     truncated: false,
   };
 }
@@ -301,7 +352,10 @@ export function refAnswers(repository: ServedRepository, remoteTags = originTags
       branches: branches.map((each) =>
         each.name === name && (!before || each.upstream?.ref === upstream.ref) ? { ...each, upstream } : each,
       ),
-      remoteBranches: [...remoteBranches.filter((each) => each !== before), { remote, branch: name, commit: objectId }],
+      remoteBranches: [
+        ...remoteBranches.filter((each) => each !== before),
+        { remote, branch: name, ...datedOf(repository, objectId) },
+      ],
     });
     const previous = branches.find((each) => each.name === name)?.upstream;
     return ok({
@@ -338,7 +392,9 @@ export function refAnswers(repository: ServedRepository, remoteTags = originTags
             : ok({ kind: "moved" });
         case "newBranch": {
           const { name, commit } = target;
-          return refusal("branch", name) ?? moveHead(name, commit, [...branches, { name, commit }]);
+          return (
+            refusal("branch", name) ?? moveHead(name, commit, [...branches, { name, ...datedOf(repository, commit) }])
+          );
         }
         case "remoteBranch": {
           const { remote, branch: name, commit } = target;
@@ -353,7 +409,7 @@ export function refAnswers(repository: ServedRepository, remoteTags = originTags
           }
           const ref = `refs/remotes/${remote}/${name}`;
           const upstream = { remote, branch: name, ref, gone: false, ahead: 0, behind: 0 };
-          return moveHead(name, commit, [...branches, { name, commit, upstream }]);
+          return moveHead(name, commit, [...branches, { name, ...datedOf(repository, commit), upstream }]);
         }
         default: {
           const _exhaustive: never = target;
@@ -380,7 +436,7 @@ export function refAnswers(repository: ServedRepository, remoteTags = originTags
         head: head.kind === "branch" && head.name === name ? { ...head, commit: there } : head,
         branches: branches.map((each) =>
           each.name === name
-            ? { ...each, commit: there, upstream: each.upstream && { ...each.upstream, behind: 0 } }
+            ? { ...each, ...datedOf(repository, there), upstream: each.upstream && { ...each.upstream, behind: 0 } }
             : each,
         ),
         worktrees: worktrees.map((each) => (each.branch === name ? { ...each, commit: there } : each)),
@@ -405,7 +461,7 @@ export function refAnswers(repository: ServedRepository, remoteTags = originTags
     async "branch.create"({ name, commit }) {
       const refused = refusal("branch", name);
       if (refused) return refused;
-      change({ branches: [...repository.state.branches, { name, commit }] });
+      change({ branches: [...repository.state.branches, { name, ...datedOf(repository, commit) }] });
       return ok(null);
     },
     async "branch.rename"({ name, newName }) {
@@ -428,7 +484,7 @@ export function refAnswers(repository: ServedRepository, remoteTags = originTags
     async "tag.create"({ name, commit }) {
       const refused = refusal("tag", name);
       if (refused) return refused;
-      change({ tags: [{ name, objectId: commit, commit }, ...repository.state.tags] });
+      change({ tags: [{ name, objectId: commit, ...datedOf(repository, commit) }, ...repository.state.tags] });
       return ok({ objectId: commit });
     },
     async "ref.push"({ kind, ...input }) {
