@@ -643,8 +643,9 @@ async function listCheckouts(repo, signal) {
 		"-a",
 		"-H",
 		"-z",
+		"-G",
 		"-e",
-		"",
+		"^",
 		"--",
 		...files
 	]], { signal }, ({ exitCode }) => exitCode === 1)]);
@@ -1848,8 +1849,9 @@ async function readStateFiles(repo, signal) {
 		"-a",
 		"-H",
 		"-z",
+		"-G",
 		"-e",
-		"",
+		"^",
 		"--",
 		...STATE_FILES
 	]], { signal }, ({ exitCode }) => exitCode === 1);
@@ -3176,7 +3178,7 @@ async function commandOf(repo, input, signal) {
 	const { action, commit, branch, ref, noFf, mainline } = input;
 	const parent = mainline ? ["-m", String(mainline)] : [];
 	const rules = await readMessageRules(repo, signal);
-	const config = [...NO_RECURSE];
+	const config = [...NO_RECURSE, ...commentConfig(rules)];
 	switch (action) {
 		case "merge": {
 			const message = ref === void 0 ? null : await readMergeMessage(repo, commit, ref, signal);
@@ -3260,21 +3262,25 @@ async function readMessageRules(repo, signal) {
 		isStripping
 	};
 }
+/** The comment character that we have picked. Without `auto`, it is that of the user. */
+var commentConfig = ({ comment, isAuto }) => isAuto ? ["-c", `core.commentChar=${comment}`] : [];
+var CONFLICT_LIST = " Conflicts:";
+var SQUASH = " This is a combination of";
 /** How the comments start that Git itself puts under a message, after the comment character. */
 var GIT_COMMENTS = [
-	" Conflicts:",
+	CONFLICT_LIST,
 	" gpg",
 	" -----BEGIN ",
-	" This is a combination of"
+	SQUASH
 ];
-var CONFLICT_LIST = "# Conflicts:";
+/** Those that Git picks from with `auto`. */
+var COMMENT_CHARS = [..."#;@!$%^&|:"];
 var startsGitComments = (line, comment) => GIT_COMMENTS.some((start) => line.startsWith(comment + start));
 var isScissors = (line) => / -{24} >8 -{24}$/.test(line);
-/** Whether a message has lines that Git could take for comments. With `auto` it does not, and looks for no scissors. */
-var hasComments = (lines, { comment, isAuto }) => !isAuto && lines.some((line) => line.startsWith(comment));
+/** Whether a message has lines that Git could take for comments. */
+var hasComments = (lines, { comment }) => lines.some((line) => line.startsWith(comment));
 /** `KEEP_LINES` when one of the commits needs it. */
 async function keepFor(repo, revisions, rules, signal) {
-	if (rules.isAuto) return [];
 	return hasComments((await readGit(repo, [
 		"log",
 		"--format=%B",
@@ -3292,30 +3298,51 @@ function canKeepLines(files, kind, rules) {
 	if (!hasComments(message, rules)) return false;
 	return message.some(isScissors) || kind !== "rebase" && !message.some((line) => startsGitComments(line, rules.comment));
 }
-/**
-* What `core.commentChar=auto` does to a stopped merge, cherry-pick or revert. Git puts its list of the conflicts under
-* the message with a `#`, then picks another character because of that, and commits the list as text. `strip` when
-* going back to `#` takes out only the list, and `keep` when it would take lines of the user too.
-*/
-function listedConflicts(files, kind, { comment, isAuto }) {
-	if (!isAuto || kind === "rebase") return null;
-	const message = files.get("MERGE_MSG") ?? [];
-	const at = message.findLastIndex((line) => line.startsWith(CONFLICT_LIST));
-	if (at === -1) return null;
-	const scissors = message.findIndex(isScissors);
-	return message.slice(0, scissors === -1 ? at : Math.min(scissors, at)).some((line) => line.startsWith(comment)) ? "keep" : "strip";
+/** The message that an operation has stopped with. */
+var messageIn = (files, kind) => files.get(kind === "rebase" ? "rebase-merge/message" : "MERGE_MSG") ?? [];
+/** The lines of the user that Git would take for comments: those above what Git has put under the message. */
+function ownComments(message, comment) {
+	const ends = [message.findLastIndex((line) => line.startsWith(comment + CONFLICT_LIST)), message.findIndex((line) => isScissors(line) || startsGitComments(line, comment) && !line.startsWith(comment + CONFLICT_LIST))].filter((at) => at !== -1);
+	return message.slice(0, Math.min(message.length, ...ends)).filter((line) => line.startsWith(comment));
 }
-/** The warning for a commit whose message has ended up with the list of Git. */
-async function keptList(repo) {
+/**
+* The rules for going on with a stopped operation. With `auto`, the character is the one that the comments of Git have
+* there, so that they go. When lines of the user would go too, it is one that no line starts with, so that all stay.
+*/
+function rulesToContinue(files, kind, rules) {
+	if (!rules.isAuto) return rules;
+	const noted = [...files.get("MERGE_MSG") ?? [], ...messageIn(files, kind)].findLast((line) => COMMENT_CHARS.includes(line[0]) && startsGitComments(line, line[0]));
+	const found = {
+		...rules,
+		comment: noted?.[0] ?? "#"
+	};
+	const message = messageIn(files, kind);
+	if (canKeepLines(files, kind, found) || ownComments(message, found.comment).length === 0) return found;
+	if (message.some((line) => line.startsWith(found.comment + SQUASH))) return found;
+	const free = COMMENT_CHARS.find((char) => !message.some((line) => line.startsWith(char)));
+	return free === void 0 ? found : {
+		...rules,
+		comment: free
+	};
+}
+/**
+* The warning when the message of the commit that was stopped has ended up with the list of Git, which can be after
+* `rulesToContinue`. `before` is where HEAD was: more commits can have been made on top.
+*/
+async function keptList(repo, before) {
 	const lines = (await readGit(repo, [
 		"log",
-		"-1",
-		"--format=%B",
-		"--no-show-signature",
-		"HEAD",
+		...[
+			"-z",
+			"--reverse",
+			"--first-parent",
+			"--format=%B",
+			"--no-show-signature"
+		],
+		`${before}..HEAD`,
 		"--"
-	])).split("\n");
-	const at = lines.findLastIndex((line) => line.startsWith(CONFLICT_LIST));
+	])).split("\0", 1)[0].split("\n");
+	const at = lines.findLastIndex((line) => COMMENT_CHARS.includes(line[0]) && line.slice(1).startsWith(CONFLICT_LIST));
 	if (at === -1) return {};
 	return { warning: {
 		code: "git_failed",
@@ -3324,11 +3351,9 @@ async function keptList(repo) {
 	} };
 }
 /** The warning for lines of the message that Git has taken for comments and left out of the commit. */
-function droppedLines(files, kind, { comment, isAuto, isStripping }) {
-	if (isAuto || !isStripping && (kind === "merge" || kind === "rebase")) return {};
-	const message = files.get(kind === "rebase" ? "rebase-merge/message" : "MERGE_MSG") ?? [];
-	const end = message.findIndex((line) => startsGitComments(line, comment));
-	const lost = message.slice(0, end === -1 ? message.length : end).filter((line) => line.startsWith(comment));
+function droppedLines(files, kind, { comment, isStripping }) {
+	if (!isStripping && (kind === "merge" || kind === "rebase")) return {};
+	const lost = ownComments(messageIn(files, kind), comment);
 	if (lost.length === 0) return {};
 	return { warning: {
 		code: "git_failed",
@@ -3506,14 +3531,13 @@ async function step(repo, { token, verb }, limits, check) {
 		const answer = await check(before);
 		if (answer) return answer;
 		await keepUnseen(repo, operation.kind, verb, before, limits.signal);
-		const rules = verb === "abort" ? null : await readMessageRules(repo, limits.signal);
+		const rules = verb === "abort" ? null : rulesToContinue(before.files, operation.kind, await readMessageRules(repo, limits.signal));
 		const keeps = rules !== null && canKeepLines(before.files, operation.kind, rules);
-		const list = verb === "continue" && rules ? listedConflicts(before.files, operation.kind, rules) : null;
 		const isCommit = verb === "continue" && (operation.kind === "cherryPick" || operation.kind === "revert");
 		const ran = await runHistory(repo, {
 			argv: [
 				...keeps ? KEEP_LINES : [],
-				...list === "strip" ? ["-c", "core.commentChar=#"] : [],
+				...rules ? commentConfig(rules) : [],
 				...NO_RECURSE,
 				...COMMANDS[operation.kind],
 				`--${verb}`,
@@ -3525,16 +3549,15 @@ async function step(repo, { token, verb }, limits, check) {
 		if (failure?.error.unsettled) throw failure;
 		const after = await afterChange(readOperation(repo));
 		const isCommitted = verb === "continue" && commitOf(after) !== commitOf(before);
-		const dropped = isCommitted && rules && !keeps ? droppedLines(before.files, operation.kind, rules) : {};
-		const lost = isCommitted && list !== null ? await afterChange(keptList(repo)) : dropped;
+		const told = both(isCommitted && rules && !keeps ? droppedLines(before.files, operation.kind, rules) : {}, isCommitted && rules?.isAuto && !keeps ? await afterChange(keptList(repo, commitOf(before))) : {});
 		const stopped = stoppedBy(ran, after, verb, token);
 		if (stopped) return {
 			...stopped,
-			...lost
+			...told
 		};
 		return {
 			kind: "done",
-			...both(both(failure ? lateFailure(failure) : /You seem to have moved HEAD/.test(stderr) ? keptCommits(stderr) : warningOf(stderr), leftConflicts(after, stderr)), lost)
+			...both(both(failure ? lateFailure(failure) : /You seem to have moved HEAD/.test(stderr) ? keptCommits(stderr) : warningOf(stderr), leftConflicts(after, stderr)), told)
 		};
 	});
 }

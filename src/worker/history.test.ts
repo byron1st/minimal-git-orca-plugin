@@ -3232,9 +3232,8 @@ test("continue commits no comments of Git when Git picks the comment character",
   const worker = await mount(repo);
   expect(valueOf(await run(worker, "pick", { commit: topic, head }))).toEqual({ kind: "stopped" });
   valueOf(await resolve(worker, "file", "theirs"));
-  expect(valueOf(await step(worker, "continue"))).toMatchObject({ kind: "done" });
-  expect(messageOf(repo)).toContain(TICKET);
-  expect(messageOf(repo)).not.toMatch(/>8|Do not modify|Changes to be committed/);
+  expect(valueOf(await step(worker, "continue"))).toEqual({ kind: "done" });
+  expect(messageOf(repo)).toBe(`topic\n\n${TICKET}`);
 });
 
 test("continue keeps a line that a hook adds to the end of a message", async () => {
@@ -3403,23 +3402,89 @@ test.each(["merge", "pick", "revert"] as const)(
   },
 );
 
-test("continue tells of the list of conflicts when it cannot go without lines of the user", async () => {
-  const { repo, topic, head } = conflictingWithHashes();
+/** Starts the action in a terminal, where it stops at a conflict. */
+const stopInTerminal = (repo: TestRepo, ...argv: string[]) => expect(() => repo.git(...argv)).toThrow();
+
+test("continue of a cherry-pick from a terminal keeps lines of the user, and tells of the list that stays with them", async () => {
+  const { repo, topic } = conflictingWithHashes();
   repo.git("config", "core.commentChar", "auto");
+  stopInTerminal(repo, "cherry-pick", topic);
   const worker = await mount(repo);
-  expect(valueOf(await run(worker, "pick", { commit: topic, head }))).toEqual({ kind: "stopped" });
+  valueOf(await resolve(worker, "file", "theirs"));
+  const warning = expect.objectContaining({ message: expect.stringContaining("list of the conflicts") as unknown });
+  expect(valueOf(await step(worker, "continue"))).toEqual({ kind: "done", warning: warning as unknown });
+  expect(messageOf(repo)).toBe(`topic\n\n${TICKET}\n\n# Conflicts:\n#\tfile`);
+});
+
+test("continue of a rebase from a terminal keeps lines of the user when Git picks the comment character", async () => {
+  const { repo, head } = conflictingWithHashes();
+  repo.git("config", "core.commentChar", "auto");
+  repo.git("switch", "--quiet", "topic");
+  stopInTerminal(repo, "rebase", head);
+  const worker = await mount(repo);
   valueOf(await resolve(worker, "file", "theirs"));
   const value = valueOf(await step(worker, "continue"));
-  const message = messageOf(repo);
-  expect(message).toContain(TICKET);
-  // Later versions of Git take the list out themselves.
-  const warning = { message: expect.stringContaining("list of the conflicts") as unknown };
-  expect(value).toEqual(
-    message.includes("# Conflicts:")
-      ? { kind: "done", warning: expect.objectContaining(warning) as unknown }
-      : { kind: "done" },
-  );
+  expect(repo.git("rev-parse", "HEAD^")).toBe(head);
+  expect(messageOf(repo).startsWith(`topic\n\n${TICKET}`)).toBe(true);
+  // Newer versions of Git put their list into the message of a rebase too.
+  const isListed = messageOf(repo).includes("Conflicts:");
+  const warning = expect.objectContaining({ message: expect.stringContaining("list of the conflicts") as unknown });
+  expect(value).toEqual({ kind: "done", ...(isListed && { warning: warning as unknown }) });
 });
+
+test("a second conflict of a cherry-pick from a terminal leaves no list with another comment character", async () => {
+  const { repo, topic } = conflictingWithHashes();
+  repo.git("switch", "--quiet", "topic");
+  repo.write("file", "more\n");
+  repo.git("commit", "--quiet", "-am", "more");
+  const more = repo.git("rev-parse", "HEAD");
+  repo.git("switch", "--quiet", "main");
+  repo.git("config", "core.commentChar", "auto");
+  stopInTerminal(repo, "cherry-pick", topic, more);
+  const worker = await mount(repo);
+  repo.write("file", "ours\n");
+  repo.git("add", "file");
+  expect(valueOf(await step(worker, "continue"))).toMatchObject({ kind: "stopped" });
+  expect(messageOf(repo)).toContain(TICKET);
+  repo.write("file", "last\n");
+  repo.git("add", "file");
+  expect(valueOf(await step(worker, "continue"))).toEqual({ kind: "done" });
+  expect(messageOf(repo)).toBe("more");
+});
+
+test.each(["merge", "pick", "rebase"] as const)(
+  "a %s that a hook stopped keeps the lines with auto",
+  async (action) => {
+    const repo = repoWith();
+    repo.git("switch", "--quiet", "-c", "topic");
+    repo.write("added", "topic\n");
+    repo.git("add", "added");
+    repo.git("commit", "--quiet", "-m", "topic", "-m", TICKET);
+    const topic = repo.git("rev-parse", "HEAD");
+    repo.git("tag", "-a", "--cleanup=verbatim", "-m", "release", "-m", TICKET, "v1");
+    repo.git("switch", "--quiet", "main");
+    repo.write("other", "main\n");
+    repo.git("add", "other");
+    repo.git("commit", "--quiet", "-m", "main");
+    const head = repo.git("rev-parse", "HEAD");
+    if (action === "rebase") repo.git("switch", "--quiet", "topic");
+    repo.git("config", "core.commentChar", "auto");
+    const hook = join(repo.path, ".git/hooks/commit-msg");
+    addHook(repo, "commit-msg", "exit 1");
+    const worker = await mount(repo);
+    const target = {
+      merge: { commit: topic, head, ref: "refs/tags/v1" },
+      pick: { commit: topic, head },
+      rebase: { commit: head, head: topic },
+    }[action];
+    const started = valueOf(await run(worker, action, target));
+    rmSync(hook);
+    if (started.kind === "stopped") valueOf(await step(worker, "continue"));
+    expect(repo.git("status", "--porcelain")).toBe("");
+    expect((await readNow(worker)).summary).toBeNull();
+    expect(messageOf(repo)).toContain(TICKET);
+  },
+);
 
 test("a revert has the title of the commit whatever the user configured", async () => {
   const repo = repoWith();

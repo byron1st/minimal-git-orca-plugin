@@ -37,10 +37,11 @@ const STATE_FILES = [
 async function readStateFiles(repo: Repo, signal?: AbortSignal): Promise<Map<string, string[]>> {
   const output = await readGit(
     // Only Git runs on the machine of the repository. This is how it prints files, as `path NUL line`.
+    // Some builds of Git refuse an empty pattern.
     { ...repo, cwd: repo.gitDir },
     [
       ...["grep", "--no-index", "--no-color", "--no-line-number", "--no-column"],
-      ...["-a", "-H", "-z", "-e", "", "--", ...STATE_FILES],
+      ...["-a", "-H", "-z", "-G", "-e", "^", "--", ...STATE_FILES],
     ],
     { signal },
     // 1 means that there are none.
