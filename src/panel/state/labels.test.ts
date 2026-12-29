@@ -30,7 +30,7 @@ test("labels worktrees by their branch, or by their folder when HEAD is detached
 test("shows ahead and behind, and skips tags that name no commit", () => {
   const { state } = ordersApi();
   Object.assign(state.branches[1].upstream!, { ahead: 1, behind: 2 });
-  state.tags.push({ name: "tree", objectId: "1", commit: null });
+  state.tags.push({ name: "tree", objectId: "1", commit: null, at: null });
   const all = [...labelsByCommit({ ...state, ...version }, settings).values()].flat();
   expect(all).toContainEqual({ kind: "branch", name: "develop", note: "↑1 ↓2" });
   expect(all.some(({ name }) => name === "tree")).toBe(false);

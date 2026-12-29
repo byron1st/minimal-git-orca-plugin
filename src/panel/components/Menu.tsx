@@ -15,10 +15,17 @@ export type MenuItem = {
   onSelect(): void;
 };
 
-type Props = { title: string; items: MenuItem[]; at: Point; onClose(): void };
+type Props = {
+  title: string;
+  /** Whether the menu shows its title, too. */
+  showTitle?: boolean;
+  items: MenuItem[];
+  at: Point;
+  onClose(): void;
+};
 
 /** A context menu. Closes on Escape, Tab, a click outside, a scroll, and when the panel loses the focus. */
-export default function Menu({ title, items, at, onClose }: Props) {
+export default function Menu({ title, showTitle = true, items, at, onClose }: Props) {
   const element = useFloating(at, onClose);
 
   function onKeyDown(event: KeyboardEvent): void {
@@ -45,9 +52,11 @@ export default function Menu({ title, items, at, onClose }: Props) {
       onKeyDown={onKeyDown}
       onContextMenu={(event) => event.preventDefault()}
     >
-      <div className="popover-title ellipsis" title={title}>
-        {title}
-      </div>
+      {showTitle && (
+        <div className="popover-title ellipsis" title={title}>
+          {title}
+        </div>
+      )}
       {items.map(({ icon, text, note, danger, separated, disabled, onSelect }) => (
         <button
           key={text}

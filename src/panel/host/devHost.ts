@@ -9,6 +9,7 @@ import {
   ordersApi,
   originTags,
   refAnswers,
+  refsOrdersApi,
   searchCommits,
   type DevRepository,
   type ServedRepository,
@@ -164,9 +165,15 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
     "worktree.open": async () => ok({ kind: "notListed" }),
   }),
   "worktree-gone": () => ({ ...serve(ordersApi()), "worktree.open": async () => ok({ kind: "gone" }) }),
+  /** The branches and tags of the design screens that list them. */
+  refs: () => serve(refsOrdersApi()),
+  "no-tags": () => {
+    const orders = ordersApi();
+    return serve({ ...orders, state: { ...orders.state, tags: [] } });
+  },
   "no-remote": () => {
     const { repo, commits, state } = ordersApi();
-    const branches = state.branches.map(({ name, commit }) => ({ name, commit }));
+    const branches = state.branches.map(({ name, commit, at }) => ({ name, commit, at }));
     const settings = { ...designSettings(), remotes: [] };
     return serve({ repo, commits, state: { ...state, branches, remoteBranches: [], remotes: [] } }, settings);
   },
@@ -277,7 +284,7 @@ export function createDevHost(): PanelHost {
 /** Answers like the worker would for this repository. */
 function serve(initial: DevRepository, settings = designSettings()): Handlers {
   const repository: ServedRepository = { ...initial, fingerprint: "1", tips: "1" };
-  const remoteTags = originTags();
+  const remoteTags = originTags(initial);
   return {
     "repo.open": async () => ok(repository.repo),
     "repo.state": async () => {

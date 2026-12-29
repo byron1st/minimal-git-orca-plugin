@@ -34,7 +34,7 @@ export function targetOf(label: Label, commit: string, state: RepoState): RefTar
     }
     case "remote": {
       const found = state.remoteBranches.find(({ remote, branch }) => `${remote}/${branch}` === name);
-      return found ? { kind: "remoteBranch", ...found } : null;
+      return found ? { kind: "remoteBranch", ...inputOf(found) } : null;
     }
     case "current":
       return state.head.kind === "branch" ? { kind: "branch", name, commit } : null;
@@ -51,8 +51,17 @@ export function targetOf(label: Label, commit: string, state: RepoState): RefTar
   }
 }
 
+/** Only what a request takes: the branches of the state know more. */
+export const inputOf = ({ remote, branch, commit }: RemoteBranch): RemoteBranch => ({ remote, branch, commit });
+
 export function nameOf(target: RefTarget): string {
   return target.kind === "remoteBranch" ? `${target.remote}/${target.branch}` : target.name;
+}
+
+/** Its full name, which no other ref has. */
+export function refOf(target: RefTarget): string {
+  const folder = { branch: "heads", remoteBranch: "remotes", tag: "tags" }[target.kind];
+  return `refs/${folder}/${nameOf(target)}`;
 }
 
 export function switchTargetOf(target: RefTarget): SwitchTarget {
@@ -178,5 +187,6 @@ export function liveUpstream({ branches }: RepoState, name: string): Upstream | 
 export function remoteBranchOf(state: RepoState, name: string): RemoteBranch | null {
   const upstream = state.branches.find((branch) => branch.name === name)?.upstream;
   const remote = upstream && upstream.remote !== "." ? upstream.remote : defaultRemote(state);
-  return state.remoteBranches.find((each) => each.remote === remote && each.branch === name) ?? null;
+  const found = state.remoteBranches.find((each) => each.remote === remote && each.branch === name);
+  return found ? inputOf(found) : null;
 }

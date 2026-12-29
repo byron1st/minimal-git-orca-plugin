@@ -1,7 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, type KeyboardEvent, type RefObject } from "react";
 
 /** In the coordinates of the window. */
 export type Point = { x: number; y: number };
+
+/** The keys that open the menu of a row. */
+export const isMenuKey = ({ key, shiftKey }: KeyboardEvent) => key === "ContextMenu" || (key === "F10" && shiftKey);
 
 /** The space that stays free between the element and the edge of the window. */
 const EDGE_PX = 8;

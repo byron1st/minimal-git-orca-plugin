@@ -14,7 +14,8 @@ import type { Graph } from "../state/repository";
 import CommitRow from "./CommitRow";
 import { gutterWidth, ROW_HEIGHT } from "./geometry";
 import GraphLines from "./GraphLines";
-import type { Point } from "./floating";
+import { useNow, useSize } from "./hooks";
+import { isMenuKey, type Point } from "./floating";
 
 /** Rows drawn above and below the visible ones. */
 const OVERSCAN_ROWS = 10;
@@ -51,19 +52,9 @@ export default function GraphView(props: Props) {
   const { scroller, onLoadMore, onSelect, onMenu, onWorktree } = props;
   /** The last `target` that was scrolled to. */
   const reached = useRef<object>(null);
-  const [size, setSize] = useState({ width: 0, height: 0 });
+  const size = useSize(scroller);
   const [firstVisible, setFirstVisible] = useState(0);
   const now = useNow();
-
-  useLayoutEffect(() => {
-    const element = scroller.current;
-    if (!element) return;
-    const measure = () => setSize({ width: element.clientWidth, height: element.clientHeight });
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [scroller]);
 
   const { commits, layout, done } = graph;
   const uncommitted = state.changedFiles > 0;
@@ -107,7 +98,7 @@ export default function GraphView(props: Props) {
   }
 
   function onRowKeyDown(event: KeyboardEvent, hash: string): void {
-    if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
+    if (!isMenuKey(event)) return;
     event.preventDefault();
     const { left, bottom } = event.currentTarget.getBoundingClientRect();
     onMenu({ x: left + gutter, y: bottom }, hash, null);
@@ -177,14 +168,4 @@ export default function GraphView(props: Props) {
       </div>
     </main>
   );
-}
-
-/** The time in Unix seconds, moving on once a minute. */
-function useNow(): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(timer);
-  }, []);
-  return now / 1000;
 }

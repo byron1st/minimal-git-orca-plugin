@@ -2,7 +2,7 @@ import { useRef } from "react";
 import type { AppError, Changes, ChangedFile, Commit, CommitDetails, Person } from "../../protocol";
 import type { PanelHost } from "../host/types";
 import { useCommit } from "../state/commit";
-import type { Label, TagStatus } from "../state/labels";
+import { describeTagStatus, type Label } from "../state/labels";
 import CopyText from "./CopyText";
 import FilePath from "./FilePath";
 import Icon from "./Icon";
@@ -135,15 +135,8 @@ export default function CommitDetail(props: Props) {
   );
 }
 
-const ON_REMOTE: Record<TagStatus, (remote: string) => string> = {
-  same: (remote) => `Same on ${remote}`,
-  local: (remote) => `Not on ${remote}`,
-  differs: (remote) => `Different on ${remote}`,
-  unknown: (remote) => `Refresh to compare with ${remote}`,
-};
-
 function describeRef(label: Label, remote: string | null): string {
-  return label.status && remote !== null ? ON_REMOTE[label.status](remote) : kindOf(label);
+  return label.status && remote !== null ? describeTagStatus(label.status, remote) : kindOf(label);
 }
 
 function Facts({ details, onSelect }: { details: CommitDetails; onSelect(hash: string): void }) {

@@ -12,6 +12,7 @@ import {
   ordersApi,
   originTags,
   refAnswers,
+  refsOrdersApi,
   searchCommits,
   type DevRepository,
   type ServedRepository,
@@ -1979,8 +1980,8 @@ test("the remote branch of the same name is looked for on the remote of the upst
       ),
       remoteBranches: [
         ...remoteBranches,
-        { remote: "fork", branch: "develop", commit },
-        { remote: "fork", branch: "main", commit },
+        { remote: "fork", branch: "develop", commit, at: null },
+        { remote: "fork", branch: "main", commit, at: null },
       ],
     })),
   );
@@ -2462,7 +2463,7 @@ test("the details offer no push of a branch that the remote already has, whateve
   const at = (commit?: string) =>
     ordersWith((state) => {
       const branch = state.branches.find(({ name }) => name === "fix/order-total")!;
-      const there = { remote: "origin", branch: branch.name, commit: commit ?? branch.commit };
+      const there = { remote: "origin", branch: branch.name, commit: commit ?? branch.commit, at: null };
       return {
         branches: state.branches.map((each) =>
           each === branch ? { ...each, upstream: upstreamOf("origin", "main") } : each,
@@ -3388,7 +3389,7 @@ test("adds a remote, and shows what is wrong with its name", async () => {
 
 test("the hint about a missing upstream leads to its section, where it can be set", async () => {
   const { inputsOf } = await open(
-    ordersWith(({ branches }) => ({ branches: branches.map(({ name, commit }) => ({ name, commit })) })),
+    ordersWith(({ branches }) => ({ branches: branches.map((each) => ({ ...each, upstream: undefined })) })),
   );
   await click(button("Set upstream"));
   expect(document.activeElement?.textContent).toBe("Upstream branches");
@@ -3819,9 +3820,9 @@ test("adding a remote is sent once, and what is left behind is told", async () =
 test("an upstream is removed as the user saw it, also one that is gone or local", async () => {
   const { inputsOf } = await openSettings(
     ordersWith(({ branches }) => ({
-      branches: branches.map(({ name, commit }) => {
-        if (name === "develop") return { name, commit, upstream: { ...upstreamOf("origin", "old"), gone: true } };
-        return name === "main" ? { name, commit, upstream: upstreamOf(".", "develop") } : { name, commit };
+      branches: branches.map((each) => {
+        if (each.name === "develop") return { ...each, upstream: { ...upstreamOf("origin", "old"), gone: true } };
+        return { ...each, upstream: each.name === "main" ? upstreamOf(".", "develop") : undefined };
       }),
     })),
   );
@@ -3865,7 +3866,7 @@ test("a push without a remote leads to the remotes, and closes its dialog", asyn
   const repository = ordersWith(({ branches }) => ({
     remotes: [],
     remoteBranches: [],
-    branches: branches.map(({ name, commit }) => ({ name, commit })),
+    branches: branches.map((each) => ({ ...each, upstream: undefined })),
   }));
   const { inputsOf } = await open(repository);
   await click(button("Push"));
@@ -3925,4 +3926,416 @@ test("a change elsewhere does not undo a click that is still being saved", async
   expect(screen.queryByText("v2.3.1")).toBeNull();
   await setElsewhere("showTags", true);
   expect(screen.getByText("v2.3.1")).toBeTruthy();
+});
+
+const list = (name: "Branches" | "Tags") => screen.getByRole("main", { name });
+const refRow = (name: string) => button(`More actions for ${name}`).closest("li")!;
+const refTexts = (element: HTMLElement) =>
+  within(element)
+    .getAllByRole("listitem")
+    .map((item) =>
+      [...item.querySelectorAll(".ref-name, .ref-note")].map(({ textContent }) => textContent).join(" | "),
+    );
+
+/** Opens the repository on one of its lists. */
+async function openList(view: "Branches" | "Tags", repository = fakeRepository(refsOrdersApi())) {
+  const opened = await open(repository);
+  await click(button(view));
+  return opened;
+}
+
+test("the branches are listed by where they are, with their distance to the remote and their age", async () => {
+  await openList("Branches");
+  expect(button("Branches").getAttribute("aria-current")).toBe("page");
+  expect(button("Graph").hasAttribute("aria-current")).toBe(false);
+  expect(refTexts(screen.getByRole("region", { name: "Local" }))).toEqual([
+    "feature/webhook-retry | 2 to push · 4 min",
+    "develop | Up to date · 1 h",
+    "fix/order-total | Worktree, not on origin · 2 h",
+    "hotfix/mask-tokens | 1 to push · 3 d",
+    "main | Up to date · 6 d",
+    "spike/pool | Worktree folder missing · 8 d",
+  ]);
+  expect(refTexts(screen.getByRole("region", { name: "origin" }))).toEqual([
+    "develop | 1 h",
+    "feature/webhook-retry | 3 h",
+    "hotfix/mask-tokens | 6 d",
+    "main | 6 d",
+  ]);
+  const pushes = within(list("Branches")).getAllByRole("button", { name: /^Push / });
+  expect(pushes.map((each) => each.getAttribute("aria-label"))).toEqual([
+    "Push fix/order-total",
+    "Push hotfix/mask-tokens",
+  ]);
+});
+
+test("a list keeps the bar and only the buttons that are for it, and the search has no tabs", async () => {
+  await openList("Branches");
+  expect(screen.getByText("2 to push, up to date with origin")).toBeTruthy();
+  expect(button("Fetch all remotes")).toBeTruthy();
+  expect(button("Repository settings")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Find commits" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Choose visible labels" })).toBeNull();
+  expect(screen.queryByRole("main", { name: "Commit graph" })).toBeNull();
+  await click(button("Graph"));
+  await click(button("Find commits"));
+  expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
+});
+
+test("the lists show also what the graph hides, and stay open in another worktree of the repository", async () => {
+  const main = fakeRepository(ordersApi());
+  const fake = fakeHost({ a: main, b: { ...main, state: detachedOrdersApi().state } });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  await fake.setElsewhere("showRemoteBranches", false);
+  await fake.setElsewhere("showTags", false);
+  await click(button("Tags"));
+  expect(refTexts(list("Tags"))).toHaveLength(3);
+  await click(button("Branches"));
+  expect(refTexts(screen.getByRole("region", { name: "origin" }))).toHaveLength(3);
+  await fake.focus("b");
+  expect(screen.getByText("Detached at 2e91c05")).toBeTruthy();
+  expect(list("Branches")).toBeTruthy();
+});
+
+test("a page of the graph that cannot be read is no news for a list", async () => {
+  const { answers } = await open(fakeRepository(largeOrdersApi(450)));
+  answers["graph.page"] = async () => ({ ok: false, error: offline });
+  fireEvent.scroll(graph(), { target: { scrollTop: 290 * 44 } });
+  await settle();
+  expect(screen.getByRole("status").textContent).toContain("Could not read older commits.");
+  await click(button("Branches"));
+  expect(screen.queryByRole("status")).toBeNull();
+  answers["repo.check"] = async () => ({ ok: false, error: offline });
+  await wait(3_000);
+  expect(screen.getByRole("status").textContent).toContain("Last checked");
+});
+
+test("a row and its menu lead to the commit in the graph, which gets the focus", async () => {
+  await openList("Branches");
+  await click(button("Show origin/feature/webhook-retry in the graph"));
+  expect(currentRow()).toContain("Extract the webhook sender");
+  expect(within(details()).getByRole("heading", { name: "Extract the webhook sender" })).toBeTruthy();
+  expect(document.activeElement).toBe(graph());
+
+  await click(button("Tags"));
+  button("Show v2.2.0 in the graph").focus();
+  await choose(refRow("v2.2.0"), "Show in graph");
+  expect(currentRow()).toContain("Release 2.2.0");
+  expect(document.activeElement).toBe(graph());
+});
+
+test("a list has the menus of the labels without a title, and marks the row of the menu alone", async () => {
+  await openList("Branches");
+  const markedRows = () => [...document.querySelectorAll(".ref-marked .ref-name")].map((each) => each.textContent);
+  await click(button("More actions for main"));
+  const menu = screen.getByRole("menu", { name: "Actions for main" });
+  expect(menu.querySelector(".popover-title")).toBeNull();
+  expect(menuTexts()).toEqual([
+    "Show in graph",
+    "Push to originNo checkout needed",
+    "Update from origin",
+    "Switch to this branch",
+    "Create branch from here…",
+    "Rename…",
+    "Delete…",
+  ]);
+  expect(menu.querySelector(".menu-item-separated")?.textContent).toContain("Push to origin");
+  // `origin/main` is on the same commit.
+  expect(document.querySelectorAll(".ref-marked")).toHaveLength(1);
+  await click(screen.getByRole("menuitem", { name: "Rename…" }));
+  expect(markedRows()).toEqual(["main"]);
+  await click(button("Cancel"));
+  expect(markedRows()).toEqual([]);
+
+  const show = button("Show origin/main in the graph");
+  show.focus();
+  fireEvent.keyDown(show, { key: "F10", shiftKey: true });
+  expect(menuTexts()).toEqual([
+    "Show in graph",
+    "Switch to this branchCreates a local branch if there is none",
+    "Create branch from here…",
+    "Delete from origin…",
+  ]);
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(document.activeElement).toBe(show);
+});
+
+test("a branch is pushed from its row, and asks for the remote where there are two", async () => {
+  const { inputsOf } = await openList(
+    "Branches",
+    ordersWith(() => ({ remotes: ["origin", "fork"] })),
+  );
+  await click(button("Push fix/order-total"));
+  expect(inputsOf("ref.push")).toEqual([]);
+  await wait(1_000);
+  await click(within(dialog()).getByRole("button", { name: "Push" }));
+  expect(inputsOf("ref.push")).toEqual([
+    { workspaceId: "a", kind: "branch", name: "fix/order-total", objectId: full("b07a9d4"), remote: "origin" },
+  ]);
+  await wait(3_000);
+  expect(refRow("fix/order-total").textContent).toContain("Worktree, up to date");
+  expect(screen.queryByRole("button", { name: "Push fix/order-total" })).toBeNull();
+});
+
+test("a new branch starts at HEAD and marks no row, and there is none before the first commit of a branch", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { inputsOf } = await openList("Branches", repository);
+  await click(button("New branch"));
+  expect(document.querySelector(".ref-marked")).toBeNull();
+  type("Name", "topic");
+  await click(button("Create"));
+  expect(inputsOf("branch.create")).toEqual([{ workspaceId: "a", name: "topic", commit: full("9f3c1e2") }]);
+  await wait(3_000);
+  expect(refRow("topic")).toBeTruthy();
+
+  const head = { kind: "unborn" as const, name: "fresh" };
+  Object.assign(repository, { state: { ...repository.state, head }, fingerprint: "f9" });
+  await wait(3_000);
+  expect(screen.queryByRole("button", { name: "New branch" })).toBeNull();
+});
+
+test("the filter finds names in any case, marks them, and stays while another tab is open", async () => {
+  await openList("Branches");
+  const filter = () => screen.getByRole<HTMLInputElement>("textbox", { name: "Filter branches" });
+  type("Filter branches", " ORDER ");
+  expect(refTexts(list("Branches"))).toEqual(["fix/order-total | Worktree, not on origin · 2 h"]);
+  expect(list("Branches").querySelector("mark")?.textContent).toBe("order");
+  expect(screen.queryByRole("region", { name: "origin" })).toBeNull();
+  await click(button("Tags"));
+  expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Filter tags" }).value).toBe("");
+  type("Filter tags", "nothing");
+  expect(screen.getByText("No tags match this filter.")).toBeTruthy();
+  await click(button("Branches"));
+  expect(filter().value).toBe(" ORDER ");
+
+  await click(button("Clear filter"));
+  expect(filter().value).toBe("");
+  expect(document.activeElement).toBe(filter());
+  expect(screen.queryByRole("button", { name: "Clear filter" })).toBeNull();
+  type("Filter branches", "origin");
+  expect(screen.getByText("No branches match this filter.")).toBeTruthy();
+  fireEvent.keyDown(filter(), { key: "Escape", isComposing: true });
+  expect(filter().value).toBe("origin");
+  fireEvent.keyDown(filter(), { key: "Escape" });
+  expect(filter().value).toBe("");
+});
+
+test("a section closes and keeps the count of what the filter finds", async () => {
+  await openList("Branches");
+  const header = () => within(screen.getByRole("region", { name: "origin" })).getByRole("button", { name: /^origin/ });
+  await click(header());
+  expect(header().getAttribute("aria-expanded")).toBe("false");
+  expect(within(screen.getByRole("region", { name: "origin" })).queryAllByRole("listitem")).toEqual([]);
+  type("Filter branches", "main");
+  expect(header().textContent).toBe("origin1");
+  await click(button("Tags"));
+  await click(button("Branches"));
+  expect(header().getAttribute("aria-expanded")).toBe("false");
+  await click(header());
+  expect(refTexts(screen.getByRole("region", { name: "origin" }))).toEqual(["main | 6 d"]);
+});
+
+test("the tags say how they compare once the remote has been read, and only a new one offers a push", async () => {
+  await openList("Tags", fakeRepository(ordersApi()));
+  expect(refTexts(list("Tags"))[0]).toBe("v2.4.0-rc.1 | Refresh to compare with origin · 1 d");
+  await click(button("Fetch all remotes"));
+  expect(refTexts(list("Tags"))).toEqual([
+    "v2.4.0-rc.1 | Not on origin · 1 d",
+    "v2.3.1 | Same on origin · 6 d",
+    "v2.3.0 | Differs from origin · 12 d",
+  ]);
+  expect(list("Tags").querySelector(".ref-differs")?.textContent).toBe("Differs from origin");
+  const pushes = within(list("Tags")).getAllByRole("button", { name: /^Push / });
+  expect(pushes.map((each) => each.getAttribute("aria-label"))).toEqual(["Push v2.4.0-rc.1"]);
+  await click(button("Show v2.3.0 in the graph"));
+  expect(within(details()).getByText("Differs from origin")).toBeTruthy();
+});
+
+test("a tag of something else than a commit is listed without a way to the graph", async () => {
+  const tag = { name: "tree", objectId: full("7ee"), commit: null, at: null };
+  await openList(
+    "Tags",
+    ordersWith(({ tags }) => ({ tags: [...tags, tag], remotes: [] })),
+  );
+  expect(refTexts(list("Tags")).at(-1)).toBe("tree | ");
+  expect(screen.queryByRole("button", { name: "Show tree in the graph" })).toBeNull();
+  fireEvent.contextMenu(refRow("tree"));
+  expect(menuTexts()).toEqual(["Push…Only this tag", "Delete…"]);
+});
+
+test("without tags or branches a list says how to make one, and offers no way to make a tag", async () => {
+  await openList(
+    "Tags",
+    ordersWith(() => ({ tags: [] })),
+  );
+  expect(screen.getByText("No tags yet")).toBeTruthy();
+  expect(screen.getByText("To create one, right-click a commit in the graph.")).toBeTruthy();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByRole("button", { name: /new|create/i })).toBeNull();
+  cleanup();
+
+  const { state } = detachedOrdersApi();
+  await openList(
+    "Branches",
+    ordersWith(() => ({ ...state, branches: [], remoteBranches: [] })),
+  );
+  expect(screen.getByText("No branches yet")).toBeTruthy();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(button("New branch")).toBeTruthy();
+});
+
+test("a list that is cut says so, also when nothing is left of it", async () => {
+  const cut = { branchesTruncated: true, remoteBranchesTruncated: true, tagsTruncated: true };
+  await openList(
+    "Branches",
+    ordersWith(() => ({ ...cut, tags: [] })),
+  );
+  type("Filter branches", "nothing");
+  expect(screen.getByText("Older local branches are not shown.")).toBeTruthy();
+  expect(screen.getByText("Older remote branches are not shown.")).toBeTruthy();
+  await click(button("Tags"));
+  expect(screen.getByText("Older tags are not shown.")).toBeTruthy();
+  expect(screen.queryByText("No tags yet")).toBeNull();
+});
+
+test("the deletion of a remote branch asks only with what the worker takes", async () => {
+  const { inputsOf } = await openList("Branches", fakeRepository(ordersApi()));
+  await choose(refRow("origin/develop"), "Delete from origin…");
+  await wait(1_000);
+  await click(within(dialog()).getByRole("button", { name: /Delete/ }));
+  await wait(3_000);
+  await choose(refRow("main"), "Delete…");
+  await wait(1_000);
+  await click(screen.getByRole("radio", { name: /^Both/ }));
+  await click(within(dialog()).getByRole("button", { name: /^Delete/ }));
+  const inputs = inputsOf("branch.lost");
+  expect(inputs).toHaveLength(2);
+  expect(inputs[0]).toMatchObject({ remoteBranch: { branch: "develop", commit: full("c8e52f1") } });
+  expect(inputs[1]).toMatchObject({ remoteBranch: { branch: "main", commit: full("e64f7d8") } });
+  for (const input of inputs) expect(input).not.toHaveProperty("remoteBranch.at");
+});
+
+test("tags that arrive in an empty list fill the panel", async () => {
+  const repository = ordersWith(() => ({ tags: [] }));
+  await openList("Tags", repository);
+  expect(screen.getByText("No tags yet")).toBeTruthy();
+  const [tag] = ordersApi().state.tags;
+  const tags = Array.from({ length: 40 }, (_, index) => ({ ...tag, name: `v1.${index}` }));
+  Object.assign(repository, { state: { ...repository.state, tags }, fingerprint: "f2" });
+  await wait(3_000);
+  // 660 pixels have room for 15 rows of 44.
+  expect(within(list("Tags")).getAllByRole("listitem").length).toBeGreaterThanOrEqual(15);
+});
+
+test("a date that JavaScript cannot hold does not take the panel down", async () => {
+  await openList(
+    "Tags",
+    ordersWith(({ tags }) => ({ tags: [{ ...tags[0], at: 99_999_999_999_999 }] })),
+  );
+  expect(within(list("Tags")).getAllByRole("listitem")).toHaveLength(1);
+});
+
+test("a tag leads to a commit that the graph has not read yet", async () => {
+  const large = largeOrdersApi(2_500);
+  const old = large.commits[2_400];
+  const tag = { name: "v0.1.0", objectId: old.hash, commit: old.hash, at: old.committedAt };
+  const repository = fakeRepository({ ...large, state: { ...large.state, tags: [tag] } });
+  const { takeRequests } = await openList("Tags", repository);
+  takeRequests();
+  await click(button("Show v0.1.0 in the graph"));
+  expect(takeRequests()).toContain("graph.page");
+  await wait(100);
+  // One more row for the uncommitted changes. The row is in view, whatever its place there.
+  const offset = 2_401 * 44 - graph().scrollTop;
+  expect(offset).toBeGreaterThanOrEqual(0);
+  expect(offset).toBeLessThanOrEqual(660 - 44);
+  fireEvent.scroll(graph());
+  expect(currentRow()).toContain(old.subject);
+  expect(document.activeElement).toBe(graph());
+});
+
+test("another worktree closes what a list has open, and another repository starts with its graph", async () => {
+  const main = fakeRepository(ordersApi());
+  const fake = fakeHost({
+    a: main,
+    b: { ...main, state: detachedOrdersApi().state },
+    c: fakeRepository(ordersApi(), "other"),
+  });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  await click(button("Branches"));
+  type("Filter branches", "main");
+  await click(button("More actions for main"));
+  await fake.focus("b");
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(document.querySelector(".ref-marked")).toBeNull();
+  await choose(refRow("main"), "Rename…");
+  expect(dialog()).toBeTruthy();
+  await fake.focus("a");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.querySelector(".ref-marked")).toBeNull();
+  expect(refTexts(list("Branches"))).toHaveLength(2);
+
+  await fake.focus("c");
+  expect(title()).toBe("other");
+  expect(graph()).toBeTruthy();
+  await click(button("Branches"));
+  expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Filter branches" }).value).toBe("");
+});
+
+test("a branch that goes away or gets another name while it is marked leaves no other row marked", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { inputsOf } = await openList("Branches", repository);
+  const { state } = repository;
+  const marked = () => [...document.querySelectorAll(".ref-marked .ref-name")].map((each) => each.textContent);
+  await choose(refRow("main"), "Rename…");
+  expect(marked()).toEqual(["main"]);
+  const branches = state.branches.map((each) => (each.name === "main" ? { ...each, name: "trunk" } : each));
+  Object.assign(repository, { state: { ...state, branches }, fingerprint: "f2" });
+  await wait(3_000);
+  expect(refRow("trunk")).toBeTruthy();
+  expect(marked()).toEqual([]);
+  await click(button("Cancel"));
+
+  await click(button("More actions for trunk"));
+  const others = branches.filter(({ name }) => name !== "trunk");
+  Object.assign(repository, { state: { ...state, branches: others }, fingerprint: "f3" });
+  await wait(3_000);
+  expect(screen.queryByRole("button", { name: "More actions for trunk" })).toBeNull();
+  expect(marked()).toEqual([]);
+  // The menu is still about the branch that is gone, and not about the one that took its place.
+  await click(screen.getByRole("menuitem", { name: "Delete…" }));
+  expect(dialog().textContent).toContain("trunk");
+  expect(inputsOf("ref.delete")).toEqual([]);
+});
+
+test("without a current branch every row can be pushed, and a new branch starts at the detached commit", async () => {
+  const { inputsOf } = await openList("Branches", fakeRepository(detachedOrdersApi()));
+  const row = refRow("feature/webhook-retry");
+  expect(row.textContent).toContain("2 to push");
+  expect(within(row).getByRole("button", { name: "Push feature/webhook-retry" })).toBeTruthy();
+  expect(document.querySelector(".ref-current")).toBeNull();
+  await click(button("New branch"));
+  type("Name", "topic");
+  await click(button("Create"));
+  expect(inputsOf("branch.create")).toEqual([{ workspaceId: "a", name: "topic", commit: full("2e91c05") }]);
+});
+
+test("a list of a host that does not answer keeps its rows, filter and way to the graph", async () => {
+  const { answers } = await openList("Tags");
+  answers["repo.check"] = async () => ({ ok: false, error: offline });
+  await wait(3_000);
+  expect(screen.getByRole("status").textContent).toContain("Last checked");
+  type("Filter tags", "2.2.4");
+  expect(refTexts(list("Tags"))).toHaveLength(1);
+  await click(button("Show v2.2.4 in the graph"));
+  expect(currentRow()).toContain("Release 2.2.4");
+  expect(screen.getByRole("status").textContent).toContain("Last checked");
+});
+
+test("a repository without commits has no tabs", async () => {
+  await open(fakeRepository(emptyOrdersApi()));
+  expect(screen.getByText("No commits yet")).toBeTruthy();
+  expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
 });

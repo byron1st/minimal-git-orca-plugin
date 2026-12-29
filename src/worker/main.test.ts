@@ -165,9 +165,10 @@ test("repo.state reads branches, tags, worktrees and changed files", async () =>
   repo.commit("ours 1");
   repo.commit("ours 2");
   repo.git("tag", "light", first);
-  repo.git("tag", "-a", "-m", "note", "annotated", first);
-  repo.git("tag", "-a", "-m", "note", "nested", "annotated");
+  repo.gitWith({ date: 1_900_000_000 }, "tag", "-a", "-m", "note", "annotated", first);
+  repo.gitWith({ date: 1_900_000_060 }, "tag", "-a", "-m", "note", "nested", "annotated");
   repo.git("tag", "tree", "HEAD^{tree}");
+  repo.gitWith({ date: 1_900_000_120 }, "tag", "-a", "-m", "note", "noted-tree", "HEAD^{tree}");
   const detached = newPath("detached");
   repo.git("worktree", "add", "--quiet", "--detach", detached, first);
   const gone = newPath("gone");
@@ -181,6 +182,8 @@ test("repo.state reads branches, tags, worktrees and changed files", async () =>
 
   const worker = await mount(repo.path, detached);
   const state = await readState(worker);
+  const dateOf = (commit: string) => Number(repo.git("log", "-1", "--format=%ct", commit));
+  const firstAt = dateOf(first);
   const upstream = { remote: "team/origin", gone: false, ahead: 0, behind: 0 };
   expect(state).toMatchObject({
     head: { kind: "branch", name: "main", commit: base },
@@ -197,32 +200,37 @@ test("repo.state reads branches, tags, worktrees and changed files", async () =>
       {
         name: "main",
         commit: base,
+        at: dateOf(base),
         upstream: { ...upstream, branch: "main", ref: "refs/remotes/team/origin/main", ahead: 3, behind: 1 },
       },
       {
         name: "old",
         commit: first,
+        at: firstAt,
         upstream: { ...upstream, branch: "old", ref: "refs/remotes/team/origin/old", gone: true },
       },
-      { name: "alone", commit: first },
-      { name: "gone", commit: first },
+      { name: "alone", commit: first, at: firstAt },
+      { name: "gone", commit: first, at: firstAt },
     ]),
   );
   expect(state.remoteBranches).toHaveLength(2);
   expect(state.remoteBranches).toEqual(
     expect.arrayContaining([
-      { remote: "team/origin", branch: "main", commit: theirs },
-      { remote: "team/origin", branch: "feature/x", commit: first },
+      { remote: "team/origin", branch: "main", commit: theirs, at: dateOf(theirs) },
+      { remote: "team/origin", branch: "feature/x", commit: first, at: firstAt },
     ]),
   );
   const tagId = (name: string) => repo.git("rev-parse", `refs/tags/${name}`);
-  expect(state.tags).toHaveLength(4);
+  // Newest first, by the date of the tag where it has one.
+  expect(state.tags.slice(0, 3).map(({ name }) => name)).toEqual(["noted-tree", "nested", "annotated"]);
+  expect(state.tags).toHaveLength(5);
   expect(state.tags).toEqual(
     expect.arrayContaining([
-      { name: "light", objectId: first, commit: first },
-      { name: "annotated", objectId: tagId("annotated"), commit: first },
-      { name: "nested", objectId: tagId("nested"), commit: first },
-      { name: "tree", objectId: tagId("tree"), commit: null },
+      { name: "light", objectId: first, commit: first, at: firstAt },
+      { name: "annotated", objectId: tagId("annotated"), commit: first, at: 1_900_000_000 },
+      { name: "nested", objectId: tagId("nested"), commit: first, at: 1_900_000_060 },
+      { name: "tree", objectId: tagId("tree"), commit: null, at: null },
+      { name: "noted-tree", objectId: tagId("noted-tree"), commit: null, at: 1_900_000_120 },
     ]),
   );
   expect(state.worktrees).toHaveLength(3);
@@ -746,7 +754,9 @@ test.each([[null], ["+refs/tags/*:refs/tags/*"]])(
     const { tags, truncated } = valueOf(valueOf(await fetchFrom(worker)).remoteTags);
     const after = await readState(worker);
     expect(after.head).toEqual(before.head);
-    expect(after.remoteBranches).toEqual([{ remote: "origin", branch: "main", commit: theirs }]);
+    expect(after.remoteBranches).toEqual([
+      { remote: "origin", branch: "main", commit: theirs, at: expect.any(Number) },
+    ]);
     expect(after.tags.map(({ name }) => name).sort()).toEqual(["mine", "moved", "new", "same"]);
     expect(repo.git("rev-parse", "refs/tags/moved")).toBe(mine);
 
@@ -792,7 +802,12 @@ test("remote.fetch of one remote does not depend on another that fails", async (
   });
   expect(await fetchFrom(worker, "nowhere")).toMatchObject({ ok: false, error: { code: "git_failed" } });
   valueOf(await fetchFrom(worker));
-  expect((await readState(worker)).remoteBranches).toContainEqual({ remote: "origin", branch: "main", commit: theirs });
+  expect((await readState(worker)).remoteBranches).toContainEqual({
+    remote: "origin",
+    branch: "main",
+    commit: theirs,
+    at: expect.any(Number),
+  });
 });
 
 test("remote.fetch that cannot read the tags afterwards says so, and the news are there", async () => {
@@ -808,7 +823,12 @@ echo "fatal: the remote hung up" >&2; exit 128`);
     error: { code: "git_failed", detail: "fatal: the remote hung up" },
   });
   expect(worker.logs.join()).toContain("git ls-remote exited with 128");
-  expect((await readState(worker)).remoteBranches).toContainEqual({ remote: "origin", branch: "main", commit: theirs });
+  expect((await readState(worker)).remoteBranches).toContainEqual({
+    remote: "origin",
+    branch: "main",
+    commit: theirs,
+    at: expect.any(Number),
+  });
 });
 
 test("remote.fetch does not take another refused ref for a tag that differs", async () => {

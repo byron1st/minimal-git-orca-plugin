@@ -12,7 +12,7 @@ export async function readState(repo: Repo, signal?: AbortSignal): Promise<RepoS
   const snapshot = await readSnapshot(repo, { track: true }, signal);
   const { refs, worktrees, status, remotes } = snapshot;
   const remoteBranches = refs.remoteBranches
-    .map(({ path, commit }) => ({ ...splitRemotePath(path, remotes), commit }))
+    .map(({ path, commit, at }) => ({ ...splitRemotePath(path, remotes), commit, at }))
     .filter(isBranch);
 
   let budget = RESPONSE_BUDGET - jsonBytes([worktrees, remotes, status]);
