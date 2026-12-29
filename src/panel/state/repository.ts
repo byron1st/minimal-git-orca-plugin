@@ -16,6 +16,9 @@ const PAGE_COMMITS = 300;
 const CHECK_INTERVAL_MS = { local: 3_000, remote: 10_000 };
 const MAX_CHECK_INTERVAL_MS = 300_000;
 
+/** A workspace whose id is known, so that the worker can be asked about it. */
+type Workspace = { id: string; name: string };
+
 export type Graph = { commits: Commit[]; layout: GraphLayout; done: boolean; tips: string };
 
 /** Why the screen may be out of date, and when it last was not (Unix milliseconds). */
@@ -25,7 +28,7 @@ export type Stale = { error: AppError; checkedAt: number };
 type RepoTitle = Pick<RepoInfo, "name" | "host">;
 
 export type View =
-  /** No workspace is focused. */
+  /** Orca names no workspace: none is focused, or it cannot look it up yet. */
   | { kind: "none" }
   | { kind: "loading"; repo: RepoTitle }
   | { kind: "failed"; repo: RepoTitle; error: AppError }
@@ -109,9 +112,15 @@ export function useRepository(host: PanelHost): Repository {
 
 function createWatcher(host: PanelHost, initial: View, publish: (view: View) => void) {
   let view = initial;
-  let workspace: FocusedWorkspace | null = null;
+  let workspace: Workspace | null = null;
+  /** What Orca said last. */
+  let focused: FocusedWorkspace | null = null;
+  /** Goes up whenever `focused` is followed. The id of a workspace that was looked up under an older number is dropped. */
+  let following = 0;
   /** Goes up with every opened workspace. An answer that started under an older number is dropped. */
   let generation = 0;
+  /** The last try to open `workspace` failed. The screen cannot tell, as it keeps the failure while an event tries again. */
+  let openFailed = false;
   /** The generation whose repository is on screen. While it is behind, the screen still shows the one before. */
   let shown = 0;
   /** The generation whose check is running, so that checks never overlap. */
@@ -142,25 +151,72 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     );
   }
 
-  async function open(target: FocusedWorkspace | null): Promise<void> {
+  /** Leaves the open workspace, and drops every answer about it. */
+  function leave(): void {
+    generation++;
+    clearTimeout(timer);
+    workspace = null;
+  }
+
+  /** Opens the focused workspace unless it is open already, and asks the worker for its id if Orca did not tell it. */
+  async function follow(): Promise<void> {
+    const current = ++following;
+    let target: Workspace | null = null;
+    if (focused && focused.id !== null) {
+      target = { id: focused.id, name: focused.name };
+    } else if (focused) {
+      const repo = { name: focused.name, host: null };
+      if (view.kind === "none") dispatch({ type: "opening", repo });
+      // This can be the open workspace, so nothing about that is dropped before the answer.
+      const found = await ask(host.request("workspace.focused", undefined));
+      if (current !== following) return;
+      if (!found.ok) {
+        // Most likely only a terminal of the open workspace changed, so the screen and what is typed there stay.
+        if (repo.name === workspace?.name && !openFailed) {
+          return dispatch({ type: "check failed", stale: { error: found.error, checkedAt } });
+        }
+        leave();
+        return dispatch({ type: "failed", repo, error: found.error });
+      }
+      target = found.value;
+    }
+    // The event also comes when a terminal opens or closes. After a failure that is a reason to look again.
+    if (target && target.id === workspace?.id && !openFailed) {
+      // Its name can have changed.
+      workspace = target;
+      return;
+    }
+    if (target && target.id !== workspace?.id && view.kind !== "ready") {
+      dispatch({ type: "opening", repo: { name: target.name, host: null } });
+    }
+    await open(target);
+  }
+
+  async function open(target: Workspace | null): Promise<void> {
     const current = ++generation;
     clearTimeout(timer);
     workspace = target;
+    openFailed = false;
     if (!target) return dispatch({ type: "closed" });
 
     const opened = await ask(host.request("repo.open", { workspaceId: target.id }));
     if (current !== generation) return;
     if (!opened.ok) {
       const { error } = opened;
+      openFailed = true;
       return dispatch({ type: "failed", repo: { name: target.name, host: error.host ?? null }, error });
     }
     const repo = opened.value;
     // Another worktree of the same repository has the same graph.
     const known = view.kind === "ready" && view.repo.key === repo.key ? view.graph : null;
-    if (!known) dispatch({ type: "opening", repo });
+    // An event that tries again after a failure keeps that on screen until there is something better to show.
+    if (!known && view.kind !== "failed") dispatch({ type: "opening", repo });
     const loaded = await read(target.id, known);
     if (current !== generation) return;
-    if (!loaded.ok) return dispatch({ type: "failed", repo, error: loaded.error });
+    if (!loaded.ok) {
+      openFailed = true;
+      return dispatch({ type: "failed", repo, error: loaded.error });
+    }
     checkedAt = Date.now();
     shown = current;
     missed = 0;
@@ -255,27 +311,24 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
 
   return {
     start(): () => void {
-      const stop = host.onWorkspace((focused) => {
-        // The event also comes when a terminal opens or closes. After a failure that is a reason to look again.
-        if (focused && focused.id === workspace?.id && view.kind !== "failed") return;
-        if (focused && focused.id !== workspace?.id && view.kind !== "ready") {
-          dispatch({ type: "opening", repo: { name: focused.name, host: null } });
-        }
-        void open(focused);
+      const stop = host.onWorkspace((next) => {
+        focused = next;
+        void follow();
       });
       return () => {
         stop();
-        generation++;
-        clearTimeout(timer);
-        workspace = null;
+        following++;
+        leave();
       };
     },
     loadMore: (limit?: number) => void loadMore(limit),
     check: () => void check(),
     retry() {
-      if (!workspace) return;
-      dispatch({ type: "opening", repo: { name: workspace.name, host: null } });
-      void open(workspace);
+      // Without a workspace, looking up its id has failed.
+      const target = workspace ?? focused;
+      if (!target) return;
+      dispatch({ type: "opening", repo: { name: target.name, host: null } });
+      void (workspace ? open(workspace) : follow());
     },
   };
 }

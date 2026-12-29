@@ -3425,6 +3425,17 @@ function activate(orca) {
 			return result;
 		};
 	}
+	orca.panels.handle("workspace.focused", (_input, { signal }) => settle("workspace.focused", signal, async () => {
+		const context = await orca.host.call("workspace.readContext");
+		if (!context?.workspaceId) throw new AppFailure({
+			code: "git_failed",
+			message: "Orca did not say which workspace is focused."
+		}, context ? "The workspace has no id" : "No workspace");
+		return {
+			id: context.workspaceId,
+			name: context.displayName
+		};
+	}));
 	orca.panels.handle("repo.open", answer("repo.open", parseWorkspace, describeWorkspace, workspaces.open));
 	orca.panels.handle("repo.state", answer("repo.state", parseWorkspace, ({ repo }, _input, signal) => readState(repo, signal)));
 	orca.panels.handle("repo.check", answer("repo.check", parseCheck, async ({ repo }, { fingerprint }, signal) => ({ changed: await readFingerprint(repo, signal) !== fingerprint })));

@@ -29,7 +29,7 @@ test("passes requests, the focused workspace and settings through window.orca", 
   emit({ context: { workspaceId: "w", displayName: "orders", branch: "main", terminals: [] } });
   emit({ context: { displayName: "no id", branch: "", terminals: [] } });
   emit({ context: null });
-  expect(handler.mock.calls).toEqual([[{ id: "w", name: "orders" }], [null], [null]]);
+  expect(handler.mock.calls).toEqual([[{ id: "w", name: "orders" }], [{ id: null, name: "no id" }], [null]]);
   stop();
   expect(dispose).toHaveBeenCalled();
 

@@ -43,6 +43,7 @@ function fakeRepository(repository: DevRepository, name = "orders-api"): FakeRep
 function fakeHost(repositories: Record<string, FakeRepository>) {
   const ok = <T,>(value: T): Result<T> => ({ ok: true, value });
   const answers: Answers = {
+    "workspace.focused": async () => ok({ id: "a", name: "workspace a" }),
     "repo.open": async ({ workspaceId }) => ok(repositories[workspaceId].repo),
     "repo.state": async ({ workspaceId }) => {
       const { state, fingerprint, tips } = repositories[workspaceId];
@@ -105,6 +106,11 @@ function fakeHost(repositories: Record<string, FakeRepository>) {
     },
     async focus(id: string | null) {
       await act(async () => handler(id === null ? null : { id, name: `workspace ${id}` }));
+      await settle();
+    },
+    /** Focuses a workspace whose id Orca keeps from the panel. `workspace.focused` answers with it. */
+    async focusWithoutId(name: string) {
+      await act(async () => handler({ id: null, name }));
       await settle();
     },
   };
@@ -199,7 +205,18 @@ test("follows the focused workspace and drops late answers of the one before", a
   expect(screen.getByText("Detached at 2e91c05")).toBeTruthy();
 
   await fake.focus(null);
-  expect(screen.getByText("This workspace is not a Git repository")).toBeTruthy();
+  expect(screen.getByText("No workspace to show")).toBeTruthy();
+});
+
+test("without a workspace from Orca, says so and does not claim that there is no Git repository", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  render(<App host={fake.host} />);
+  await fake.focus(null);
+  expect(screen.getByText("No workspace to show")).toBeTruthy();
+  expect(screen.getByText(/wait until Orca is connected to it, then switch to it again\.$/)).toBeTruthy();
+  expect(screen.queryByText(/not a Git repository/)).toBeNull();
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(fake.takeRequests()).toEqual([]);
 });
 
 test("a page that arrives after a switch does not join the graph of the next repository", async () => {
@@ -280,6 +297,225 @@ test("ignores workspace events that only concern terminals", async () => {
   takeRequests();
   await focus("a");
   expect(takeRequests()).toEqual([]);
+});
+
+/** What the worker says about the focused workspace. */
+const focusedOn = (id: string): PluginRequestOutput<"workspace.focused"> => ({
+  ok: true,
+  value: { id, name: `workspace ${id}` },
+});
+
+test("follows workspaces whose ids only the worker knows, and stays when only a terminal changed", async () => {
+  const fake = fakeHost({
+    a: fakeRepository(ordersApi(), "first"),
+    b: fakeRepository(detachedOrdersApi(), "second"),
+  });
+  render(<App host={fake.host} />);
+  await fake.focusWithoutId("workspace a");
+  expect(title()).toBe("first");
+
+  fake.takeRequests();
+  await fake.focusWithoutId("workspace a");
+  expect(fake.takeRequests()).toEqual(["workspace.focused"]);
+  expect(title()).toBe("first");
+
+  fake.answers["workspace.focused"] = async () => focusedOn("b");
+  await fake.focusWithoutId("workspace b");
+  expect(title()).toBe("second");
+  expect(screen.getByText("Detached at 2e91c05")).toBeTruthy();
+});
+
+test("a terminal that opens during the first load of a workspace without an id does not start it again", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  const slow = deferred<Result<RepoInfo>>();
+  const openNow = fake.answers["repo.open"];
+  fake.answers["repo.open"] = () => slow.promise;
+  render(<App host={fake.host} />);
+  await fake.focusWithoutId("workspace a");
+  await fake.focusWithoutId("workspace a");
+  expect(fake.inputsOf("repo.open")).toEqual([{ workspaceId: "a" }]);
+
+  slow.resolve(await openNow({ workspaceId: "a" }));
+  await settle();
+  expect(title()).toBe("orders-api");
+  expect(rowOf("Release 2.3.1")).toBeTruthy();
+});
+
+type Fake = ReturnType<typeof fakeHost>;
+test.each([
+  ["a workspace with an id", (fake: Fake) => fake.focus("b"), "Detached at 2e91c05"],
+  [
+    "another one without an id",
+    (fake: Fake) => {
+      fake.answers["workspace.focused"] = async () => focusedOn("b");
+      return fake.focusWithoutId("workspace b");
+    },
+    "Detached at 2e91c05",
+  ],
+  ["none", (fake: Fake) => fake.focus(null), "No workspace to show"],
+])("drops the late id of a workspace when the focus has moved to %s", async (_to, move, text) => {
+  const fake = fakeHost({
+    a: fakeRepository(ordersApi(), "first"),
+    b: fakeRepository(detachedOrdersApi(), "second"),
+  });
+  const late = deferred<PluginRequestOutput<"workspace.focused">>();
+  fake.answers["workspace.focused"] = () => late.promise;
+  render(<App host={fake.host} />);
+  await fake.focusWithoutId("workspace a");
+  await move(fake);
+  expect(screen.getByText(text)).toBeTruthy();
+
+  late.resolve(focusedOn("a"));
+  await settle();
+  expect(screen.getByText(text)).toBeTruthy();
+  expect(fake.inputsOf("repo.open")).not.toContainEqual({ workspaceId: "a" });
+});
+
+test.each([
+  ["trying again", () => click(button("Try again"))],
+  ["the next event", (fake: Fake) => fake.focusWithoutId("workspace a")],
+])("a workspace whose id cannot be found out shows the error until %s finds it", async (_how, again) => {
+  const fake = fakeHost({
+    a: fakeRepository(ordersApi(), "first"),
+    b: fakeRepository(detachedOrdersApi(), "second"),
+  });
+  render(<App host={fake.host} />);
+  await fake.focus("b");
+  const lookUp = fake.answers["workspace.focused"];
+  fake.answers["workspace.focused"] = async () => ({ ok: false, error: offline });
+  await fake.focusWithoutId("workspace a");
+  expect(screen.getByText(offline.message)).toBeTruthy();
+  expect(title()).toBe("workspace a");
+  expect(screen.queryByText("This workspace is not a Git repository")).toBeNull();
+  // The workspace before is not looked at any more.
+  fake.takeRequests();
+  await wait(30_000);
+  expect(fake.takeRequests()).toEqual([]);
+
+  fake.answers["workspace.focused"] = lookUp;
+  await again(fake);
+  expect(title()).toBe("first");
+  expect(rowOf("Release 2.3.1")).toBeTruthy();
+});
+
+test("events during a slow retry after a failure do not start it again, and keep the failure on screen", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  const openNow = fake.answers["repo.open"];
+  fake.answers["repo.open"] = async () => ({ ok: false, error: offline });
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  expect(screen.getByText(offline.message)).toBeTruthy();
+
+  const slow = deferred<Result<RepoInfo>>();
+  fake.answers["repo.open"] = () => slow.promise;
+  fake.takeRequests();
+  await fake.focus("a");
+  await fake.focus("a");
+  expect(fake.takeRequests()).toEqual(["repo.open"]);
+  expect(screen.getByText(offline.message)).toBeTruthy();
+
+  // The next event may try again once this one has failed too, here only after the repository was found.
+  const slowState = deferred<PluginRequestOutput<"repo.state">>();
+  const stateNow = fake.answers["repo.state"];
+  fake.answers["repo.state"] = () => slowState.promise;
+  slow.resolve(await openNow({ workspaceId: "a" }));
+  await settle();
+  expect(screen.getByText(offline.message)).toBeTruthy();
+  slowState.resolve({ ok: false, error: offline });
+  await settle();
+  Object.assign(fake.answers, { "repo.open": openNow, "repo.state": stateNow });
+  await fake.focus("a");
+  expect(title()).toBe("orders-api");
+  expect(rowOf("Release 2.3.1")).toBeTruthy();
+});
+
+test("a failed id lookup for the open workspace keeps the screen and its checks, and says so", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  render(<App host={fake.host} />);
+  await fake.focusWithoutId("workspace a");
+  const scroller = graph();
+
+  fake.answers["workspace.focused"] = async () => ({ ok: false, error: offline });
+  await fake.focusWithoutId("workspace a");
+  expect(graph()).toBe(scroller);
+  expect(screen.getByRole("status").textContent).toContain(offline.message);
+
+  fake.takeRequests();
+  await wait(3_000);
+  expect(fake.takeRequests()).toEqual(["repo.check"]);
+  expect(graph()).toBe(scroller);
+  expect(screen.queryByText(offline.message, { exact: false })).toBeNull();
+});
+
+test("a renamed workspace is still the open one when a later id lookup fails", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  render(<App host={fake.host} />);
+  await fake.focusWithoutId("workspace a");
+  const scroller = graph();
+  fake.answers["workspace.focused"] = async () => ({ ok: true, value: { id: "a", name: "renamed" } });
+  await fake.focusWithoutId("renamed");
+
+  fake.answers["workspace.focused"] = async () => ({ ok: false, error: offline });
+  await fake.focusWithoutId("renamed");
+  expect(graph()).toBe(scroller);
+  expect(screen.getByRole("status").textContent).toContain(offline.message);
+});
+
+test.each([
+  ["the first load", null, () => screen.getByRole("main", { name: "Loading commits" })],
+  ["a retry after a failure", offline, () => screen.getByText(offline.message)],
+])("a failed id lookup during %s does not stop that", async (_when, failure, before) => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  const openNow = fake.answers["repo.open"];
+  render(<App host={fake.host} />);
+  if (failure) {
+    fake.answers["repo.open"] = async () => ({ ok: false, error: failure });
+    await fake.focusWithoutId("workspace a");
+  }
+  const slow = deferred<Result<RepoInfo>>();
+  fake.answers["repo.open"] = () => slow.promise;
+  await fake.focusWithoutId("workspace a");
+
+  const lookupError: AppError = { code: "git_failed", message: "Orca did not say which workspace is focused." };
+  fake.answers["workspace.focused"] = async () => ({ ok: false, error: lookupError });
+  await fake.focusWithoutId("workspace a");
+  expect(before()).toBeTruthy();
+  expect(screen.queryByText(lookupError.message)).toBeNull();
+
+  slow.resolve(await openNow({ workspaceId: "a" }));
+  await settle();
+  expect(title()).toBe("orders-api");
+  expect(rowOf("Release 2.3.1")).toBeTruthy();
+});
+
+test("a workspace without an id that follows none shows that it loads while its id is looked up", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  const slow = deferred<PluginRequestOutput<"workspace.focused">>();
+  fake.answers["workspace.focused"] = () => slow.promise;
+  render(<App host={fake.host} />);
+  await fake.focus(null);
+  expect(screen.getByText("No workspace to show")).toBeTruthy();
+
+  await fake.focusWithoutId("workspace a");
+  expect(screen.queryByText("No workspace to show")).toBeNull();
+  expect(screen.getByRole("main", { name: "Loading commits" })).toBeTruthy();
+  slow.resolve(focusedOn("a"));
+  await settle();
+  expect(rowOf("Release 2.3.1")).toBeTruthy();
+});
+
+test("closing the panel while an id is looked up opens nothing", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  const late = deferred<PluginRequestOutput<"workspace.focused">>();
+  fake.answers["workspace.focused"] = () => late.promise;
+  const { unmount } = render(<App host={fake.host} />);
+  await fake.focusWithoutId("workspace a");
+  expect(fake.takeRequests()).toEqual(["workspace.focused"]);
+
+  unmount();
+  late.resolve(focusedOn("a"));
+  await wait(30_000);
+  expect(fake.takeRequests()).toEqual([]);
 });
 
 test("draws the labels of every kind", async () => {

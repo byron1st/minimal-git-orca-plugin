@@ -85,6 +85,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     };
   }
 
+  orca.panels.handle("workspace.focused", (_input, { signal }) =>
+    settle("workspace.focused", signal, async () => {
+      const context = await orca.host.call("workspace.readContext");
+      // The panel asks only while one is focused. Orca also answers null when it failed to look.
+      if (!context?.workspaceId) {
+        const message = "Orca did not say which workspace is focused.";
+        throw new AppFailure({ code: "git_failed", message }, context ? "The workspace has no id" : "No workspace");
+      }
+      return { id: context.workspaceId, name: context.displayName };
+    }),
+  );
   orca.panels.handle("repo.open", answer("repo.open", parseWorkspace, describeWorkspace, workspaces.open));
   orca.panels.handle(
     "repo.state",
