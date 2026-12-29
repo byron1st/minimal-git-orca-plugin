@@ -965,6 +965,63 @@ test("trying an unreachable host again can fail again, and then shows the new ca
   expect(rowOf("Release 2.3.1")).toBeTruthy();
 });
 
+const unreachable: AppError = { code: "host_unreachable", message: "The server did not answer.", host: "build-01" };
+
+test("events after a host could not be reached try it again as rarely as the checks do", async () => {
+  const { focus, inputsOf } = await openFailing(unreachable);
+  const tries = [0];
+  for (let second = 1; second <= 150; second++) {
+    await wait(1_000);
+    await focus("a");
+    if (inputsOf("repo.open").length > tries.length) tries.push(second);
+  }
+  expect(tries).toEqual([0, 20, 60, 140]);
+  expect(inputsOf("repo.open")).toHaveLength(4);
+  expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+});
+
+test("an event that came too early is made up for, until the host answers", async () => {
+  const { focus, recover, takeRequests } = await openFailing(unreachable);
+  await wait(5_000);
+  takeRequests();
+  await focus("a");
+  await wait(14_999);
+  expect(takeRequests()).toEqual([]);
+  await wait(1);
+  expect(takeRequests()).toEqual(["repo.open"]);
+  // No other event comes.
+  recover();
+  await wait(39_999);
+  expect(takeRequests()).toEqual([]);
+  await wait(1);
+  expect(rowOf("Release 2.3.1")).toBeTruthy();
+});
+
+test("a way to another workspace and back does not try an unreachable host again too early", async () => {
+  const fake = fakeHost({
+    a: fakeRepository(ordersApi(), "first"),
+    b: fakeRepository(detachedOrdersApi(), "second"),
+  });
+  const openNow = fake.answers["repo.open"];
+  fake.answers["repo.open"] = async (input) =>
+    input.workspaceId === "a" ? { ok: false, error: unreachable } : openNow(input);
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  for (let round = 0; round < 3; round++) {
+    await fake.focus("b");
+    expect(title()).toBe("second");
+    await fake.focus("a");
+    expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+  }
+  const triesOfA = () => fake.inputsOf("repo.open").filter((input) => JSON.stringify(input).includes('"a"'));
+  expect(triesOfA()).toHaveLength(1);
+
+  fake.answers["repo.open"] = openNow;
+  await wait(20_000);
+  expect(triesOfA()).toHaveLength(2);
+  expect(title()).toBe("first");
+});
+
 test("a switch between this machine and a host changes the name in the header and the time between checks", async () => {
   const [a, b] = [fakeRepository(ordersApi()), fakeRepository(ordersApi())];
   Object.assign(b.repo, { host: "build-01", key: "ssh:t1:orders-api" });
