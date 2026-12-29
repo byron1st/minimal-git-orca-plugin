@@ -966,6 +966,307 @@ test("trying an unreachable host again can fail again, and then shows the new ca
   expect(rowOf("Release 2.3.1")).toBeTruthy();
 });
 
+const unreachable: AppError = { code: "host_unreachable", message: "The server did not answer.", host: "build-01" };
+
+test("events after a host could not be reached try it again as rarely as the checks do", async () => {
+  const { focus, inputsOf } = await openFailing(unreachable);
+  const tries = [0];
+  for (let second = 1; second <= 150; second++) {
+    await wait(1_000);
+    await focus("a");
+    if (inputsOf("repo.open").length > tries.length) tries.push(second);
+  }
+  expect(tries).toEqual([0, 20, 60, 140]);
+  expect(inputsOf("repo.open")).toHaveLength(4);
+  expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+});
+
+test("an event that came too early is made up for, until the host answers", async () => {
+  const { focus, recover, takeRequests } = await openFailing(unreachable);
+  await wait(5_000);
+  takeRequests();
+  await focus("a");
+  await wait(14_999);
+  expect(takeRequests()).toEqual([]);
+  await wait(1);
+  expect(takeRequests()).toEqual(["repo.open"]);
+  // No other event comes.
+  recover();
+  await wait(39_999);
+  expect(takeRequests()).toEqual([]);
+  await wait(1);
+  expect(rowOf("Release 2.3.1")).toBeTruthy();
+});
+
+/** Two workspaces. Opening `a` answers whatever `answerA` holds, and `b` always opens. */
+function fakeHostWithFailing(answerA: () => Promise<Result<RepoInfo>>) {
+  const fake = fakeHost({
+    a: fakeRepository(ordersApi(), "first"),
+    b: fakeRepository(detachedOrdersApi(), "second"),
+  });
+  const openNow = fake.answers["repo.open"];
+  const setAnswer = (answer: () => Promise<Result<RepoInfo>>) => {
+    fake.answers["repo.open"] = (input) => (input.workspaceId === "a" ? answer() : openNow(input));
+  };
+  setAnswer(answerA);
+  render(<App host={fake.host} />);
+  return {
+    ...fake,
+    setAnswer,
+    openA: () => openNow({ workspaceId: "a" }),
+    /** How often `a` was opened so far. */
+    triesOfA: () => fake.inputsOf("repo.open").filter((input) => JSON.stringify(input).includes('"a"')).length,
+  };
+}
+const failUnreachable = async (): Promise<Result<RepoInfo>> => ({ ok: false, error: unreachable });
+
+test("a way to another workspace and back does not try an unreachable host again too early", async () => {
+  const { focus, openA, setAnswer, triesOfA } = fakeHostWithFailing(failUnreachable);
+  await focus("a");
+  for (let round = 0; round < 3; round++) {
+    await focus("b");
+    expect(title()).toBe("second");
+    await focus("a");
+    expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+  }
+  expect(triesOfA()).toBe(1);
+
+  setAnswer(openA);
+  await wait(20_000);
+  expect(triesOfA()).toBe(2);
+  expect(title()).toBe("first");
+});
+
+test("an event while the host is being tried is made up for, again and again, at most 5 minutes apart", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  const slow = deferred<Result<RepoInfo>>();
+  fake.answers["repo.open"] = () => slow.promise;
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  await fake.focus("a");
+  fake.answers["repo.open"] = async () => ({ ok: false, error: unreachable });
+  slow.resolve({ ok: false, error: unreachable });
+  await settle();
+
+  // No other event comes.
+  const pauses: number[] = [];
+  for (let pause = 10; pauses.length < 6 && pause <= 400; pause += 10) {
+    const before = fake.inputsOf("repo.open").length;
+    await wait(10_000);
+    if (fake.inputsOf("repo.open").length === before) continue;
+    pauses.push(pause);
+    pause = 0;
+  }
+  expect(pauses).toEqual([20, 40, 80, 160, 300, 300]);
+});
+
+test("overlapping tries that fail after the focus has moved on count as one failure", async () => {
+  const tries = [deferred<Result<RepoInfo>>(), deferred<Result<RepoInfo>>()];
+  const { focus, setAnswer, triesOfA } = fakeHostWithFailing(() => tries[0].promise);
+  await focus("a");
+  await focus("b");
+  setAnswer(() => tries[1].promise);
+  await focus("a");
+  await focus("b");
+  expect(triesOfA()).toBe(2);
+  for (const slow of tries) slow.resolve({ ok: false, error: unreachable });
+  await settle();
+  expect(title()).toBe("second");
+
+  setAnswer(failUnreachable);
+  await focus("a");
+  expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+  await wait(19_999);
+  expect(triesOfA()).toBe(2);
+  await wait(1);
+  expect(triesOfA()).toBe(3);
+});
+
+test.each<[string, AppError | null]>([
+  ["a success", null],
+  ["a folder without Git", { code: "not_a_repo", message: "This workspace is not in a Git repository." }],
+  ["a failure of Git", offline],
+])("%s ends the pending try of an unreachable host and forgets its failures", async (_what, error) => {
+  const { focus, openA, setAnswer, triesOfA } = fakeHostWithFailing(failUnreachable);
+  await focus("a");
+  await focus("a");
+  await wait(20_000);
+  expect(triesOfA()).toBe(2);
+  // The next try is now 40 seconds away, but the user does not have to wait.
+  setAnswer(error ? async () => ({ ok: false, error }) : openA);
+  await click(button("Try again"));
+  expect(triesOfA()).toBe(3);
+  expect(screen.queryByText("Could not reach build-01")).toBeNull();
+  await wait(60_000);
+  expect(triesOfA()).toBe(3);
+
+  setAnswer(failUnreachable);
+  await focus("b");
+  await focus("a");
+  expect(triesOfA()).toBe(4);
+  await focus("a");
+  await wait(19_999);
+  expect(triesOfA()).toBe(4);
+  await wait(1);
+  expect(triesOfA()).toBe(5);
+});
+
+test("a workspace without an id waits for its unreachable host too, also when its id lookup fails", async () => {
+  const fake = fakeHostWithFailing(failUnreachable);
+  await fake.focusWithoutId("workspace a");
+  fake.takeRequests();
+  await fake.focusWithoutId("workspace a");
+  await wait(5_000);
+  const lookUp = fake.answers["workspace.focused"];
+  fake.answers["workspace.focused"] = async () => ({ ok: false, error: offline });
+  await fake.focusWithoutId("workspace a");
+  expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+  expect(screen.queryByText(offline.message)).toBeNull();
+  await wait(14_999);
+  expect(fake.takeRequests()).toEqual(["workspace.focused", "workspace.focused"]);
+  // The interval is over, but which workspace is focused is still not known.
+  await wait(1);
+  expect(fake.takeRequests()).toEqual(["workspace.focused"]);
+  expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+  fake.answers["workspace.focused"] = lookUp;
+  await wait(20_000);
+  expect(fake.takeRequests()).toEqual(["workspace.focused", "repo.open"]);
+});
+
+test("an event while trying again looks up the id does not take the try away", async () => {
+  const fake = fakeHostWithFailing(failUnreachable);
+  await fake.focusWithoutId("workspace a");
+  const slow = deferred<PluginRequestOutput<"workspace.focused">>();
+  fake.answers["workspace.focused"] = () => slow.promise;
+  await click(button("Try again"));
+  await fake.focusWithoutId("workspace a");
+  slow.resolve(focusedOn("a"));
+  await settle();
+  expect(fake.triesOfA()).toBe(2);
+});
+
+test("trying again without an answer to the id lookup does not start tries of its own", async () => {
+  const fake = fakeHostWithFailing(failUnreachable);
+  await fake.focusWithoutId("workspace a");
+  const lookUp = fake.answers["workspace.focused"];
+  fake.answers["workspace.focused"] = async () => ({ ok: false, error: offline });
+  await click(button("Try again"));
+  fake.answers["workspace.focused"] = lookUp;
+  await wait(60_000);
+  expect(fake.triesOfA()).toBe(1);
+});
+
+test.each([
+  ["the pending try", () => wait(20_000)],
+  ["trying again", () => click(button("Try again"))],
+])("%s never opens a workspace that only has the name of the focused one", async (_how, again) => {
+  const fake = fakeHostWithFailing(failUnreachable);
+  await fake.focus("a");
+  fake.answers["workspace.focused"] = async () => ({ ok: false, error: offline });
+  // This is `b`, which has the same name.
+  await fake.focusWithoutId("workspace a");
+  await again();
+  expect(fake.triesOfA()).toBe(1);
+  expect(fake.inputsOf("workspace.focused")).toHaveLength(2);
+  expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+
+  fake.answers["workspace.focused"] = async () => ({ ok: true, value: { id: "b", name: "workspace a" } });
+  await again();
+  expect(title()).toBe("second");
+  expect(fake.triesOfA()).toBe(1);
+});
+
+test("trying again after a failed id lookup does not wait for the unreachable host, and counts as a try", async () => {
+  const fake = fakeHostWithFailing(failUnreachable);
+  await fake.focusWithoutId("workspace a");
+  await fake.focus("b");
+  const lookUp = fake.answers["workspace.focused"];
+  fake.answers["workspace.focused"] = async () => ({ ok: false, error: offline });
+  await fake.focusWithoutId("workspace a");
+  expect(screen.getByText(offline.message)).toBeTruthy();
+  expect(fake.triesOfA()).toBe(1);
+
+  fake.answers["workspace.focused"] = lookUp;
+  await click(button("Try again"));
+  expect(fake.triesOfA()).toBe(2);
+  expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+  await fake.focusWithoutId("workspace a");
+  await wait(39_999);
+  expect(fake.triesOfA()).toBe(2);
+  await wait(1);
+  expect(fake.triesOfA()).toBe(3);
+});
+
+test("the pending try of an unreachable host waits until the page is visible", async () => {
+  const { focus, recover, takeRequests } = await openFailing(unreachable);
+  await focus("a");
+  takeRequests();
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  await wait(120_000);
+  expect(takeRequests()).toEqual([]);
+  visibility.mockReturnValue("visible");
+  recover();
+  await wait(20_000);
+  expect(rowOf("Release 2.3.1")).toBeTruthy();
+});
+
+test.each([
+  ["before the pending try of an unreachable host", true],
+  ["while an unreachable host is being tried", false],
+])("closing the panel %s ends the tries", async (_when, failsBefore) => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  const slow = deferred<Result<RepoInfo>>();
+  fake.answers["repo.open"] = () => slow.promise;
+  const { unmount } = render(<App host={fake.host} />);
+  await fake.focus("a");
+  await fake.focus("a");
+  const fail = async () => {
+    slow.resolve({ ok: false, error: unreachable });
+    await settle();
+  };
+  if (failsBefore) await fail();
+  unmount();
+  if (!failsBefore) await fail();
+  await wait(60_000);
+  expect(fake.takeRequests()).toEqual(["repo.open"]);
+});
+
+test("a try that fails after a way to another workspace and back moves the pending one", async () => {
+  const { focus, setAnswer, triesOfA } = fakeHostWithFailing(failUnreachable);
+  await focus("a");
+  await wait(15_000);
+  const slow = deferred<Result<RepoInfo>>();
+  setAnswer(() => slow.promise);
+  await click(button("Try again"));
+  await focus("b");
+  await focus("a");
+  await wait(4_000);
+  slow.resolve({ ok: false, error: unreachable });
+  await settle();
+  setAnswer(failUnreachable);
+  // The second failure in a row, so the next try is 40 seconds away.
+  await wait(39_999);
+  expect(triesOfA()).toBe(2);
+  await wait(1);
+  expect(triesOfA()).toBe(3);
+});
+
+test("a try that fails after a later one has worked does not count", async () => {
+  const slow = deferred<Result<RepoInfo>>();
+  const { focus, openA, setAnswer } = fakeHostWithFailing(() => slow.promise);
+  await focus("a");
+  await focus("b");
+  setAnswer(openA);
+  await focus("a");
+  expect(title()).toBe("first");
+  slow.resolve({ ok: false, error: unreachable });
+  await settle();
+  await focus("b");
+  await focus("a");
+  expect(screen.queryByText("Could not reach build-01")).toBeNull();
+  expect(title()).toBe("first");
+});
+
 test("a switch between this machine and a host changes the name in the header and the time between checks", async () => {
   const [a, b] = [fakeRepository(ordersApi()), fakeRepository(ordersApi())];
   Object.assign(b.repo, { host: "build-01", key: "ssh:t1:orders-api" });
@@ -4574,4 +4875,77 @@ test("a repository without commits has no tabs", async () => {
   await open(fakeRepository(emptyOrdersApi()));
   expect(screen.getByText("No commits yet")).toBeTruthy();
   expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
+});
+
+test("a list gives way to the failure of another worktree, and is there again once that can be reached", async () => {
+  const main = fakeRepository(ordersApi());
+  const fake = fakeHost({ a: main, b: { ...main, state: detachedOrdersApi().state } });
+  const openNow = fake.answers["repo.open"];
+  fake.answers["repo.open"] = async (input) =>
+    input.workspaceId === "b" ? { ok: false, error: unreachable } : openNow(input);
+  const triesOfB = () => fake.inputsOf("repo.open").filter((input) => JSON.stringify(input).includes('"b"')).length;
+  render(<App host={fake.host} />);
+  await fake.focus("a");
+  await click(button("Branches"));
+  await click(button("More actions for main"));
+
+  await fake.focus("b");
+  const isFailure = () => {
+    expect(screen.getByText("Could not reach build-01")).toBeTruthy();
+    expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
+    expect(screen.queryByRole("main", { name: "Branches" })).toBeNull();
+    expect(screen.queryByRole("menu")).toBeNull();
+  };
+  isFailure();
+  // While it waits, events change nothing on the screen.
+  await fake.focus("b");
+  await wait(19_999);
+  isFailure();
+  expect(triesOfB()).toBe(1);
+  // The one that waited has failed too, and the next one is 40 seconds away.
+  await wait(1);
+  isFailure();
+  expect(triesOfB()).toBe(2);
+
+  fake.answers["repo.open"] = openNow;
+  await click(button("Try again"));
+  expect(triesOfB()).toBe(3);
+  expect(graph()).toBeTruthy();
+  await click(button("Branches"));
+  expect(screen.getByText("Detached at 2e91c05")).toBeTruthy();
+  expect(refRow("main")).toBeTruthy();
+});
+
+test("a list whose host is lost keeps its filter, and only its button checks before the interval is over", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.repo.host = "build-01";
+  const { answers, focus, takeRequests } = await openList("Branches", repository);
+  type("Filter branches", "main");
+  const check = answers["repo.check"];
+  answers["repo.check"] = async () => ({ ok: false, error: unreachable });
+  await wait(10_000);
+  expect(screen.getByRole("status").textContent).toContain("build-01 is not answering.");
+  takeRequests();
+  await focus("a");
+  await wait(19_000);
+  expect(takeRequests()).toEqual([]);
+
+  answers["repo.check"] = check;
+  await click(button("Try again"));
+  expect(takeRequests()).toEqual(["repo.check"]);
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(refTexts(list("Branches"))).toHaveLength(2);
+});
+
+test("a failed id lookup keeps the open list and its filter", async () => {
+  const fake = fakeHost({ a: fakeRepository(ordersApi()) });
+  render(<App host={fake.host} />);
+  await fake.focusWithoutId("workspace a");
+  await click(button("Branches"));
+  type("Filter branches", "main");
+  fake.answers["workspace.focused"] = async () => ({ ok: false, error: offline });
+  await fake.focusWithoutId("workspace a");
+  expect(screen.getByRole("status").textContent).toContain(offline.message);
+  expect(refTexts(list("Branches"))).toHaveLength(2);
+  expect(fake.inputsOf("repo.open")).toHaveLength(1);
 });

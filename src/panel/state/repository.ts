@@ -45,6 +45,24 @@ export type View =
       pageError: AppError | null;
     };
 
+/** Why a workspace did not open: its host could not be reached. */
+type Unreached = {
+  repo: RepoTitle;
+  error: AppError;
+  /** How many tries in a row have failed. */
+  missed: number;
+  /** When an event may open the workspace again, on the clock of `performance.now()`. */
+  retryAt: number;
+};
+
+/** One try to open a workspace. */
+type Try = {
+  id: string;
+  generation: number;
+  /** How many tries in a row had failed when this one started, so that two at the same time are one failure. */
+  missedBefore: number;
+};
+
 type Action =
   | { type: "closed" }
   | { type: "opening"; repo: RepoTitle }
@@ -92,6 +110,13 @@ function extend(graph: Graph, { commits, done }: GraphPage): Graph {
   return { ...graph, commits: [...graph.commits, ...commits], layout: layout(commits, graph.layout), done };
 }
 
+/** The time to the next try, after `missed` in a row did not reach the host. */
+function intervalOf(host: string | null, missed: number): number {
+  const interval = host === null ? CHECK_INTERVAL_MS.local : CHECK_INTERVAL_MS.remote;
+  // Every try signs in anew, and a server can lock out who fails too often.
+  return Math.min(interval * 2 ** missed, MAX_CHECK_INTERVAL_MS);
+}
+
 export type Repository = {
   view: View;
   /** Reads the next page of the graph, `limit` commits long. Does nothing while one is on its way. */
@@ -121,6 +146,18 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
   let generation = 0;
   /** The last try to open `workspace` failed. The screen cannot tell, as it keeps the failure while an event tries again. */
   let openFailed = false;
+  /** How the latest try to open each workspace ended, by id: `unreached` is null if it reached the host. */
+  const tries = new Map<string, { generation: number; unreached: Unreached | null }>();
+  /**
+   * An event for `workspace` came while that was being opened, or too early to open it again. Stays set until the
+   * workspace opens or fails for another reason than its host, so that the tries go on.
+   */
+  let eventWaits = false;
+  /**
+   * The user tries the focused workspace again, and does not have to wait for an unreachable host. Not a parameter of
+   * `follow`, because an event can start that anew while the id is looked up.
+   */
+  let retrying = false;
   /** The generation whose repository is on screen. While it is behind, the screen still shows the one before. */
   let shown = 0;
   /** The generation whose check is running, so that checks never overlap. */
@@ -130,7 +167,7 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let checkedAt = 0;
   /** How many checks in a row did not reach the host. */
-  let missed = 0;
+  let missedChecks = 0;
   /** The graph whose next page is on its way. */
   let extending: Graph | null = null;
 
@@ -139,16 +176,13 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     publish(view);
   }
 
-  function schedule(host: string | null): void {
-    const interval = host === null ? CHECK_INTERVAL_MS.local : CHECK_INTERVAL_MS.remote;
-    timer = setTimeout(
-      () => {
-        if (document.visibilityState === "hidden") schedule(host);
-        else void check();
-      },
-      // Every try signs in anew, and a server can lock out who fails too often.
-      Math.min(interval * 2 ** missed, MAX_CHECK_INTERVAL_MS),
-    );
+  /** Calls `connect` after `delay`. While the page is hidden, it waits another interval instead. */
+  function schedule(host: string | null, missed: number, connect: () => void, delay = intervalOf(host, missed)): void {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (document.visibilityState === "hidden") schedule(host, missed, connect);
+      else connect();
+    }, delay);
   }
 
   /** Leaves the open workspace, and drops every answer about it. */
@@ -156,6 +190,45 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     generation++;
     clearTimeout(timer);
     workspace = null;
+  }
+
+  /**
+   * Remembers how a try ended, also when the screen has moved on, as the way back must not connect too early.
+   * Returns false if a later try of the same workspace has ended already, because that one knows better.
+   */
+  function remember(id: string, started: number, unreached: Unreached | null): boolean {
+    const last = tries.get(id);
+    if (last && last.generation > started) return false;
+    tries.set(id, { generation: started, unreached });
+    return true;
+  }
+
+  /** Shows why `workspace` could not be reached, and follows the focus again in time if an event waits for that. */
+  function showUnreached({ repo, error, missed, retryAt }: Unreached): void {
+    openFailed = true;
+    dispatch({ type: "failed", repo, error });
+    if (!eventWaits) return;
+    // Rounded up, because a timer drops the fraction and would come too early.
+    const left = Math.ceil(retryAt - performance.now());
+    // The time is over already if only the id lookup failed. That waits another interval.
+    schedule(repo.host, missed, () => void follow(), left > 0 ? left : undefined);
+  }
+
+  /** Remembers why a try failed, and shows it if that is still about `workspace`. */
+  function fail({ id, generation: started, missedBefore }: Try, repo: RepoTitle, error: AppError): void {
+    if (error.code === "host_unreachable") {
+      const missed = missedBefore + 1;
+      const failure = { repo, error, missed, retryAt: performance.now() + intervalOf(repo.host, missed) };
+      if (!remember(id, started, failure)) return;
+      // After a way to another workspace and back, the screen can show an earlier failure of this one.
+      if (started === generation || (openFailed && workspace?.id === id)) showUnreached(failure);
+      return;
+    }
+    remember(id, started, null);
+    if (started !== generation) return;
+    openFailed = true;
+    eventWaits = false;
+    dispatch({ type: "failed", repo, error });
   }
 
   /** Opens the focused workspace unless it is open already, and asks the worker for its id if Orca did not tell it. */
@@ -170,25 +243,49 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
       // This can be the open workspace, so nothing about that is dropped before the answer.
       const found = await ask(host.request("workspace.focused", undefined));
       if (current !== following) return;
-      if (!found.ok) {
-        // Most likely only a terminal of the open workspace changed, so the screen and what is typed there stay.
-        if (repo.name === workspace?.name && !openFailed) {
-          return dispatch({ type: "check failed", stale: { error: found.error, checkedAt } });
+      if (found.ok) {
+        target = found.value;
+      } else {
+        // With the same name, most likely only a terminal of `workspace` changed, so what is on screen stays.
+        const same = repo.name === workspace?.name ? workspace : null;
+        const failure = same && openFailed ? tries.get(same.id)?.unreached : null;
+        if (failure) {
+          // It can still be another workspace, so nothing is opened before a later lookup has found the id.
+          eventWaits ||= !retrying;
+          retrying = false;
+          return showUnreached(failure);
         }
-        leave();
-        return dispatch({ type: "failed", repo, error: found.error });
+        retrying = false;
+        if (!same || openFailed) {
+          leave();
+          return dispatch({ type: "failed", repo, error: found.error });
+        }
+        // It is open or being opened, and that goes on.
+        dispatch({ type: "check failed", stale: { error: found.error, checkedAt } });
+        target = same;
       }
-      target = found.value;
     }
+    const isRetry = retrying;
+    retrying = false;
     // The event also comes when a terminal opens or closes. After a failure that is a reason to look again.
     if (target && target.id === workspace?.id && !openFailed) {
       // Its name can have changed.
       workspace = target;
+      // Once it is open, its checks find what is new.
+      eventWaits = shown !== generation;
       return;
+    }
+    const failure = target && tries.get(target.id)?.unreached;
+    if (target && failure && !isRetry && performance.now() < failure.retryAt) {
+      leave();
+      workspace = target;
+      eventWaits = true;
+      return showUnreached(failure);
     }
     if (target && target.id !== workspace?.id && view.kind !== "ready") {
       dispatch({ type: "opening", repo: { name: target.name, host: null } });
     }
+    eventWaits = eventWaits && target?.id === workspace?.id;
     await open(target);
   }
 
@@ -199,29 +296,26 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     openFailed = false;
     if (!target) return dispatch({ type: "closed" });
 
+    const missedBefore = tries.get(target.id)?.unreached?.missed ?? 0;
+    const attempt: Try = { id: target.id, generation: current, missedBefore };
     const opened = await ask(host.request("repo.open", { workspaceId: target.id }));
+    if (!opened.ok) return fail(attempt, { name: target.name, host: opened.error.host ?? null }, opened.error);
+    remember(target.id, current, null);
     if (current !== generation) return;
-    if (!opened.ok) {
-      const { error } = opened;
-      openFailed = true;
-      return dispatch({ type: "failed", repo: { name: target.name, host: error.host ?? null }, error });
-    }
     const repo = opened.value;
     // Another worktree of the same repository has the same graph.
     const known = view.kind === "ready" && view.repo.key === repo.key ? view.graph : null;
     // An event that tries again after a failure keeps that on screen until there is something better to show.
     if (!known && view.kind !== "failed") dispatch({ type: "opening", repo });
     const loaded = await read(target.id, known);
+    if (!loaded.ok) return fail(attempt, repo, loaded.error);
     if (current !== generation) return;
-    if (!loaded.ok) {
-      openFailed = true;
-      return dispatch({ type: "failed", repo, error: loaded.error });
-    }
     checkedAt = Date.now();
     shown = current;
-    missed = 0;
+    eventWaits = false;
+    missedChecks = 0;
     dispatch({ type: "loaded", workspaceId: target.id, repo, ...loaded.value });
-    schedule(repo.host);
+    schedule(repo.host, missedChecks, () => void check());
   }
 
   /** Reads the state, and the graph unless `known` still fits. */
@@ -283,7 +377,7 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
       if (loaded.ok) dispatch({ type: "loaded", workspaceId, repo, ...loaded.value });
       else error = loaded.error;
     }
-    missed = error?.code === "host_unreachable" ? missed + 1 : 0;
+    missedChecks = error?.code === "host_unreachable" ? missedChecks + 1 : 0;
     if (error) {
       dispatch({ type: "check failed", stale: { error, checkedAt } });
     } else {
@@ -293,7 +387,7 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     }
     checking = 0;
     if (checkAgain) void check();
-    else schedule(repo.host);
+    else schedule(repo.host, missedChecks, () => void check());
   }
 
   async function loadMore(limit = PAGE_COMMITS): Promise<void> {
@@ -312,6 +406,7 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
   return {
     start(): () => void {
       const stop = host.onWorkspace((next) => {
+        if (next?.id !== focused?.id || next?.name !== focused?.name) retrying = false;
         focused = next;
         void follow();
       });
@@ -324,11 +419,10 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     loadMore: (limit?: number) => void loadMore(limit),
     check: () => void check(),
     retry() {
-      // Without a workspace, looking up its id has failed.
-      const target = workspace ?? focused;
-      if (!target) return;
-      dispatch({ type: "opening", repo: { name: target.name, host: null } });
-      void (workspace ? open(workspace) : follow());
+      if (!focused) return;
+      dispatch({ type: "opening", repo: { name: focused.name, host: null } });
+      retrying = true;
+      void follow();
     },
   };
 }
