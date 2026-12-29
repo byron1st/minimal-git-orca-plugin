@@ -7,6 +7,7 @@ import {
   SETTING_KEYS,
   textProblem,
   urlProblem,
+  type ConflictSide,
   type DeleteInput,
   type Link,
   type LostInput,
@@ -18,6 +19,9 @@ import {
   type SeenRemote,
   type Setting,
   type SettingKey,
+  type HistoryInput,
+  type StashPlace,
+  type StashSeen,
   type SwitchTarget,
   type UpdateInput,
   type WorkspaceInput,
@@ -27,12 +31,16 @@ import { field } from "./field";
 import { createBranch, readLostCommits, renameBranch } from "./git/branch";
 import { requestDeadline } from "./git/change";
 import { readCommit } from "./git/commit";
+import { resolveConflict } from "./git/conflicts";
 import { followBranch, isAllowed, readSettings, writeSetting } from "./git/config";
 import { deleteRef } from "./git/deleteRef";
+import { abortOperation, continueOperation, reviewHistory, runHistoryAction, skipOperation } from "./git/history";
+import { readOperationDetails } from "./git/operation";
 import { forcePush, pushRef, reviewForcePush } from "./git/push";
 import { fullName, requireValidName } from "./git/refName";
 import { fetchRemote, readRemoteRefs, readRemoteTags, requireRemote } from "./git/remote";
 import { addRemote, editRemote, removeRemote } from "./git/remoteConfig";
+import { applyStash, branchFromStash, dropStash, listStashes, saveStash } from "./git/stash";
 import { readFingerprint, readGraphPage, readState, searchGraph } from "./git/state";
 import { switchTo } from "./git/switch";
 import { createTag } from "./git/tag";
@@ -253,6 +261,128 @@ export default function activate(orca: OrcaWorkerApi): void {
       workspaces.openConfig(workspace, workspaceId, signal),
     ),
   );
+  orca.panels.handle(
+    "history.review",
+    answer("history.review", parseHistory, ({ repo }, input, signal) => reviewHistory(repo, input, signal)),
+  );
+  for (const action of ["merge", "rebase", "pick", "revert"] as const) {
+    orca.panels.handle(
+      `history.${action}`,
+      answer(`history.${action}`, parseHistory, ({ repo }, { deadline, ...input }, signal) =>
+        runHistoryAction(
+          repo,
+          { ...input, action },
+          { deadline, signal, onLate: (change) => void logLate(`history.${action}`, signal, change) },
+        ),
+      ),
+    );
+  }
+  orca.panels.handle(
+    "operation.read",
+    answer("operation.read", parseWorkspace, ({ repo }, _input, signal) => readOperationDetails(repo, signal)),
+  );
+  orca.panels.handle(
+    "operation.continue",
+    answer("operation.continue", parseContinue, ({ repo }, { deadline, token, restage, confirmMarkers }, signal) =>
+      continueOperation(
+        repo,
+        { token, restage, confirmMarkers },
+        {
+          deadline,
+          signal,
+          onLate: (change) => void logLate("operation.continue", signal, change),
+        },
+      ),
+    ),
+  );
+  orca.panels.handle(
+    "operation.skip",
+    answer("operation.skip", parseToken, ({ repo }, { deadline, token }, signal) =>
+      skipOperation(repo, token, {
+        deadline,
+        signal,
+        onLate: (change) => void logLate("operation.skip", signal, change),
+      }),
+    ),
+  );
+  orca.panels.handle(
+    "operation.abort",
+    answer("operation.abort", parseToken, ({ repo }, { deadline, token }, signal) =>
+      abortOperation(repo, token, {
+        deadline,
+        signal,
+        onLate: (change) => void logLate("operation.abort", signal, change),
+      }),
+    ),
+  );
+  orca.panels.handle(
+    "conflict.resolve",
+    answer("conflict.resolve", parseResolve, ({ repo }, { deadline, token, path, side }, signal) =>
+      resolveConflict(
+        repo,
+        { token, path, side },
+        {
+          deadline,
+          signal,
+          onLate: (change) => void logLate("conflict.resolve", signal, change),
+        },
+      ),
+    ),
+  );
+  orca.panels.handle(
+    "conflict.open",
+    answer("conflict.open", parseConflictPath, (workspace, { workspaceId, path }, signal) =>
+      workspaces.openConflict(workspace, workspaceId, path, signal),
+    ),
+  );
+  orca.panels.handle(
+    "stash.list",
+    answer("stash.list", parseWorkspace, ({ repo }, _input, signal) => listStashes(repo, signal)),
+  );
+  orca.panels.handle(
+    "stash.save",
+    answer("stash.save", parseStashSave, ({ repo }, { deadline, message, includeUntracked }, signal) =>
+      saveStash(
+        repo,
+        { message, includeUntracked },
+        {
+          deadline,
+          signal,
+          onLate: (change) => void logLate("stash.save", signal, change),
+        },
+      ),
+    ),
+  );
+  orca.panels.handle(
+    "stash.apply",
+    answer("stash.apply", parseStashApply, ({ repo }, { deadline, ...seen }, signal) =>
+      applyStash(repo, seen, {
+        deadline,
+        signal,
+        onLate: (change) => void logLate("stash.apply", signal, change),
+      }),
+    ),
+  );
+  orca.panels.handle(
+    "stash.drop",
+    answer("stash.drop", parseStashSeen, ({ repo }, { deadline, ...seen }, signal) =>
+      dropStash(repo, seen, {
+        deadline,
+        signal,
+        onLate: (change) => void logLate("stash.drop", signal, change),
+      }),
+    ),
+  );
+  orca.panels.handle(
+    "stash.branch",
+    answer("stash.branch", parseStashBranch, ({ repo }, { deadline, ...seen }, signal) =>
+      branchFromStash(repo, seen, {
+        deadline,
+        signal,
+        onLate: (change) => void logLate("stash.branch", signal, change),
+      }),
+    ),
+  );
 }
 
 function parseWorkspace(input: unknown): WorkspaceInput {
@@ -455,6 +585,90 @@ function parseFollow(input: unknown): Timed & { name: string; seen: Link | null;
 function parseLink(input: unknown, name: string): Link | null {
   const link = field(input, name);
   return link === null ? null : { remote: parseText(link, "remote"), branch: parseText(link, "branch") };
+}
+
+function parseHistory(input: unknown): Timed & Omit<HistoryInput, "workspaceId"> {
+  const action = field(input, "action");
+  if (action !== "merge" && action !== "rebase" && action !== "pick" && action !== "revert") throw invalid("action");
+  const branch = field(input, "branch") === null ? null : parseText(input, "branch");
+  const ref = field(input, "ref");
+  if (ref !== undefined && (typeof ref !== "string" || !/^refs\/(heads|remotes|tags)\/./.test(ref))) {
+    throw invalid("ref");
+  }
+  const noFf = field(input, "noFf");
+  if (noFf !== undefined && typeof noFf !== "boolean") throw invalid("noFf");
+  const mainline = field(input, "mainline");
+  if (mainline !== undefined && mainline !== 1 && mainline !== 2) throw invalid("mainline");
+  return {
+    ...parseTimed(input),
+    action,
+    commit: parseHash(input, "commit"),
+    head: parseHash(input, "head"),
+    branch,
+    ...(ref !== undefined && { ref }),
+    ...(noFf === true && { noFf: true }),
+    ...(mainline === 1 || mainline === 2 ? { mainline } : {}),
+  };
+}
+
+function parseToken(input: unknown): Timed & { token: string } {
+  return { ...parseTimed(input), token: parseText(input, "token") };
+}
+
+function parseContinue(input: unknown): Timed & { token: string; restage?: true; confirmMarkers?: true } {
+  const restage = field(input, "restage");
+  if (restage !== undefined && restage !== true) throw invalid("restage");
+  const confirmMarkers = field(input, "confirmMarkers");
+  if (confirmMarkers !== undefined && confirmMarkers !== true) throw invalid("confirmMarkers");
+  return { ...parseToken(input), ...(restage && { restage }), ...(confirmMarkers && { confirmMarkers }) };
+}
+
+function parseConflictPath(input: unknown): WorkspaceInput & { path: string } {
+  return { ...parseWorkspace(input), path: parseRepoPath(input) };
+}
+
+function parseResolve(input: unknown): Timed & { token: string; path: string; side?: ConflictSide } {
+  const side = field(input, "side");
+  if (side !== undefined && side !== "ours" && side !== "theirs" && side !== "keep" && side !== "delete") {
+    throw invalid("side");
+  }
+  return { ...parseToken(input), path: parseRepoPath(input), ...(side !== undefined && { side }) };
+}
+
+function parseRepoPath(input: unknown): string {
+  const path = parseText(input, "path");
+  if (path.includes("\0") || path.startsWith("/") || path.split("/").includes("..")) throw invalid("path");
+  return path;
+}
+
+function parseStashSave(input: unknown): Timed & { message: string; includeUntracked: boolean } {
+  const message = field(input, "message");
+  const includeUntracked = field(input, "includeUntracked");
+  if (typeof message !== "string") throw invalid("message");
+  if (typeof includeUntracked !== "boolean") throw invalid("includeUntracked");
+  return { ...parseTimed(input), message, includeUntracked };
+}
+
+function parseStashSeen(input: unknown): Timed & StashSeen {
+  const index = field(input, "index");
+  if (!isIntegerBetween(index, 0, MAX_SKIP)) throw invalid("index");
+  return { ...parseTimed(input), index, hash: parseHash(input, "hash") };
+}
+
+function parsePlace(input: unknown): StashPlace {
+  const branch = field(input, "branch") === null ? null : parseText(input, "branch");
+  // Before the first commit there is none.
+  return { head: field(input, "head") === "" ? "" : parseHash(input, "head"), branch };
+}
+
+function parseStashApply(input: unknown): Timed & StashSeen & StashPlace & { drop: boolean } {
+  const drop = field(input, "drop");
+  if (typeof drop !== "boolean") throw invalid("drop");
+  return { ...parseStashSeen(input), ...parsePlace(input), drop };
+}
+
+function parseStashBranch(input: unknown): Timed & StashSeen & StashPlace & { name: string } {
+  return { ...parseStashSeen(input), ...parsePlace(input), name: parseText(input, "name") };
 }
 
 function isListOf<T>(value: unknown, isItem: (item: unknown) => item is T): value is T[] {

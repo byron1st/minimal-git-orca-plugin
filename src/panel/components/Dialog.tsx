@@ -8,7 +8,7 @@ type Props = {
   /** While a change runs, the dialog stays open. */
   locked?: boolean;
   /** The label of the button that only closes. */
-  closeLabel?: "Cancel" | "Close";
+  closeLabel?: string;
   /** The buttons after that one. */
   buttons?: ReactNode;
   children: ReactNode;
@@ -100,13 +100,14 @@ export default function Dialog(props: Props) {
 }
 
 /** The commit that a dialog is about. */
-export function CommitChip({ hash, subject }: { hash: string; subject: string | undefined }) {
+export function CommitChip({ hash, subject, note }: { hash: string; subject: string | undefined; note?: string }) {
   return (
     <div className="commit-chip">
       <span className="mono">{hash.slice(0, 7)}</span>
       <span className="ellipsis" title={subject}>
         {subject}
       </span>
+      {note && <span className="commit-chip-note muted">{note}</span>}
     </div>
   );
 }

@@ -82,6 +82,16 @@ export function both({ warning: first }: Done, { warning: second }: Done): Done 
   return { warning };
 }
 
+/** For a read that has to tell how a change went. When it fails, nobody knows that. */
+export async function afterChange<T>(read: Promise<T>): Promise<T> {
+  try {
+    return await read;
+  } catch (cause) {
+    if (!(cause instanceof AppFailure)) throw cause;
+    throw new AppFailure({ ...cause.error, unsettled: true }, `${cause.message}, after the change`);
+  }
+}
+
 /** For a command that changes something: the error says so when nobody saw the command end. */
 export async function orUnsettled<T>(command: Promise<T>): Promise<T> {
   try {

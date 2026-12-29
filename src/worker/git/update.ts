@@ -5,6 +5,7 @@ import { findRef, fullName, readObjectId, requireValidName } from "./refName";
 import { upstreamBranch } from "./refs";
 import { requireRemote } from "./remote";
 import { readGit, runRemoteGit, type Repo } from "./repo";
+import { isBusy, readOperation } from "./operation";
 import { readPlace, runOnFiles } from "./workingTree";
 import { findCheckout } from "./worktree";
 
@@ -41,6 +42,10 @@ export async function updateBranch(
     const isCurrent = (await readPlace(repo, signal)).branch === name;
     const path = await findCheckout(repo, name, signal);
     if (path !== null && path !== repo.cwd) return { kind: "elsewhere", path };
+    // Rebase and bisect detach HEAD, so the branch of this worktree is the one those notes still name.
+    if ((isCurrent || path === repo.cwd) && isBusy((await readOperation(repo, signal)).summary)) {
+      return { kind: "busy" };
+    }
     if (path !== null && !isCurrent) {
       const message = `A rebase or a bisect of ${name} is not finished in this worktree. End it in a terminal first.`;
       throw new AppFailure({ code: "ref_checked_out", message }, "this worktree has an operation on the branch");

@@ -2,7 +2,17 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import type { PluginRequestInput, PluginRequestOutput } from "orca";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { type AppError, type GraphPage, type RepoInfo, type Result } from "../../protocol";
+import {
+  type AppError,
+  type GraphPage,
+  type HistoryResult,
+  type OperationRead,
+  type OperationStep,
+  type OperationSummary,
+  type RepoInfo,
+  type Result,
+  type StashResult,
+} from "../../protocol";
 import {
   behindOrdersApi,
   detachedOrdersApi,
@@ -17,6 +27,7 @@ import {
   type DevRepository,
   type ServedRepository,
 } from "../host/devData";
+import { historyAnswers } from "../host/devHistory";
 import { designSettings, readOnlySettings, settingsAnswers, type DevSettings } from "../host/devSettings";
 import type { FocusedWorkspace, PanelHost, RequestName, ViewSettings } from "../host/types";
 import App from "./App";
@@ -64,6 +75,7 @@ function fakeHost(repositories: Record<string, FakeRepository>) {
     // Only the first repository can be changed.
     ...refAnswers(Object.values(repositories)[0]),
     ...settingsAnswers(Object.values(repositories)[0]),
+    ...historyAnswers(Object.values(repositories)[0]),
   };
   const requests: { name: RequestName; input: unknown }[] = [];
   const settings: ViewSettings = { showRemoteBranches: true, showTags: true };
@@ -1929,7 +1941,16 @@ test("a right click opens the menu of a commit, a branch, a remote branch and a 
   await open(fakeRepository(ordersApi()));
   fireEvent.contextMenu(rowOf("Add delivery attempt table").querySelector("button")!);
   expect(screen.getByRole("menu", { name: "Actions for 41d0b7a" })).toBeTruthy();
-  expect(menuTexts()).toEqual(["Create branch…", "Create tag…", "Check out commit…", "Copy hash"]);
+  expect(menuTexts()).toEqual([
+    "Cherry-pick…",
+    "Revert…",
+    "Merge into current branch…",
+    "Rebase current branch onto this…",
+    "Create branch…",
+    "Create tag…",
+    "Check out commit…",
+    "Copy hash",
+  ]);
   fireEvent.contextMenu(labelOf("fix/order-total"));
   expect(screen.getByRole("menu", { name: "Actions for fix/order-total" })).toBeTruthy();
   expect(menuTexts()).toEqual([
@@ -1937,6 +1958,8 @@ test("a right click opens the menu of a commit, a branch, a remote branch and a 
     "UpdateIt has no upstream branch",
     "Set upstream…",
     "Switch to this branchOpen in another worktree",
+    "Merge into current branch…",
+    "Rebase current branch onto this…",
     "Create branch from here…",
     "Rename…",
     "Delete…",
@@ -1944,11 +1967,20 @@ test("a right click opens the menu of a commit, a branch, a remote branch and a 
   fireEvent.contextMenu(labelOf("origin/main"));
   expect(menuTexts()).toEqual([
     "Switch to this branchCreates a local branch if there is none",
+    "Merge into current branch…",
+    "Rebase current branch onto this…",
     "Create branch from here…",
     "Delete from origin…",
   ]);
   fireEvent.contextMenu(labelOf("v2.3.1"));
-  expect(menuTexts()).toEqual(["Push to originOnly this tag", "Check out tag…", "Create branch from here…", "Delete…"]);
+  expect(menuTexts()).toEqual([
+    "Push to originOnly this tag",
+    "Check out tag…",
+    "Merge into current branch…",
+    "Rebase current branch onto this…",
+    "Create branch from here…",
+    "Delete…",
+  ]);
   fireEvent.pointerDown(document.body);
   expect(screen.queryByRole("menu")).toBeNull();
 });
@@ -1969,15 +2001,15 @@ test("the menu works with the keyboard and gives the focus back", async () => {
   fireEvent.keyDown(row, { key: "F10", shiftKey: true });
   const focused = () => document.activeElement?.textContent;
   const press = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
-  expect(focused()).toBe("Create branch…");
+  expect(focused()).toBe("Cherry-pick…");
   press("ArrowUp");
   expect(focused()).toBe("Copy hash");
   press("ArrowDown");
   press("ArrowDown");
-  expect(focused()).toBe("Create tag…");
+  expect(focused()).toBe("Revert…");
   press("End");
   press("Home");
-  expect(focused()).toBe("Create branch…");
+  expect(focused()).toBe("Cherry-pick…");
   press("Escape");
   expect(screen.queryByRole("menu")).toBeNull();
   expect(document.activeElement).toBe(row);
@@ -3340,7 +3372,7 @@ test("files in the way of a switch are listed", async () => {
       .getAllByRole("listitem")
       .map((each) => each.textContent),
   ).toEqual(["a/b.go", "c.go"]);
-  expect(dialogButtons()).toEqual(["Close"]);
+  expect(dialogButtons()).toEqual(["Close", "Stash changes…"]);
 });
 
 test("a submodule in the way of a switch is not told as a change to commit", async () => {
@@ -3404,7 +3436,7 @@ test.each([
   expect(heading()).toBe("feature/webhook-retry has its own commits");
   expect(dialog().textContent).toContain(`${text} Nothing was changed.`);
   expect(within(dialog()).getByText("fatal: no")).toBeTruthy();
-  expect(dialogButtons()).toEqual(["Close"]);
+  expect(dialogButtons()).toEqual(["Close", "Rebase…", "Merge…"]);
 });
 
 test.each([
@@ -4573,6 +4605,8 @@ test("a list has the menus of the labels without a title, and marks the row of t
     "Push to originNo checkout needed",
     "Update from origin",
     "Switch to this branch",
+    "Merge into current branch…",
+    "Rebase current branch onto this…",
     "Create branch from here…",
     "Rename…",
     "Delete…",
@@ -4591,6 +4625,8 @@ test("a list has the menus of the labels without a title, and marks the row of t
   expect(menuTexts()).toEqual([
     "Show in graph",
     "Switch to this branchCreates a local branch if there is none",
+    "Merge into current branch…",
+    "Rebase current branch onto this…",
     "Create branch from here…",
     "Delete from origin…",
   ]);
@@ -4948,4 +4984,1346 @@ test("a failed id lookup keeps the open list and its filter", async () => {
   expect(screen.getByRole("status").textContent).toContain(offline.message);
   expect(refTexts(list("Branches"))).toHaveLength(2);
   expect(fake.inputsOf("repo.open")).toHaveLength(1);
+});
+
+test("the conflict screen names the sides and asks before taking one", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = {
+    ...repository.state,
+    operation: { kind: "merge", target: full("b07a9d4"), conflicts: 1 },
+  };
+  const { answers } = await open(repository);
+  answers["operation.read"] = async () => ({
+    ok: true,
+    value: {
+      token: "t1",
+      summary: { kind: "merge", target: full("b07a9d4"), conflicts: 1 },
+      files: [{ path: "internal/webhook/sender.go", kind: "bothModified" }],
+      ours: { name: "feature/webhook-retry", hash: full("9f3c1e2"), subject: "Retry webhook delivery with backoff" },
+      theirs: { name: "fix/order-total", hash: full("b07a9d4"), subject: "Fix order total" },
+    },
+  });
+  answers["conflict.open"] = async () => ({
+    ok: true,
+    value: { kind: "refused", path: "/code/orders-api/internal/webhook/sender.go", detail: "no editor" },
+  });
+  expect(screen.getByRole("status").textContent).toContain("Merging");
+  await click(button("Resolve"));
+  expect(screen.getByRole("heading", { name: "Merge in progress" })).toBeTruthy();
+  expect(screen.getByText("Changed on both sides")).toBeTruthy();
+  expect(screen.getAllByText(/feature\/webhook-retry/).length).toBeGreaterThan(0);
+  expect(screen.queryByText(/ours|theirs/i)).toBeNull();
+  await click(screen.getByRole("button", { name: "Actions for internal/webhook/sender.go" }));
+  await click(screen.getByRole("menuitem", { name: "Use the whole file from feature/webhook-retry…" }));
+  expect(heading()).toBe("Use all of sender.go from feature/webhook-retry?");
+  expect(screen.getByText(/What fix\/order-total changed in this file is dropped/)).toBeTruthy();
+  await click(button("Cancel"));
+  await click(screen.getByRole("button", { name: /sender.goChanged on both sides/ }));
+  expect(screen.getByText(/Orca could not open this file/)).toBeTruthy();
+  expect(screen.getByText(/\/code\/orders-api\/internal\/webhook\/sender\.go/)).toBeTruthy();
+});
+
+test("stash delete asks first, and creating a branch says a clean apply deletes the stash", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = { ...repository.state, stashCount: 1 };
+  await open(repository);
+  await click(button("Stashes"));
+  expect(screen.getByText(/shares these stashes/)).toBeTruthy();
+  await click(screen.getByRole("button", { name: /Actions for/ }));
+  await click(screen.getByRole("menuitem", { name: "Delete…" }));
+  expect(heading()).toBe("Delete this stash?");
+  await click(button("Cancel"));
+  await click(screen.getByRole("button", { name: /Actions for/ }));
+  await click(screen.getByRole("menuitem", { name: "Create branch from stash…" }));
+  expect(dialog().textContent).toContain("A stash that applies cleanly is then deleted.");
+});
+
+test("a merge can fast-forward or always make a merge commit", async () => {
+  const { inputsOf } = await open(fakeRepository(ordersApi()));
+  await choose(labelOf("fix/order-total"), "Merge into current branch…");
+  expect(heading()).toBe("Merge fix/order-total into feature/webhook-retry?");
+  expect(screen.getByText("Adds 1 commit from fix/order-total")).toBeTruthy();
+  await click(screen.getByRole("radio", { name: /^Always create a merge commit/ }));
+  await click(within(dialog()).getByRole("button", { name: "Merge" }));
+  expect(screen.getByText("Merged fix/order-total")).toBeTruthy();
+  expect(inputsOf("history.merge")).toEqual([
+    {
+      workspaceId: "a",
+      action: "merge",
+      commit: full("b07a9d4"),
+      ref: "refs/heads/fix/order-total",
+      head: full("9f3c1e2"),
+      branch: "feature/webhook-retry",
+      noFf: true,
+    },
+  ]);
+});
+
+test("dirty files offer a stash before a merge starts", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answers["history.review"] = async () => ({
+    ok: true,
+    value: { kind: "dirty", files: ["internal/webhook/sender.go"] },
+  });
+  await choose(labelOf("fix/order-total"), "Merge into current branch…");
+  expect(heading()).toBe("Stash your changes first");
+  expect(screen.getByText(/Merging starts from a clean state/)).toBeTruthy();
+  // The offered dialog takes the place of the open one.
+  await click(button("Stash changes…"));
+  expect(heading()).toBe("Stash 2 changes");
+});
+
+test("rebase, cherry-pick and revert open their confirmation", async () => {
+  await open(fakeRepository(ordersApi()));
+  await choose(labelOf("fix/order-total"), "Rebase current branch onto this…");
+  expect(heading()).toBe("Rebase feature/webhook-retry onto fix/order-total?");
+  expect(screen.getByText("Moves 1 commit")).toBeTruthy();
+  await click(button("Cancel"));
+  fireEvent.contextMenu(rowOf("Add delivery attempt table").querySelector("button")!);
+  await click(screen.getByRole("menuitem", { name: "Cherry-pick…" }));
+  expect(heading()).toBe("Cherry-pick onto feature/webhook-retry?");
+  await click(button("Cancel"));
+  fireEvent.contextMenu(rowOf("Add delivery attempt table").querySelector("button")!);
+  await click(screen.getByRole("menuitem", { name: "Revert…" }));
+  expect(heading()).toBe("Revert 41d0b7a?");
+  expect(
+    screen.getByText("A new commit on feature/webhook-retry undoes these changes. The original stays in the history."),
+  ).toBeTruthy();
+});
+
+test("an operation in progress disables update and history actions, and git am has no Resolve", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = {
+    ...repository.state,
+    operation: { kind: "merge", target: full("b07a9d4"), conflicts: 1 },
+  };
+  await open(repository);
+  expect(button("Update").getAttribute("aria-disabled")).toBe("true");
+  expect(button("Update").title).toBe("Finish the merge first");
+  fireEvent.contextMenu(rowOf("Add delivery attempt table").querySelector("button")!);
+  expect(screen.getByRole("menuitem", { name: /Cherry-pick/ }).getAttribute("aria-disabled")).toBe("true");
+  expect(screen.getByRole("menuitem", { name: /Merge into current branch/ }).getAttribute("aria-disabled")).toBe(
+    "true",
+  );
+
+  cleanup();
+  const am = fakeRepository(ordersApi());
+  am.state = { ...am.state, operation: { kind: "am" } };
+  await open(am);
+  expect(screen.getByRole("status").textContent).toContain("git am in progress");
+  expect(screen.getByRole("status").textContent).toContain("Finish it in a terminal");
+  expect(screen.queryByRole("button", { name: "Resolve" })).toBeNull();
+});
+
+test("stash save can include untracked files, and a stash can be applied from the list", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { inputsOf } = await open(repository);
+  await click(screen.getByRole("button", { name: "Uncommitted changes (3)" }));
+  expect(heading()).toBe("Stash 2 changes");
+  await click(screen.getByRole("checkbox", { name: /^Include 1 untracked file/ }));
+  expect(heading()).toBe("Stash 3 changes");
+  await click(within(dialog()).getByRole("button", { name: "Stash" }));
+  expect(screen.getByText("Stashed the changes")).toBeTruthy();
+  expect(inputsOf("stash.save")).toEqual([{ workspaceId: "a", message: "", includeUntracked: true }]);
+
+  cleanup();
+  repository.state = { ...repository.state, stashCount: 1, changedFiles: 0 };
+  repository.fingerprint = "f2";
+  await open(repository);
+  await click(button("Stashes"));
+  await click(within(screen.getByRole("main", { name: "Stashes" })).getByRole("button", { name: /^WIP on / }));
+  await click(button("Apply"));
+  expect(heading()).toBe("Apply this stash?");
+  await click(within(dialog()).getByRole("button", { name: "Apply" }));
+  expect(screen.getByText("Applied the stash")).toBeTruthy();
+});
+
+test("marking the last conflict resolved enables Continue, and unresolved stash conflicts have no Continue", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = {
+    ...repository.state,
+    operation: { kind: "merge", target: full("b07a9d4"), conflicts: 1 },
+  };
+  const { answers } = await open(repository);
+  let files = [{ path: "internal/webhook/sender.go", kind: "bothModified" as const }];
+  answers["operation.read"] = async () => ({
+    ok: true,
+    value: {
+      token: "t1",
+      summary: repository.state.operation,
+      files,
+      ours: { name: "feature/webhook-retry", hash: full("9f3c1e2"), subject: "Retry webhook delivery with backoff" },
+      theirs: { name: "fix/order-total", hash: full("b07a9d4"), subject: "Fix order total" },
+    },
+  });
+  answers["conflict.resolve"] = async () => {
+    files = [];
+    repository.state = {
+      ...repository.state,
+      operation: { kind: "merge", target: full("b07a9d4"), conflicts: 0 },
+    };
+    repository.fingerprint = "f2";
+    return { ok: true, value: { kind: "stopped" } };
+  };
+  answers["operation.continue"] = async () => {
+    repository.state = { ...repository.state, operation: null };
+    repository.fingerprint = "f3";
+    return { ok: true, value: { kind: "done" } };
+  };
+  await click(button("Resolve"));
+  expect(button("Continue merge").getAttribute("aria-disabled")).toBe("true");
+  await click(button("Mark internal/webhook/sender.go resolved"));
+  expect(screen.getByRole("heading", { name: "Resolved 1" })).toBeTruthy();
+  expect(button("Continue merge").getAttribute("aria-disabled")).not.toBe("true");
+  await click(button("Continue merge"));
+  expect(heading()).toBe("Continue?");
+  await click(within(dialog()).getByRole("button", { name: "Continue" }));
+  expect(screen.getByText("Merged fix/order-total")).toBeTruthy();
+
+  cleanup();
+  const leftover = fakeRepository(ordersApi());
+  leftover.state = { ...leftover.state, operation: { kind: "conflicts", conflicts: 1 } };
+  const opened = await open(leftover);
+  opened.answers["operation.read"] = async () => ({
+    ok: true,
+    value: {
+      token: "t1",
+      summary: { kind: "conflicts", conflicts: 1 },
+      files: [{ path: "internal/webhook/sender.go", kind: "bothModified" }],
+      ours: { name: "Current files", hash: null, subject: null },
+      theirs: { name: "Incoming files", hash: null, subject: null },
+    },
+  });
+  await click(button("Resolve"));
+  expect(screen.getByRole("heading", { name: "Unresolved conflicts" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^Continue/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Abort…" })).toBeNull();
+});
+
+test("files in the way of a switch open the stash dialog", async () => {
+  const { answers, inputsOf } = await open(fakeRepository(ordersApi()));
+  answerWith(answers, "head.switch", { ok: false, error: IN_THE_WAY });
+  await choose(labelOf("hotfix/mask-tokens"), /^Switch to this branch/);
+  expect(heading()).toBe("Your changes conflict with hotfix/mask-tokens");
+  // The offered dialog takes the place of the open one.
+  await click(button("Stash changes…"));
+  expect(heading()).toBe("Stash 2 changes");
+  // The end of a double click or a held Enter on that offer does not stash.
+  const save = within(dialog()).getByRole("button", { name: "Stash" });
+  fireEvent.click(save, { detail: 2 });
+  await settle();
+  expect(inputsOf("stash.save")).toEqual([]);
+  expect(fireEvent.keyDown(screen.getByLabelText("Message (optional)"), { key: "Enter", repeat: true })).toBe(false);
+});
+
+test.each([
+  ["Merge…", "Merge origin into feature/webhook-retry?"],
+  ["Rebase…", "Rebase feature/webhook-retry onto origin?"],
+])("an update that needs a merge or a rebase opens that confirmation (%s)", async (offer, title) => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answerWith(answers, "branch.update", { ok: true, value: { kind: "diverged", ahead: 2, behind: 1 } });
+  await click(button("Update"));
+  expect(heading()).toBe("feature/webhook-retry has its own commits");
+  // The offered dialog takes the place of the update.
+  await click(button(offer));
+  expect(heading()).toBe(title);
+});
+
+test("another branch with commits of its own offers no merge or rebase", async () => {
+  const { answers } = await open(fakeRepository(behindOrdersApi()));
+  answerWith(answers, "branch.update", { ok: true, value: { kind: "diverged", ahead: 1, behind: 3 } });
+  await choose(labelOf("develop"), "Update from origin");
+  expect(heading()).toBe("develop has its own commits");
+  // Merge and rebase only change the current branch.
+  expect(dialogButtons()).toEqual(["Close"]);
+});
+
+test("history review names why it cannot start, and a merge commit asks which parent to keep", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answers["history.review"] = async () => ({ ok: true, value: { kind: "ignored", files: ["secret.log"] } });
+  await choose(labelOf("fix/order-total"), "Merge into current branch…");
+  expect(heading()).toBe("Ignored files are in the way");
+  expect(screen.getByText("secret.log")).toBeTruthy();
+  await click(button("Close"));
+
+  answers["history.review"] = async () => ({ ok: true, value: { kind: "noIdentity" } });
+  await choose(labelOf("fix/order-total"), "Merge into current branch…");
+  expect(heading()).toBe("Git needs your name and email");
+  await click(button("Open settings"));
+  expect(screen.getByRole("main", { name: "Repository settings" })).toBeTruthy();
+  await click(button("Back"));
+
+  answers["history.review"] = async () => ({ ok: true, value: { kind: "nothing" } });
+  await choose(labelOf("fix/order-total"), "Merge into current branch…");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByText("fix/order-total is already in feature/webhook-retry")).toBeTruthy();
+
+  answers["history.review"] = async () => ({ ok: true, value: { kind: "detachedRebase" } });
+  await choose(labelOf("fix/order-total"), "Rebase current branch onto this…");
+  expect(dialog().textContent).toContain("Rebase needs a current branch.");
+  await click(button("Close"));
+
+  answers["history.review"] = async () => ({
+    ok: true,
+    value: { kind: "unrelated", detail: "fatal: refusing to merge unrelated histories" },
+  });
+  await choose(labelOf("fix/order-total"), "Merge into current branch…");
+  expect(heading()).toBe("fix/order-total shares no history with your branch");
+  expect(screen.getByText("fatal: refusing to merge unrelated histories")).toBeTruthy();
+  await click(button("Close"));
+
+  answers["history.review"] = async (input) =>
+    input.mainline
+      ? {
+          ok: true,
+          value: {
+            kind: "ready",
+            target: { hash: full("c8e52f1"), subject: "Merge branch ‘fix/order-total’ into develop", author: "Jonas" },
+            commits: [
+              { hash: full("c8e52f1"), subject: "Merge branch ‘fix/order-total’ into develop", author: "Jonas" },
+            ],
+            commitCount: 1,
+          },
+        }
+      : {
+          ok: true,
+          value: {
+            kind: "needsParent",
+            target: { hash: full("c8e52f1"), subject: "Merge branch ‘fix/order-total’ into develop", author: "Jonas" },
+            parents: [
+              { hash: full("2e91c05"), subject: "Return 409 on duplicate order keys", name: "develop" },
+              { hash: full("b07a9d4"), subject: "Round order totals once, at the end", name: "fix/order-total" },
+            ],
+          },
+        };
+  fireEvent.contextMenu(rowOf("Merge branch ‘fix/order-total’ into develop").querySelector("button")!);
+  await click(screen.getByRole("menuitem", { name: "Cherry-pick…" }));
+  expect(heading()).toBe("Cherry-pick which side of this merge?");
+  expect(button("Continue").getAttribute("aria-disabled")).toBe("true");
+  await click(screen.getByRole("radio", { name: /^What develop added/ }));
+  await click(button("Continue"));
+  expect(heading()).toBe("Cherry-pick onto feature/webhook-retry?");
+});
+
+test("a stopped merge opens the conflict screen, leftover markers ask again, and a rebase can be skipped", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  answers["history.merge"] = async () => {
+    repository.state = {
+      ...repository.state,
+      operation: { kind: "merge", target: full("b07a9d4"), conflicts: 1 },
+    };
+    repository.fingerprint = "f2";
+    return { ok: true, value: { kind: "stopped" } };
+  };
+  answers["operation.read"] = async () => ({
+    ok: true,
+    value: {
+      token: "t1",
+      summary: { kind: "merge", target: full("b07a9d4"), conflicts: 1 },
+      files: [{ path: "internal/webhook/sender.go", kind: "bothModified" }],
+      ours: { name: "feature/webhook-retry", hash: full("9f3c1e2"), subject: "Retry webhook delivery with backoff" },
+      theirs: { name: "fix/order-total", hash: full("b07a9d4"), subject: "Fix order total" },
+    },
+  });
+  await choose(labelOf("fix/order-total"), "Merge into current branch…");
+  await click(within(dialog()).getByRole("button", { name: "Merge" }));
+  expect(screen.getByRole("heading", { name: "Merge in progress" })).toBeTruthy();
+
+  cleanup();
+  const markers = fakeRepository(ordersApi());
+  markers.state = {
+    ...markers.state,
+    operation: { kind: "merge", target: full("b07a9d4"), conflicts: 0 },
+  };
+  const opened = await open(markers);
+  opened.answers["operation.read"] = async () => ({
+    ok: true,
+    value: {
+      token: "t1",
+      summary: { kind: "merge", target: full("b07a9d4"), conflicts: 0 },
+      files: [],
+      ours: { name: "feature/webhook-retry", hash: full("9f3c1e2"), subject: "Retry" },
+      theirs: { name: "fix/order-total", hash: full("b07a9d4"), subject: "Fix" },
+    },
+  });
+  opened.answers["operation.continue"] = async (input) =>
+    input.confirmMarkers
+      ? { ok: true, value: { kind: "done" } }
+      : { ok: true, value: { kind: "markers", files: ["internal/webhook/sender.go"] } };
+  await click(button("Resolve"));
+  await click(button("Continue merge"));
+  await click(within(dialog()).getByRole("button", { name: "Continue" }));
+  expect(heading()).toBe("A file still has conflict markers");
+  expect(within(dialog()).getByTitle("internal/webhook/sender.go")).toBeTruthy();
+  await click(button("Continue anyway"));
+  expect(screen.getByText("Merged fix/order-total")).toBeTruthy();
+
+  cleanup();
+  const rebase = fakeRepository(ordersApi());
+  rebase.state = {
+    ...rebase.state,
+    operation: { kind: "rebase", onto: full("b07a9d4"), step: 1, total: 2, conflicts: 0 },
+  };
+  const rebasing = await open(rebase);
+  expect(screen.getByRole("status").textContent).toContain("Rebasing");
+  rebasing.answers["operation.read"] = async () => ({
+    ok: true,
+    value: {
+      token: "t1",
+      summary: { kind: "rebase", onto: full("b07a9d4"), step: 1, total: 2, conflicts: 0 },
+      files: [],
+      ours: { name: "fix/order-total", hash: full("b07a9d4"), subject: "Fix" },
+      theirs: { name: "9f3c1e2 Retry", hash: full("9f3c1e2"), subject: "Retry" },
+      current: { hash: full("9f3c1e2"), subject: "Retry webhook delivery with backoff", author: "Mina Park" },
+    },
+  });
+  rebasing.answers["operation.skip"] = async () => {
+    rebase.state = { ...rebase.state, operation: null };
+    rebase.fingerprint = "f2";
+    return { ok: true, value: { kind: "done" } };
+  };
+  await click(button("Resolve"));
+  expect(screen.getByText("Commit 1 of 2")).toBeTruthy();
+  expect(screen.getByText("Retry webhook delivery with backoff", { selector: ".commit-chip span" })).toBeTruthy();
+  await click(button("Skip…"));
+  expect(heading()).toBe("Skip this commit?");
+  await click(button("Skip commit"));
+  expect(screen.getByText("Skipped the commit")).toBeTruthy();
+});
+
+test("a deleted conflict offers keep or delete, and stash apply-and-delete or branch work from the list", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = {
+    ...repository.state,
+    operation: { kind: "merge", target: full("b07a9d4"), conflicts: 1 },
+  };
+  const { answers } = await open(repository);
+  answers["operation.read"] = async () => ({
+    ok: true,
+    value: {
+      token: "t1",
+      summary: { kind: "merge", target: full("b07a9d4"), conflicts: 1 },
+      files: [{ path: "internal/webhook/sender.go", kind: "deletedByThem" }],
+      ours: { name: "feature/webhook-retry", hash: full("9f3c1e2"), subject: "Retry" },
+      theirs: { name: "fix/order-total", hash: full("b07a9d4"), subject: "Fix" },
+    },
+  });
+  await click(button("Resolve"));
+  expect(screen.getByText("Deleted on fix/order-total")).toBeTruthy();
+  await click(screen.getByRole("button", { name: "Actions for internal/webhook/sender.go" }));
+  expect(screen.getByRole("menuitem", { name: /^Keep the file…/ })).toBeTruthy();
+  expect(screen.getByRole("menuitem", { name: /^Delete the file…/ })).toBeTruthy();
+  expect(screen.queryByRole("menuitem", { name: /Use / })).toBeNull();
+  await click(screen.getByRole("menuitem", { name: /^Keep the file…/ }));
+  expect(heading()).toBe("Keep sender.go?");
+
+  cleanup();
+  const stashes = fakeRepository(ordersApi());
+  stashes.state = { ...stashes.state, stashCount: 1, changedFiles: 0 };
+  await open(stashes);
+  await click(button("Stashes"));
+  await click(within(screen.getByRole("main", { name: "Stashes" })).getByRole("button", { name: /^WIP on / }));
+  await click(button("Apply and delete"));
+  expect(heading()).toBe("Apply and delete this stash?");
+  expect(dialog().textContent).toContain("If files conflict, the stash is kept.");
+  await click(within(dialog()).getByRole("button", { name: "Apply and delete" }));
+  expect(screen.getByText("Applied and deleted the stash")).toBeTruthy();
+
+  cleanup();
+  stashes.state = { ...stashes.state, stashCount: 1 };
+  stashes.fingerprint = "f2";
+  const branched = await open(stashes);
+  await click(button("Stashes"));
+  await click(screen.getByRole("button", { name: /Actions for/ }));
+  await click(screen.getByRole("menuitem", { name: "Create branch from stash…" }));
+  type("Name", "from-stash");
+  await click(button("Create and switch"));
+  expect(screen.getByText("Created and switched to from-stash")).toBeTruthy();
+  expect(branched.inputsOf("stash.branch")).toEqual([
+    {
+      ...{ workspaceId: "a", index: 0, hash: "0".padEnd(40, "a"), name: "from-stash" },
+      ...{ head: full("9f3c1e2"), branch: "feature/webhook-retry" },
+    },
+  ]);
+});
+
+test("a stash branch that overlaps changes shows the files in the way", async () => {
+  const stashes = fakeRepository(ordersApi());
+  stashes.state = { ...stashes.state, stashCount: 1 };
+  const { answers } = await open(stashes);
+  answers["stash.branch"] = async () => ({ ok: true, value: { kind: "overlap", files: ["src/in-the-way.ts"] } });
+  await click(button("Stashes"));
+  await click(screen.getByRole("button", { name: /Actions for/ }));
+  await click(screen.getByRole("menuitem", { name: "Create branch from stash…" }));
+  type("Name", "from-stash");
+  await click(button("Create and switch"));
+  expect(heading()).toBe("This stash overlaps your changes");
+  expect(within(dialog()).getByRole("listitem").textContent).toContain("in-the-way.ts");
+});
+
+test("an empty stashes tab cannot save, and a busy switch offers Resolve", async () => {
+  const empty = fakeRepository(ordersApi());
+  empty.state = { ...empty.state, stashCount: 0, changedFiles: 0 };
+  await open(empty);
+  await click(button("Stashes"));
+  expect(screen.getByText(/No stashes/)).toBeTruthy();
+  expect(button("Stash…").getAttribute("aria-disabled")).toBe("true");
+
+  cleanup();
+  const busy = fakeRepository(ordersApi());
+  const { answers } = await open(busy);
+  answers["head.switch"] = async () => ({ ok: true, value: { kind: "busy" } });
+  answers["operation.read"] = async () => ({
+    ok: true,
+    value: {
+      token: "t1",
+      summary: { kind: "merge", target: full("b07a9d4"), conflicts: 1 },
+      files: [{ path: "internal/webhook/sender.go", kind: "bothModified" }],
+      ours: { name: "feature/webhook-retry", hash: full("9f3c1e2"), subject: "Retry" },
+      theirs: { name: "fix/order-total", hash: full("b07a9d4"), subject: "Fix" },
+    },
+  });
+  await choose(labelOf("hotfix/mask-tokens"), /^Switch to this branch/);
+  expect(heading()).toBe("An operation is in progress");
+  expect(dialog().textContent).toContain("Finish it first. Nothing was changed.");
+  busy.state = {
+    ...busy.state,
+    operation: { kind: "merge", target: full("b07a9d4"), conflicts: 1 },
+  };
+  await click(button("Resolve"));
+  expect(screen.getByRole("heading", { name: "Merge in progress" })).toBeTruthy();
+});
+
+test("files in the way of an update open the stash dialog, which saves the typed message once", async () => {
+  const { answers, inputsOf } = await open(fakeRepository(ordersApi()));
+  answerWith(answers, "branch.update", { ok: false, error: IN_THE_WAY });
+  await click(button("Update"));
+  await click(button("Stash changes…"));
+  expect(heading()).toBe("Stash 2 changes");
+  type("Message (optional)", "before the update");
+  const saving = deferred<PluginRequestOutput<"stash.save">>();
+  answers["stash.save"] = () => saving.promise;
+  await click(within(dialog()).getByRole("button", { name: "Stash" }));
+  await click(within(dialog()).getByRole("button", { name: "Stashing…" }));
+  expect(inputsOf("stash.save")).toEqual([{ workspaceId: "a", message: "before the update", includeUntracked: false }]);
+  saving.resolve({ ok: true, value: { kind: "done" } });
+  await settle();
+  expect(screen.getByText("Stashed the changes")).toBeTruthy();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(inputsOf("branch.update")).toHaveLength(1);
+});
+
+test("files in the way of Create and switch open the stash dialog", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answerWith(answers, "head.switch", { ok: false, error: IN_THE_WAY });
+  await choose(rowOf("Page orders by cursor").querySelector("button")!, "Create branch…");
+  type("Name", "new");
+  await click(button("Create and switch"));
+  await click(button("Stash changes…"));
+  expect(heading()).toBe("Stash 2 changes");
+});
+
+test("an operation in progress during Create and switch opens the conflicts", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  const summary = { kind: "merge" as const, target: full("b07a9d4"), conflicts: 1 };
+  answers["head.switch"] = async () => ({ ok: true, value: { kind: "busy" } });
+  answers["operation.read"] = async () => ({
+    ok: true,
+    value: {
+      token: "t1",
+      summary,
+      files: [{ path: "internal/webhook/sender.go", kind: "bothModified" }],
+      ours: { name: "feature/webhook-retry", hash: full("9f3c1e2"), subject: "Retry" },
+      theirs: { name: "fix/order-total", hash: full("b07a9d4"), subject: "Fix" },
+    },
+  });
+  await choose(rowOf("Page orders by cursor").querySelector("button")!, "Create branch…");
+  type("Name", "new");
+  await click(button("Create and switch"));
+  expect(heading()).toBe("An operation is in progress");
+  repository.state = { ...repository.state, operation: summary };
+  await click(button("Resolve"));
+  expect(screen.getByRole("heading", { name: "Merge in progress" })).toBeTruthy();
+});
+
+test("a stash after a dirty merge does not start that merge, and the dialog keeps what was typed", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers, inputsOf } = await open(repository);
+  answers["history.review"] = async () => ({ ok: true, value: { kind: "dirty", files: ["a.go"] } });
+  await choose(labelOf("fix/order-total"), "Merge into current branch…");
+  await click(button("Stash changes…"));
+  type("Message (optional)", "kept");
+  repository.fingerprint = "f2";
+  await wait(3_000);
+  expect(screen.getByLabelText<HTMLInputElement>("Message (optional)").value).toBe("kept");
+  await click(within(dialog()).getByRole("button", { name: "Stash" }));
+  expect(screen.getByText("Stashed the changes")).toBeTruthy();
+  expect(inputsOf("stash.save")).toEqual([{ workspaceId: "a", message: "kept", includeUntracked: false }]);
+  expect(inputsOf("history.review")).toHaveLength(1);
+  expect(inputsOf("history.merge")).toEqual([]);
+});
+
+test("the merge offered after a diverged update reviews the upstream and runs only when confirmed", async () => {
+  const { answers, inputsOf } = await open(fakeRepository(ordersApi()));
+  answerWith(answers, "branch.update", { ok: true, value: { kind: "diverged", ahead: 2, behind: 1 } });
+  await choose(labelOf("feature/webhook-retry"), "Update from origin");
+  await click(button("Merge…"));
+  expect(heading()).toBe("Merge origin into feature/webhook-retry?");
+  expect(inputsOf("history.review")).toEqual([
+    {
+      workspaceId: "a",
+      action: "merge",
+      commit: full("7ac4410"),
+      ref: "refs/remotes/origin/feature/webhook-retry",
+      head: full("9f3c1e2"),
+      branch: "feature/webhook-retry",
+    },
+  ]);
+  const merge = within(dialog()).getByRole("button", { name: "Merge" });
+  fireEvent.click(merge, { detail: 2 });
+  await settle();
+  expect(inputsOf("history.merge")).toEqual([]);
+  await click(merge);
+  expect(screen.getByText("Merged origin")).toBeTruthy();
+  expect(inputsOf("history.merge")).toEqual([
+    {
+      workspaceId: "a",
+      action: "merge",
+      commit: full("7ac4410"),
+      ref: "refs/remotes/origin/feature/webhook-retry",
+      head: full("9f3c1e2"),
+      branch: "feature/webhook-retry",
+    },
+  ]);
+});
+
+test("a diverged update from a local upstream offers a rebase onto that branch", async () => {
+  const repository = fakeRepository(ordersApi());
+  const [current] = repository.state.branches;
+  current.upstream = { ...current.upstream!, remote: ".", branch: "main" };
+  const { answers, inputsOf } = await open(repository);
+  answerWith(answers, "branch.update", { ok: true, value: { kind: "diverged", ahead: 2, behind: 1 } });
+  await click(button("Update"));
+  await click(button("Rebase…"));
+  expect(heading()).toBe("Rebase feature/webhook-retry onto main?");
+  expect(inputsOf("history.review")).toEqual([
+    {
+      workspaceId: "a",
+      action: "rebase",
+      commit: full("e64f7d8"),
+      ref: "refs/heads/main",
+      head: full("9f3c1e2"),
+      branch: "feature/webhook-retry",
+    },
+  ]);
+});
+
+test("a diverged update while HEAD is detached offers no merge or rebase", async () => {
+  const { answers } = await open(fakeRepository(detachedOrdersApi()));
+  answerWith(answers, "branch.update", { ok: true, value: { kind: "diverged", ahead: 1, behind: 3 } });
+  await choose(labelOf("develop"), "Update from origin");
+  expect(heading()).toBe("develop has its own commits");
+  expect(dialogButtons()).toEqual(["Close"]);
+});
+
+test("a stash branch that overlaps many changes says that there are more", async () => {
+  const stashes = fakeRepository(ordersApi());
+  stashes.state = { ...stashes.state, stashCount: 1 };
+  const { answers } = await open(stashes);
+  answers["stash.branch"] = async () => ({
+    ok: true,
+    value: { kind: "overlap", files: ["src/in-the-way.ts"], filesTruncated: true },
+  });
+  await click(button("Stashes"));
+  await click(screen.getByRole("button", { name: /Actions for/ }));
+  await click(screen.getByRole("menuitem", { name: "Create branch from stash…" }));
+  type("Name", "from-stash");
+  await click(button("Create and switch"));
+  expect(heading()).toBe("This stash overlaps your changes");
+  expect(within(dialog()).getByText("There are more.")).toBeTruthy();
+  expect(dialogButtons()).toEqual(["Close"]);
+});
+
+const MERGE: OperationSummary = { kind: "merge", target: full("c8e52f1"), conflicts: 0 };
+const REBASE: OperationSummary = { kind: "rebase", onto: full("c8e52f1"), step: 1, total: 2, conflicts: 0 };
+const PICK: OperationSummary = { kind: "cherryPick", commit: full("3bb7d29"), conflicts: 0 };
+const SENDER = "internal/webhook/sender.go";
+const CURRENT = { hash: full("41d0b7a"), subject: "Add delivery attempt table", author: "Mina Park" };
+
+/** The conflict screen of an operation. `operation.read` answers with `now.value`. */
+async function openScreen(summary: OperationSummary, read: Partial<OperationRead> = {}) {
+  const repository = fakeRepository(ordersApi());
+  repository.state = { ...repository.state, operation: summary };
+  const fake = await open(repository);
+  const now: { value: OperationRead } = {
+    value: {
+      token: "t1",
+      summary,
+      files: [],
+      ours: { name: "feature/webhook-retry", hash: full("9f3c1e2"), subject: "Retry webhook delivery with backoff" },
+      theirs: { name: "develop", hash: full("c8e52f1"), subject: "Merge branch ‘fix/order-total’ into develop" },
+      ...read,
+    },
+  };
+  fake.answers["operation.read"] = async () => ({ ok: true, value: now.value });
+  await click(button("Resolve"));
+  /** As after a change outside the panel: the next check reads everything again. */
+  const changeOutside = async () => {
+    repository.fingerprint += "+";
+    await wait(3_000);
+  };
+  return { ...fake, repository, now, changeOutside };
+}
+
+/** A click that was meant for the dialog, after the time in which a double click ends. */
+async function confirmDialog(name: string) {
+  await click(within(dialog()).getByRole("button", { name }));
+}
+
+const disabled = (element: HTMLElement) => element.getAttribute("aria-disabled") === "true";
+
+test.each([
+  ["Cherry-pick…", "Cherry-pick which side of this merge?", "Compared with", "history.pick", "Cherry-pick"],
+  ["Revert…", "Revert which side of this merge?", "Goes back to", "history.revert", "Revert"],
+] as const)("%s of a merge names each side by what it takes", async (item, question, words, request, run) => {
+  const { inputsOf } = await open(fakeRepository(ordersApi()));
+  await choose(rowOf("Merge branch ‘fix/order-total’ into develop").querySelector("button")!, item);
+  expect(heading()).toBe(question);
+  // `-m 1` compares with the first parent, so it takes what the second one added.
+  expect(screen.getAllByRole("radio").map((radio) => radio.closest("label")!.textContent)).toEqual([
+    `What fix/order-total added${words} 2e91c05 Return 409 on duplicate order keys`,
+    `What 2e91c05 Return 409 on duplicate order keys added${words} b07a9d4 Round order totals once, at the end`,
+  ]);
+  await click(screen.getByRole("radio", { name: /^What fix\/order-total added/ }));
+  await confirmDialog("Continue");
+  expect(dialog().textContent).toContain("what fix/order-total added");
+  // The end of a double click on Continue does not run it.
+  fireEvent.click(within(dialog()).getByRole("button", { name: run }), { detail: 2 });
+  await settle();
+  expect(inputsOf(request)).toEqual([]);
+  await confirmDialog(run);
+  expect(inputsOf(request)).toEqual([expect.objectContaining({ commit: full("c8e52f1"), mainline: 1 })]);
+});
+
+test("a confirmation keeps the token of when it opened, and a moved operation is read again", async () => {
+  const { answers, inputsOf, now, changeOutside, takeRequests } = await openScreen(MERGE);
+  answers["operation.abort"] = async () => ({ ok: true, value: { kind: "moved" } });
+  await click(button("Abort…"));
+  now.value = { ...now.value, token: "t2" };
+  await changeOutside();
+  takeRequests();
+  await confirmDialog("Abort merge");
+  expect(inputsOf("operation.abort")).toEqual([{ workspaceId: "a", token: "t1" }]);
+  expect(heading()).toBe("The operation has changed");
+  expect(takeRequests()).toContain("operation.read");
+  await click(button("Close"));
+  expect(screen.getByRole("heading", { name: "Merge in progress" })).toBeTruthy();
+});
+
+test("nothing on the conflict screen acts while a change runs", async () => {
+  const { answers, inputsOf } = await openScreen(MERGE, { files: [{ path: SENDER, kind: "bothModified" }] });
+  const resolving = deferred<PluginRequestOutput<"conflict.resolve">>();
+  answers["conflict.resolve"] = () => resolving.promise;
+  await click(button(`Mark ${SENDER} resolved`));
+  expect(disabled(button(`Mark ${SENDER} resolved`))).toBe(true);
+  expect(disabled(button("Abort…"))).toBe(true);
+  await click(button(`Mark ${SENDER} resolved`));
+  await click(button("Abort…"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await click(button(`Actions for ${SENDER}`));
+  expect(disabled(screen.getByRole("menuitem", { name: /from develop/ }))).toBe(true);
+  expect(inputsOf("conflict.resolve")).toHaveLength(1);
+});
+
+test("a failure shows over the conflict screen with what may have happened, and closing it goes back", async () => {
+  const { answers } = await openScreen(MERGE);
+  answers["operation.abort"] = async () => ({
+    ok: false,
+    error: { code: "timeout", message: "Git took too long.", unsettled: true },
+  });
+  await click(button("Abort…"));
+  await confirmDialog("Abort merge");
+  expect(heading()).toBe("The result is not known");
+  expect(dialog().textContent).toContain("Git may still have aborted the merge");
+  expect(screen.getByRole("heading", { name: "Merge in progress" })).toBeTruthy();
+  await click(button("Close"));
+  expect(screen.getByRole("heading", { name: "Merge in progress" })).toBeTruthy();
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("a late read of the conflicts does not replace a newer one", async () => {
+  const { answers, now, changeOutside } = await openScreen(MERGE);
+  const late = deferred<PluginRequestOutput<"operation.read">>();
+  const answer = answers["operation.read"];
+  answers["operation.read"] = () => late.promise;
+  await changeOutside();
+  answers["operation.read"] = answer;
+  now.value = { ...now.value, files: [{ path: "new.go", kind: "bothAdded" }] };
+  await changeOutside();
+  late.resolve({ ok: true, value: { ...now.value, files: [] } });
+  await settle();
+  expect(screen.getByRole("heading", { name: "To resolve 1" })).toBeTruthy();
+});
+
+test("an operation that ends outside the panel closes the screen and says so", async () => {
+  const { repository, now, changeOutside } = await openScreen(MERGE);
+  repository.state = { ...repository.state, operation: null };
+  now.value = { ...now.value, summary: null };
+  await changeOutside();
+  expect(screen.queryByRole("heading", { name: "Merge in progress" })).toBeNull();
+  expect(screen.getByText("The merge already ended")).toBeTruthy();
+});
+
+test("the next question ignores the end of a double click on the one before", async () => {
+  const { answers, inputsOf } = await openScreen(MERGE);
+  answers["operation.continue"] = async () => ({ ok: true, value: { kind: "markers", files: [SENDER] } });
+  await click(button("Continue merge"));
+  await confirmDialog("Continue");
+  fireEvent.click(within(dialog()).getByRole("button", { name: "Continue anyway" }), { detail: 2 });
+  await settle();
+  expect(inputsOf("operation.continue")).toEqual([{ workspaceId: "a", token: "t1" }]);
+});
+
+test("an empty cherry-pick offers only skip and abort, both confirmed", async () => {
+  const { inputsOf } = await openScreen(PICK, { empty: "already", current: CURRENT });
+  expect(screen.getByRole("heading", { name: "These changes are already on your branch" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^Continue/ })).toBeNull();
+  await click(button("Abort…"));
+  expect(heading()).toBe("Abort the cherry-pick?");
+  await click(button("Keep cherry-picking"));
+  await click(button("Skip…"));
+  expect(heading()).toBe("Skip this commit?");
+  expect(inputsOf("operation.skip")).toEqual([]);
+  await confirmDialog("Skip commit");
+  expect(inputsOf("operation.skip")).toEqual([{ workspaceId: "a", token: "t1" }]);
+});
+
+test("a resolved cherry-pick is not called empty, and can be continued", async () => {
+  await openScreen(PICK, { current: CURRENT });
+  expect(screen.queryByText("These changes are already on your branch")).toBeNull();
+  expect(disabled(button("Continue cherry-pick"))).toBe(false);
+});
+
+test.each([
+  ["Skip…", "Skip this commit?"],
+  ["Abort…", "Abort the rebase?"],
+])("%s of a rebase says what is lost", async (action, title) => {
+  await openScreen(REBASE, { current: CURRENT });
+  await click(button(action));
+  expect(heading()).toBe(title);
+  expect(dialog().textContent).toContain("Edits to tracked files that you made since it stopped are lost");
+  if (action === "Skip…") expect(within(dialog()).getByText("Add delivery attempt table")).toBeTruthy();
+});
+
+test.each([
+  [
+    "deletedByUs",
+    "Deleted on feature/webhook-retry",
+    ["Keep the file…As changed on develop", "Delete the file…As on feature/webhook-retry"],
+  ],
+  [
+    "addedByUs",
+    "Added on feature/webhook-retry",
+    ["Keep the file…As added on feature/webhook-retry", "Delete the file…As on develop"],
+  ],
+  [
+    "addedByThem",
+    "Added on develop",
+    ["Keep the file…As added on develop", "Delete the file…As on feature/webhook-retry"],
+  ],
+  ["bothDeleted", "Deleted on both sides", ["Delete the file…Deleted on both sides"]],
+] as const)("a %s conflict offers only the sides that exist", async (kind, note, choices) => {
+  await openScreen(MERGE, { files: [{ path: SENDER, kind }] });
+  expect(screen.getByText(note)).toBeTruthy();
+  await click(button(`Actions for ${SENDER}`));
+  expect(menuTexts()).toEqual(["Open in the editor", ...choices, "Copy path"]);
+});
+
+test("taking one side names the file and both sides", async () => {
+  const { inputsOf } = await openScreen(MERGE, { files: [{ path: SENDER, kind: "bothModified" }] });
+  await click(button(`Actions for ${SENDER}`));
+  await click(screen.getByRole("menuitem", { name: "Use the whole file from develop…" }));
+  expect(heading()).toBe("Use all of sender.go from develop?");
+  expect(dialog().textContent).toContain(SENDER);
+  expect(dialog().textContent).toContain("What feature/webhook-retry changed in this file is dropped");
+  await confirmDialog("Use develop’s file");
+  expect(inputsOf("conflict.resolve")).toEqual([{ workspaceId: "a", token: "t1", path: SENDER, side: "theirs" }]);
+});
+
+test("conflict markers lead to the file", async () => {
+  const { answers, inputsOf } = await openScreen(MERGE);
+  answers["operation.continue"] = async () => ({ ok: true, value: { kind: "markers", files: [SENDER] } });
+  await click(button("Continue merge"));
+  await confirmDialog("Continue");
+  await confirmDialog("Open the file");
+  expect(inputsOf("conflict.open")).toEqual([{ workspaceId: "a", path: SENDER }]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("a file that the editor cannot open shows why", async () => {
+  const { answers } = await openScreen(MERGE, { files: [{ path: SENDER, kind: "bothModified" }] });
+  answers["conflict.open"] = async () => ({
+    ok: true,
+    value: { kind: "refused", path: `/code/orders-api/${SENDER}`, detail: "No editor takes this host." },
+  });
+  await click(screen.getByTitle("Open in the editor"));
+  expect(screen.getByText("No editor takes this host.")).toBeTruthy();
+});
+
+test("edits after marking a file resolved are staged only when the user says so", async () => {
+  const { answers, inputsOf } = await openScreen(MERGE);
+  answers["operation.continue"] = async ({ restage }) => ({
+    ok: true,
+    value: restage ? { kind: "done" } : { kind: "unstaged", files: [SENDER], filesTruncated: true },
+  });
+  await click(button("Continue merge"));
+  await confirmDialog("Continue");
+  expect(heading()).toBe("Edited after being marked resolved");
+  expect(dialog().textContent).toContain("There are more.");
+  await confirmDialog("Stage and continue");
+  expect(inputsOf("operation.continue")).toEqual([
+    { workspaceId: "a", token: "t1" },
+    { workspaceId: "a", token: "t1", restage: true },
+  ]);
+  expect(screen.getByText("Merged develop")).toBeTruthy();
+});
+
+const HOOK: AppError = {
+  code: "git_failed",
+  message: "Git could not make the commit. The merge is still in progress, and your files stay resolved.",
+  detail: "pre-commit: 1 issue",
+};
+
+test("a continue that Git stops shows its output over the conflict screen", async () => {
+  const { answers } = await openScreen(MERGE);
+  answers["operation.continue"] = async () => ({ ok: true, value: { kind: "stopped", error: HOOK } });
+  await click(button("Continue merge"));
+  await confirmDialog("Continue");
+  expect(heading()).toBe("The merge commit was not made");
+  expect(dialog().textContent).toContain(HOOK.message);
+  expect(screen.getByText("pre-commit: 1 issue")).toBeTruthy();
+  await click(button("Close"));
+  expect(screen.getByRole("heading", { name: "Merge in progress" })).toBeTruthy();
+});
+
+test("a merge that stops with an error opens the conflict screen with it", async () => {
+  const repository = fakeRepository(ordersApi());
+  const { answers } = await open(repository);
+  answers["history.merge"] = async () => {
+    repository.state = { ...repository.state, operation: MERGE };
+    repository.fingerprint = "f2";
+    return { ok: true, value: { kind: "stopped", error: HOOK } };
+  };
+  await choose(labelOf("fix/order-total"), "Merge into current branch…");
+  await confirmDialog("Merge");
+  expect(heading()).toBe("The merge commit was not made");
+  expect(screen.getByText("pre-commit: 1 issue")).toBeTruthy();
+  await click(button("Close"));
+  expect(screen.getByRole("heading", { name: "Merge in progress" })).toBeTruthy();
+});
+
+test("a warning of a finished step is shown", async () => {
+  const { answers } = await openScreen(MERGE);
+  answers["operation.abort"] = async () => ({ ok: true, value: { kind: "done", warning: HOOK } });
+  await click(button("Abort…"));
+  await confirmDialog("Abort merge");
+  expect(screen.getByText("Aborted the merge")).toBeTruthy();
+  expect(screen.getByText(HOOK.message)).toBeTruthy();
+});
+
+test("a warning of a step that stopped again is shown", async () => {
+  const { answers } = await openScreen(REBASE, { current: CURRENT });
+  const warning: AppError = { code: "git_failed", message: 'Git left out "#123 fix".' };
+  answers["operation.continue"] = async () => ({ ok: true, value: { kind: "stopped", warning } });
+  await click(button("Continue rebase"));
+  await confirmDialog("Continue");
+  expect(screen.getByText("Went on with the rebase")).toBeTruthy();
+  expect(screen.getByText(warning.message)).toBeTruthy();
+});
+
+test("a stash that is kept after conflicts is mentioned", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = { ...repository.state, stashCount: 1 };
+  const { answers } = await open(repository);
+  answers["stash.apply"] = async () => ({ ok: true, value: { kind: "stopped", kept: true } });
+  await click(button("Stashes"));
+  await click(screen.getByRole("button", { name: /^WIP on / }));
+  await click(button("Apply and delete"));
+  await confirmDialog("Apply and delete");
+  expect(screen.getByText("The stash is still in Stashes.")).toBeTruthy();
+});
+
+test("an operation blocks the update of the current branch only", async () => {
+  const repository = fakeRepository(behindOrdersApi());
+  repository.state = { ...repository.state, operation: MERGE };
+  await open(repository);
+  fireEvent.contextMenu(labelOf("develop"));
+  expect(disabled(screen.getByRole("menuitem", { name: /^Update from origin/ }))).toBe(false);
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  fireEvent.contextMenu(labelOf("feature/webhook-retry"));
+  expect(disabled(screen.getByRole("menuitem", { name: /^Update from origin/ }))).toBe(true);
+});
+
+test("the strip and the conflict screen call the target by its branch", async () => {
+  await openScreen(MERGE);
+  expect(screen.getByRole("status").textContent).toContain("Merging develop");
+  expect(screen.getByRole("heading", { name: "Merging develop into feature/webhook-retry" })).toBeTruthy();
+});
+
+test("a detached merge that makes a commit offers to create a branch first", async () => {
+  const { answers } = await open(fakeRepository(detachedOrdersApi()));
+  const target = { hash: full("b07a9d4"), subject: "Round order totals once, at the end", author: "Priya Nair" };
+  answers["history.review"] = async () => ({
+    ok: true,
+    value: { kind: "ready", target, commits: [target], commitCount: 1, detached: true },
+  });
+  await choose(labelOf("fix/order-total"), "Merge into detached HEAD…");
+  expect(heading()).toBe("Merge without a current branch?");
+  await confirmDialog("Create branch…");
+  expect(heading()).toBe("Create branch");
+});
+
+test("cut lists of a review say that there are more", async () => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answers["history.review"] = async () => ({
+    ok: true,
+    value: { kind: "dirty", files: [SENDER], filesTruncated: true },
+  });
+  await choose(labelOf("fix/order-total"), "Merge into current branch…");
+  expect(dialog().textContent).toContain("There are more.");
+});
+
+test("a stash list that cannot be read says why, and can be tried again", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = { ...repository.state, stashCount: 1 };
+  const { answers } = await open(repository);
+  const list = answers["stash.list"];
+  answers["stash.list"] = async () => ({ ok: false, error: { ...offline, detail: "fatal: bad stash" } });
+  await click(button("Stashes"));
+  expect(screen.getByText("fatal: bad stash")).toBeTruthy();
+  expect(screen.queryByText(/^No stashes/)).toBeNull();
+  answers["stash.list"] = list;
+  await click(button("Try again"));
+  expect(screen.getByRole("button", { name: /^WIP on / })).toBeTruthy();
+});
+
+test("the open stash stays open when a newer one moves it, late lists are dropped, and a cut list says so", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = { ...repository.state, stashCount: 1 };
+  const { answers } = await open(repository);
+  const entry = (index: number, message: string) => ({
+    ...{ index, hash: full(message), message, branch: "main", at: 1 },
+    ...{ files: [`${message}.go`], fileCount: 1 },
+  });
+  let entries = [entry(0, "older")];
+  answers["stash.list"] = async () => ({ ok: true, value: { entries, truncated: true } });
+  await click(button("Stashes"));
+  expect(screen.getByText("Older stashes are not listed here.")).toBeTruthy();
+  await click(screen.getByRole("button", { name: /^older/ }));
+
+  const late = deferred<PluginRequestOutput<"stash.list">>();
+  const current = answers["stash.list"];
+  answers["stash.list"] = () => late.promise;
+  repository.fingerprint = "f2";
+  await wait(3_000);
+  answers["stash.list"] = current;
+  entries = [entry(0, "newer"), entry(1, "older")];
+  repository.fingerprint = "f3";
+  await wait(3_000);
+  late.resolve({ ok: true, value: { entries: [] } });
+  await settle();
+  expect(screen.getByRole("button", { name: /^older/ }).getAttribute("aria-expanded")).toBe("true");
+  expect(screen.getByRole("button", { name: /^newer/ }).getAttribute("aria-expanded")).toBe("false");
+});
+
+test("the stash dialog counts only what it will stash", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = { ...repository.state, changedFiles: 2, untrackedFiles: 2 };
+  const { inputsOf } = await open(repository);
+  await click(screen.getByRole("button", { name: "Uncommitted changes (2)" }));
+  expect(heading()).toBe("Stash changes");
+  await confirmDialog("Stash");
+  expect(inputsOf("stash.save")).toEqual([]);
+  await click(screen.getByRole("checkbox", { name: /^Include 2 untracked files/ }));
+  expect(heading()).toBe("Stash 2 changes");
+});
+
+test("the next commit of a rebase does not list the files of the one before as resolved", async () => {
+  const { now, changeOutside } = await openScreen(REBASE, { files: [{ path: SENDER, kind: "bothModified" }] });
+  now.value = { ...now.value, files: [] };
+  await changeOutside();
+  expect(screen.getByRole("heading", { name: "Resolved 1" })).toBeTruthy();
+  now.value = { ...now.value, token: "t2", files: [{ path: "db/schema.sql", kind: "bothAdded" }] };
+  await changeOutside();
+  expect(screen.queryByRole("heading", { name: /^Resolved/ })).toBeNull();
+});
+
+test.each<[string, Result<HistoryResult>, string[]]>([
+  [
+    "a repository that moved",
+    { ok: true, value: { kind: "moved" } },
+    ["The repository has changed", "Nothing was changed."],
+  ],
+  ["an operation that started meanwhile", { ok: true, value: { kind: "busy" } }, ["An operation is in progress"]],
+  [
+    "a target that is already in",
+    { ok: true, value: { kind: "nothing" } },
+    ["fix/order-total is already in feature/webhook-retry"],
+  ],
+  [
+    "a result that nobody saw",
+    { ok: false, error: { code: "timeout", message: "Git is still at work.", unsettled: true } },
+    ["The result is not known", "Git may still have merged it, or may do so soon. Look at the graph"],
+  ],
+  [
+    "files that came in the way",
+    { ok: false, error: { code: "dirty_conflict", message: "Changes are in the way.", files: ["notes.txt"] } },
+    ["Could not merge", "Changes are in the way.", "notes.txt"],
+  ],
+])("a merge that was confirmed tells of %s, and not that it merged", async (_case, answer, texts) => {
+  const { answers } = await open(fakeRepository(ordersApi()));
+  answers["history.merge"] = async () => answer;
+  await choose(labelOf("fix/order-total"), "Merge into current branch…");
+  await confirmDialog("Merge");
+  for (const text of texts) expect(document.body.textContent).toContain(text);
+  expect(screen.queryByText("Merged fix/order-total")).toBeNull();
+});
+
+const THE_STASH = { index: 0, hash: full("51a5e01"), message: "On main: spike", branch: "main", at: 0 };
+
+test.each<[string, "stash.apply" | "stash.drop", Result<StashResult>, string[]]>([
+  [
+    "Apply",
+    "stash.apply",
+    { ok: true, value: { kind: "moved" } },
+    ["The repository has changed", "Nothing was applied."],
+  ],
+  [
+    "Apply",
+    "stash.apply",
+    { ok: true, value: { kind: "busy" } },
+    ["An operation is in progress", "Nothing was changed."],
+  ],
+  [
+    "Apply",
+    "stash.apply",
+    { ok: false, error: { code: "timeout", message: "Git is still at work.", unsettled: true } },
+    ["The result is not known", "Git may still have applied the stash", "Look at your files and Stashes"],
+  ],
+  ["Delete…", "stash.drop", { ok: true, value: { kind: "moved" } }, ["Nothing was deleted."]],
+  [
+    "Delete…",
+    "stash.drop",
+    { ok: false, error: { code: "repo_locked", message: "Another Git process is using this repository." } },
+    ["Could not delete the stash", "Another Git process"],
+  ],
+])("%s of a stash (%s) tells what did not happen: %#", async (item, request, answer, texts) => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = { ...repository.state, stashCount: 1 };
+  const { answers } = await open(repository);
+  answers["stash.list"] = async () => ({
+    ok: true,
+    value: { entries: [{ ...THE_STASH, files: ["a.ts"], fileCount: 1 }] },
+  });
+  answers[request] = async () => answer;
+  await click(button("Stashes"));
+  await click(button("Actions for On main: spike"));
+  await click(screen.getByRole("menuitem", { name: new RegExp(`^${item}(Keeps the stash)?$`) }));
+  await confirmDialog(item === "Apply" ? "Apply" : "Delete stash");
+  for (const text of texts) expect(document.body.textContent).toContain(text);
+  expect(screen.queryByText("Applied the stash")).toBeNull();
+  expect(screen.queryByText("Deleted the stash")).toBeNull();
+});
+
+test.each<[string, OperationStep, string]>([
+  ["someone else has ended it", { kind: "nothing" }, "The merge already ended"],
+  ["a file is conflicted again", { kind: "unresolved" }, "Some files are still conflicted"],
+  ["the operation is another one", { kind: "moved" }, "The operation has changed"],
+])("continue says when %s", async (_case, value, text) => {
+  const { answers } = await openScreen({ kind: "merge", target: full("c8e52f1"), conflicts: 0 });
+  answers["operation.continue"] = async () => ({ ok: true, value });
+  await click(button("Continue merge"));
+  await confirmDialog("Continue");
+  expect(document.body.textContent).toContain(text);
+  expect(screen.queryByText(/^Merged /)).toBeNull();
+});
+
+test("a revert names the other side as the state before the commit, also where a file is not there", async () => {
+  const commit = full("41d0b7a");
+  await openScreen(
+    { kind: "revert", commit, conflicts: 2 },
+    {
+      files: [
+        { path: "gone.go", kind: "deletedByThem" },
+        { path: "old.go", kind: "addedByThem" },
+      ],
+      theirs: { name: "before 41d0b7a Add table", hash: null, subject: null },
+      current: CURRENT,
+    },
+  );
+  expect(screen.getByRole("heading", { name: "Reverting 41d0b7a on feature/webhook-retry" })).toBeTruthy();
+  expect(screen.getByText("Not there before 41d0b7a")).toBeTruthy();
+  expect(screen.getByText("Only there before 41d0b7a")).toBeTruthy();
+  await click(button("Actions for old.go"));
+  expect(screen.getByRole("menuitem", { name: /^Keep the file…/ }).textContent).toContain("As it was before 41d0b7a");
+  await click(screen.getByRole("menuitem", { name: /^Keep the file…/ }));
+  expect(dialog().textContent).toContain("It stays as it was before 41d0b7a");
+  await confirmDialog("Cancel");
+  await click(button("Skip…"));
+  expect(dialog().textContent).toContain("It is not reverted, so feature/webhook-retry keeps its changes.");
+});
+
+test("conflicts that cannot be read say why, and closing that leaves the screen", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = { ...repository.state, operation: { kind: "conflicts", conflicts: 1 } };
+  const { answers } = await open(repository);
+  answers["operation.read"] = async () => ({ ok: false, error: offline });
+  await click(button("Resolve"));
+  expect(heading()).toBe("Could not read the conflicts");
+  await confirmDialog("Close");
+  expect(screen.queryByRole("heading", { name: "Unresolved conflicts" })).toBeNull();
+  expect(screen.getByRole("main", { name: "Commit graph" })).toBeTruthy();
+});
+
+test("changes that a review finds can be stashed before the next check has seen them", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = { ...repository.state, changedFiles: 0, untrackedFiles: 0 };
+  const { answers } = await open(repository);
+  answers["history.review"] = async () => {
+    // Saved in an editor just now.
+    repository.state = { ...repository.state, changedFiles: 1 };
+    repository.fingerprint = "f2";
+    return { ok: true, value: { kind: "dirty", files: [SENDER] } };
+  };
+  await choose(labelOf("fix/order-total"), "Merge into current branch…");
+  await confirmDialog("Stash changes…");
+  expect(heading()).toBe("Stash 1 change");
+  expect(disabled(within(dialog()).getByRole("button", { name: "Stash" }))).toBe(false);
+});
+
+test.each([
+  ["a cherry-pick", PICK],
+  ["a revert", { kind: "revert", commit: full("3bb7d29"), conflicts: 0 }],
+] as const)("%s that was resolved to what the branch has is not told as already there", async (_case, summary) => {
+  await openScreen(summary, { empty: "resolved", current: CURRENT });
+  expect(screen.getByRole("heading", { name: "Nothing left to commit" })).toBeTruthy();
+  expect(document.body.textContent).toContain(
+    "You resolved the conflicts to what feature/webhook-retry already has, so there is nothing to commit.",
+  );
+  expect(document.body.textContent).not.toContain("already on your branch");
+  expect(screen.queryByRole("button", { name: /^Continue/ })).toBeNull();
+  await click(button("Skip…"));
+  expect(dialog().textContent).toContain("skipping drops nothing more");
+});
+
+test("a revert of what is gone already is not told as a cherry-pick", async () => {
+  await openScreen({ kind: "revert", commit: full("3bb7d29"), conflicts: 0 }, { empty: "already", current: CURRENT });
+  expect(screen.getByRole("heading", { name: "These changes are already undone on your branch" })).toBeTruthy();
+  expect(document.body.textContent).not.toContain("Cherry-picking this commit");
+});
+
+test.each([
+  ["rebase", REBASE, "Rebasing onto develop", "Rebased onto develop"],
+  [
+    "cherry-pick",
+    { kind: "cherryPick", commit: "", conflicts: 0 },
+    "Cherry-picking onto feature/webhook-retry",
+    "Finished the cherry-pick",
+  ],
+  ["revert", { kind: "revert", commit: "", conflicts: 0 }, "Reverting on feature/webhook-retry", "Finished the revert"],
+] as const)("a %s between two commits offers no skip and names no commit", async (name, summary, head, done) => {
+  const { answers } = await openScreen(summary);
+  answers["operation.continue"] = async () => ({ ok: true, value: { kind: "done" } });
+  expect(screen.getByRole("heading", { name: head })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Skip…" })).toBeNull();
+  expect(document.querySelector(".commit-chip")).toBeNull();
+  expect(screen.queryByText(/this commit|^Commit \d/i)).toBeNull();
+  await click(button(`Continue ${name}`));
+  expect(dialog().textContent).toContain(`Git goes on with the rest of the ${name}.`);
+  await confirmDialog("Continue");
+  expect(screen.getByText(done)).toBeTruthy();
+});
+
+test("a merge into a detached HEAD names what it adds", async () => {
+  await open(fakeRepository(detachedOrdersApi()));
+  await choose(labelOf("fix/order-total"), "Merge into detached HEAD…");
+  expect(dialog().textContent).toContain("Adds 1 commit from fix/order-total");
+});
+
+test.each([
+  ["deletedByThem", "Keep", "It was deleted on develop, and that deletion is dropped."],
+  ["deletedByThem", "Delete", "The changes made to it on feature/webhook-retry are dropped."],
+  ["deletedByUs", "Keep", "It was deleted on feature/webhook-retry, and that deletion is dropped."],
+  ["deletedByUs", "Delete", "The changes made to it on develop are dropped."],
+  ["addedByUs", "Keep", "It stays, although it is not there on develop."],
+  ["addedByThem", "Delete", "What was added on develop is dropped."],
+] as const)("a %s file: %s says which change of the other side goes", async (kind, verb, sentence) => {
+  await openScreen(MERGE, { files: [{ path: SENDER, kind }] });
+  await click(button(`Actions for ${SENDER}`));
+  await click(screen.getByRole("menuitem", { name: new RegExp(`^${verb} the file…`) }));
+  expect(within(dialog()).getByText(sentence)).toBeTruthy();
+});
+
+test.each([
+  ["Apply", "stash.apply", "Apply"],
+  ["Create branch from stash…", "stash.branch", "Create and switch"],
+] as const)("%s sends where the user saw that the stash would go", async (item, request, run) => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = { ...repository.state, stashCount: 1 };
+  const { inputsOf } = await open(repository);
+  await click(button("Stashes"));
+  await click(screen.getByRole("button", { name: /Actions for/ }));
+  await click(screen.getByRole("menuitem", { name: new RegExp(`^${item}(Keeps the stash)?$`) }));
+  // Another branch is checked out in a terminal while the dialog is open.
+  repository.state = { ...repository.state, head: { kind: "detached", commit: full("c8e52f1") } };
+  repository.fingerprint = "f2";
+  await wait(3_000);
+  if (request === "stash.branch") type("Name", "from-stash");
+  await confirmDialog(run);
+  expect(inputsOf(request)).toEqual([
+    expect.objectContaining({ head: full("9f3c1e2"), branch: "feature/webhook-retry" }),
+  ]);
+});
+
+test("a skip that stopped with an error is not told as one that could not skip, and names the files", async () => {
+  const { answers } = await openScreen(REBASE, { current: CURRENT });
+  const error: AppError = {
+    code: "dirty_conflict",
+    message: "Files are in the way. The rebase is still in progress.",
+    files: ["notes.txt"],
+  };
+  answers["operation.skip"] = async () => ({ ok: true, value: { kind: "stopped", error } });
+  await click(button("Skip…"));
+  await confirmDialog("Skip commit");
+  expect(heading()).toBe("The rebase stopped");
+  expect(within(dialog()).getByTitle("notes.txt")).toBeTruthy();
+});
+
+test("the conflict screen takes the focus, keeps it when a row is resolved, and gives it back", async () => {
+  const { answers, now } = await openScreen(MERGE, { files: [{ path: SENDER, kind: "bothModified" }] });
+  const back = () => within(screen.getByRole("main", { name: "Conflicts" })).getByRole("button", { name: "Back" });
+  expect(document.activeElement).toBe(back());
+  answers["conflict.resolve"] = async () => {
+    now.value = { ...now.value, files: [] };
+    return { ok: true, value: { kind: "stopped" } };
+  };
+  const mark = button(`Mark ${SENDER} resolved`);
+  mark.focus();
+  await click(mark);
+  expect(document.activeElement).toBe(back());
+  await click(back());
+  expect(document.activeElement).toBe(button("Resolve"));
+});
+
+test("while an operation is in progress, check out is off and the uncommitted row leads to the conflicts", async () => {
+  const repository = fakeRepository(ordersApi());
+  repository.state = { ...repository.state, operation: MERGE };
+  await open(repository);
+  fireEvent.contextMenu(rowOf("Add delivery attempt table").querySelector("button")!);
+  expect(disabled(screen.getByRole("menuitem", { name: /^Check out commit…/ }))).toBe(true);
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  await click(screen.getByRole("button", { name: /^Uncommitted changes/ }));
+  expect(screen.getByRole("main", { name: "Conflicts" })).toBeTruthy();
 });

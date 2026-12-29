@@ -78,6 +78,29 @@ const SHAPES = {
   ),
   trash: <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 9h6.6l.7-9" />,
   upload: <path d="M8 10V2M4.5 5.5L8 2l3.5 3.5M2.5 13.5h11" />,
+  merge: (
+    <>
+      <circle cx="4.5" cy="3.5" r="1.7" />
+      <circle cx="4.5" cy="12.5" r="1.7" />
+      <circle cx="11.5" cy="9" r="1.7" />
+      <path d="M4.5 5.2v5.6M4.5 5.2c0 2.6 2.3 3.8 5.3 3.8" />
+    </>
+  ),
+  rebase: (
+    <>
+      <circle cx="4.5" cy="12.5" r="1.7" />
+      <circle cx="4.5" cy="3.5" r="1.7" />
+      <path d="M4.5 5.2v5.6M8 3.5h5.5M11 1l2.5 2.5L11 6M8 12.5h5.5" />
+    </>
+  ),
+  pick: (
+    <>
+      <rect x="2.5" y="5.5" width="8" height="8" rx="1.5" />
+      <path d="M8 2.5h4a1.5 1.5 0 0 1 1.5 1.5v4M6.5 7.5v4M4.5 9.5h4" />
+    </>
+  ),
+  revert: <path d="M5.5 2.5l-3 3 3 3M2.5 5.5H9a4 4 0 0 1 0 8H5" />,
+  stash: <path d="M2.5 9.5h3l1 2h3l1-2h3M2.5 9.5v4h11v-4L11.5 6M2.5 9.5L4.5 6M8 2v5M5.8 4.9L8 7l2.2-2.1" />,
   warning: (
     <>
       <path d="M8 2L14.5 13.5h-13z" />

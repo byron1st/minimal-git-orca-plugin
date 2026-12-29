@@ -80,3 +80,12 @@ test("limits the detail to 64 KiB without a broken character", () => {
   expect(Buffer.byteLength(detail)).toBeLessThanOrEqual(64 * 1024);
   expect(detail).toMatch(/^xé+$/);
 });
+
+test("tells a tag that cannot be signed from a commit", () => {
+  const failure = "error: gpg failed to sign the data";
+  const messageOf = (stderr: string) => classifyGitFailure(stderr).message;
+  expect(messageOf(`${failure}\nerror: unable to sign the tag`)).toBe(
+    "Git could not sign the tag, so there is no new tag.",
+  );
+  expect(messageOf(`${failure}\nfatal: failed to write commit object`)).toBe("Git could not sign the commit.");
+});

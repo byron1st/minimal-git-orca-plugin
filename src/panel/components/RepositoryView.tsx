@@ -1,8 +1,10 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import type { Worktree } from "../../protocol";
+import type { HistoryAction, Worktree } from "../../protocol";
 import type { PanelHost, ViewSettings } from "../host/types";
 import { defaultRemote, labelsByCommit, type Label } from "../state/labels";
+import { busyNote } from "../state/operation";
+import type { Problem } from "../state/dialogWork";
 import type { Refresh } from "../state/refresh";
 import type { RefListKind, RefRow } from "../state/refs";
 import type { Repository, View } from "../state/repository";
@@ -12,25 +14,30 @@ import {
   lacksUpstream,
   nameOf,
   refOf,
+  sourceOf,
   switchTargetOf,
   targetOf,
   updateOf,
   worktreeOf,
   type Action,
   type RefTarget,
+  type UpdateTarget,
 } from "../state/targets";
 import CommitDetail from "./CommitDetail";
+import ConflictsView from "./ConflictsView";
 import GraphView from "./GraphView";
 import { BranchBar, RepoBar, SettingsButton } from "./Header";
 import Icon from "./Icon";
 import type { Point } from "./floating";
 import Menu, { type MenuItem } from "./Menu";
 import { Notice } from "./Notice";
+import OperationStrip from "./OperationStrip";
 import RefDialog from "./RefDialog";
 import RefList from "./RefList";
 import SettingsView, { type Drafts, type Section } from "./SettingsView";
 import SearchBar, { SearchProgress } from "./SearchBar";
 import StaleStrip, { PageErrorStrip } from "./StaleStrip";
+import StashesView from "./StashesView";
 import Toasts from "./Toast";
 import ViewOptions from "./ViewOptions";
 import ViewTabs, { type ViewName } from "./ViewTabs";
@@ -80,9 +87,22 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
   /** The settings screen, the workspace it was opened in, and the section to start with. */
   const [settingsAt, setSettingsAt] = useState<{ workspaceId: string; section: Section | null } | null>(null);
   if (settingsAt && settingsAt.workspaceId !== workspaceId) setSettingsAt(null);
+  /** The conflict screen, the workspace it was opened in, and why the start that led there stopped. */
+  const [conflictsAt, setConflictsAt] = useState<{ workspaceId: string; problem?: Problem } | null>(null);
+  if (conflictsAt && conflictsAt.workspaceId !== workspaceId) setConflictsAt(null);
   /** What is typed on the settings screen and not saved. It stays when that is closed. */
   const [drafts, setDrafts] = useState<Drafts>({});
   const settingsButton = useRef<HTMLButtonElement>(null);
+  const resolveButton = useRef<HTMLButtonElement>(null);
+  /** Where the focus goes back to once the conflict screen is gone. */
+  const focusBack = useRef<"resolve" | "settings" | null>(null);
+  useLayoutEffect(() => {
+    if (conflictsAt !== null || focusBack.current === null) return;
+    const resolve = focusBack.current === "resolve" ? resolveButton.current : null;
+    focusBack.current = null;
+    // The strip goes away with the operation.
+    (resolve ?? settingsButton.current)?.focus();
+  }, [conflictsAt]);
 
   const query = searchText?.trim() ?? "";
   const { result, retry } = useSearch(host, { workspaceId, state, query, onOutdated: check });
@@ -144,6 +164,65 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
 
   const act = (place: Place, action: Action) => setOverlay({ kind: "dialog", workspaceId, place, action });
   const placeOf = ({ commit, target }: RefRow): Place => ({ commit, ref: refOf(target) });
+  const blocked = busyNote(state);
+  const openConflicts = (problem?: Problem) => {
+    setOverlay(null);
+    setConflictsAt({ workspaceId, problem });
+  };
+  const openStash = () => {
+    if (blocked) return;
+    act({ commit: null }, { kind: "stashSave" });
+  };
+  const history = (place: Place, action: HistoryAction, commit: string, name: string, ref?: string) =>
+    act(place, { kind: "history", action, commit, name, ref });
+
+  /** `ref` is the full name of what the menu is about, unless that is a commit. */
+  function historyItems(place: Place, commit: string | null, name: string, ref?: string): MenuItem[] {
+    if (commit === null || state.head.kind === "unborn") return [];
+    const here = state.head.commit;
+    const detached = state.head.kind !== "branch";
+    const same = commit === here;
+    return [
+      {
+        icon: "merge",
+        text: detached ? "Merge into detached HEAD…" : "Merge into current branch…",
+        note: blocked ?? (same ? "Already in it" : undefined),
+        disabled: Boolean(blocked) || same,
+        onSelect: () => history(place, "merge", commit, name, ref),
+      },
+      {
+        icon: "rebase",
+        text: "Rebase current branch onto this…",
+        note: blocked ?? (detached ? "Needs a current branch" : same ? "Already on top of it" : undefined),
+        disabled: Boolean(blocked) || detached || same,
+        onSelect: () => history(place, "rebase", commit, name, ref),
+      },
+    ];
+  }
+
+  function commitOfUpdate(target: UpdateTarget): { commit: string; name: string; ref: string } | null {
+    const { remote, branch } = target.upstream;
+    const name = sourceOf(target.upstream);
+    if (remote === ".") {
+      const found = state.branches.find((each) => each.name === branch);
+      return found ? { commit: found.commit, name, ref: refOf({ kind: "branch", ...found }) } : null;
+    }
+    const found = state.remoteBranches.find((each) => each.remote === remote && each.branch === branch);
+    return found ? { commit: found.commit, name, ref: refOf({ kind: "remoteBranch", ...found }) } : null;
+  }
+
+  function offer(next: "stash" | "merge" | "rebase" | "resolve"): void {
+    if (next === "resolve") return openConflicts();
+    if (next === "stash") {
+      setOverlay(null);
+      openStash();
+      return;
+    }
+    if (overlay?.kind !== "dialog" || overlay.action.kind !== "update") return;
+    const found = commitOfUpdate(overlay.action.target);
+    if (!found) return;
+    history({ commit: found.commit }, next, found.commit, found.name, found.ref);
+  }
 
   function openMenu(at: Point, commit: string, label: Label | null): void {
     const target = label && targetOf(label, commit, state);
@@ -173,12 +252,36 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
   const create = (kind: "createBranch" | "createTag", commit: string) => act({ commit }, { kind, commit });
 
   function commitItems(commit: string): MenuItem[] {
+    const name = commit.slice(0, 7);
     return [
-      { icon: "branch", text: "Create branch…", onSelect: () => create("createBranch", commit) },
+      {
+        icon: "pick",
+        text: "Cherry-pick…",
+        note: blocked,
+        disabled: Boolean(blocked),
+        onSelect: () => history({ commit }, "pick", commit, name),
+      },
+      {
+        icon: "revert",
+        text: "Revert…",
+        note: blocked,
+        disabled: Boolean(blocked),
+        onSelect: () => history({ commit }, "revert", commit, name),
+      },
+      ...historyItems({ commit }, commit, name),
+      { icon: "branch", text: "Create branch…", separated: true, onSelect: () => create("createBranch", commit) },
       { icon: "tag", text: "Create tag…", onSelect: () => create("createTag", commit) },
       ...(isDetachedAt(commit)
         ? []
-        : [{ icon: "checkout" as const, text: "Check out commit…", onSelect: () => checkOut(commit) }]),
+        : [
+            {
+              icon: "checkout" as const,
+              text: "Check out commit…",
+              note: blocked,
+              disabled: Boolean(blocked),
+              onSelect: () => checkOut(commit),
+            },
+          ]),
       { icon: "copy", text: "Copy hash", separated: true, onSelect: () => void copyHash(commit) },
     ];
   }
@@ -216,7 +319,18 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
     const goTo = () => act(place, { kind: "switch", target: switchTargetOf(target) });
     if (target.kind === "remoteBranch") {
       const note = "Creates a local branch if there is none";
-      return [{ icon: "switch", text: "Switch to this branch", note, onSelect: goTo }, ...branch, remove];
+      return [
+        {
+          icon: "switch",
+          text: "Switch to this branch",
+          note: blocked ?? note,
+          disabled: Boolean(blocked),
+          onSelect: goTo,
+        },
+        ...historyItems(place, commit, nameOf(target), refOf(target)),
+        ...branch,
+        remove,
+      ];
     }
     const { remotes } = state;
     const push: MenuItem = {
@@ -227,19 +341,35 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
     };
     if (target.kind === "tag") {
       const checkOutTag: MenuItem = { icon: "checkout", text: "Check out tag…", onSelect: goTo };
-      return [push, ...(commit === null ? [] : [checkOutTag]), ...branch, remove];
+      return [
+        push,
+        ...(commit === null
+          ? []
+          : [
+              {
+                ...checkOutTag,
+                note: blocked,
+                disabled: Boolean(blocked),
+              },
+            ]),
+        ...historyItems(place, commit, target.name, refOf(target)),
+        ...branch,
+        remove,
+      ];
     }
     const { name } = target;
     const elsewhere = worktreeOf(state, name);
     const inUse = elsewhere && (elsewhere.prunable ? "Its worktree folder is gone" : "Open in another worktree");
     const update = updateOf(state, name);
+    // Only an update of the current branch changes files, so only that one waits for the operation.
+    const updateBlocked = state.head.kind === "branch" && state.head.name === name ? blocked : undefined;
     return [
       push,
       {
         icon: "download",
         text: update.source === null ? "Update" : `Update from ${update.source}`,
-        note: update.reason ?? inUse ?? update.note,
-        disabled: !update.target || elsewhere?.prunable,
+        note: updateBlocked ?? update.reason ?? inUse ?? update.note,
+        disabled: Boolean(updateBlocked) || !update.target || elsewhere?.prunable,
         onSelect: () => update.target && act(place, { kind: "update", target: update.target }),
       },
       ...(lacksUpstream(state, name)
@@ -251,11 +381,12 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
             {
               icon: "switch" as const,
               text: "Switch to this branch",
-              note: inUse,
-              disabled: elsewhere?.prunable,
+              note: blocked ?? inUse,
+              disabled: Boolean(blocked) || elsewhere?.prunable,
               onSelect: goTo,
             },
           ]),
+      ...historyItems(place, commit, name, refOf(target)),
       ...branch,
       { icon: "pencil", text: "Rename…", onSelect: () => act(place, { kind: "rename", name }) },
       remove,
@@ -353,6 +484,9 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
         </div>
       )}
       {stale && <StaleStrip stale={stale} host={repo.host} onRetry={check} />}
+      {state.operation && (
+        <OperationStrip ref={resolveButton} operation={state.operation} state={state} onResolve={openConflicts} />
+      )}
       <div className="views">
         {/* Hidden like this, the graph keeps its size and so its scroll position. */}
         <div
@@ -377,6 +511,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
             onSelect={select}
             onMenu={openMenu}
             onWorktree={showWorktree}
+            onStash={() => (blocked ? openConflicts() : openStash())}
           />
           {result && !result.done && <SearchProgress result={result} onRetry={retry} />}
           {selected !== null && (
@@ -390,6 +525,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
               onSelect={select}
               onCreate={(kind) => create(kind, selected)}
               onCheckOut={isDetachedAt(selected) ? null : () => checkOut(selected)}
+              checkOutBlocked={blocked}
               popupOf={(label) => {
                 if (targetOf(label, selected, state) !== null) return "menu";
                 // Without a branch, all that can be done with a worktree is to go there.
@@ -405,7 +541,21 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
             />
           )}
         </div>
-        {shownView !== "graph" && (
+        {shownView === "stashes" && (
+          <div className="view">
+            <StashesView
+              host={host}
+              workspaceId={workspaceId}
+              repoName={repo.name}
+              state={state}
+              onSave={openStash}
+              onApply={(entry, drop) => act({ commit: null }, { kind: "stashApply", entry, drop })}
+              onBranch={(entry) => act({ commit: null }, { kind: "stashBranch", entry })}
+              onDrop={(entry) => act({ commit: null }, { kind: "stashDrop", entry })}
+            />
+          </div>
+        )}
+        {(shownView === "branches" || shownView === "tags") && (
           <div className="view">
             <RefList
               key={shownView}
@@ -433,9 +583,24 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
   return (
     <>
       {/* It keeps its place behind the settings, out of reach. */}
-      <div className="screen" inert={settingsAt !== null}>
+      <div className="screen" inert={settingsAt !== null || conflictsAt !== null}>
         {graph.commits.length === 0 ? emptyScreen : graphScreen}
       </div>
+      {conflictsAt !== null && (
+        <ConflictsView
+          host={host}
+          workspaceId={workspaceId}
+          hostName={repo.host}
+          state={state}
+          problem={conflictsAt.problem}
+          onChanged={check}
+          say={(toast) => refresh.say(repo.key, toast)}
+          onClose={(isOver) => {
+            focusBack.current = isOver ? "settings" : "resolve";
+            setConflictsAt(null);
+          }}
+        />
+      )}
       <SettingsView
         key={workspaceId}
         host={host}
@@ -483,7 +648,9 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
         />
       )}
       {overlay?.kind === "dialog" && (
+        // A new action starts a new dialog, also when it replaces the one that is open.
         <RefDialog
+          key={JSON.stringify(overlay.action)}
           host={host}
           workspaceId={overlay.workspaceId}
           state={state}
@@ -495,6 +662,14 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           onAddRemote={() => openSettings("remotes")}
           onRemoteTags={(remote, change) => refresh.updateTags(repo.key, remote, change)}
           say={(toast) => refresh.say(repo.key, toast)}
+          onSettings={() => openSettings(null)}
+          onStash={() => {
+            closeOverlay();
+            openStash();
+          }}
+          onStopped={openConflicts}
+          onCreateBranch={createBranchAtHead}
+          onOffer={offer}
           onClose={closeOverlay}
         />
       )}

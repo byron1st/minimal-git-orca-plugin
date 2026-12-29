@@ -14,6 +14,7 @@ import {
   type DevRepository,
   type ServedRepository,
 } from "./devData";
+import { historyAnswers } from "./devHistory";
 import { designSettings, readOnlySettings, settingsAnswers } from "./devSettings";
 import "./devTheme.css";
 import type { PanelHost, RequestName, ViewSettings } from "./types";
@@ -22,7 +23,10 @@ type Handlers = {
   [K in RequestName]: (input: PluginRequestInput<K>) => Promise<PluginRequestOutput<K>>;
 };
 
-/** What `?scenario=` in the address opens. Without it, the repository of the design screens. */
+/**
+ * What `?scenario=` in the address opens. Without it, the repository of the design screens. Its merge commit `c8e52f1`
+ * makes a cherry-pick or a revert ask for a side.
+ */
 const SCENARIOS: Record<string, () => Partial<Handlers>> = {
   detached: () => serve(detachedOrdersApi()),
   large: () => serve(largeOrdersApi(10_000)),
@@ -232,6 +236,36 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
     ...serve(remoteOrdersApi()),
     "repo.check": fail({ code: "host_unreachable", message: "The host does not answer." }),
   }),
+  /** A merge of `develop` with the three conflicts of the design screens. */
+  merging: () => {
+    const orders = ordersApi();
+    const operation = { kind: "merge" as const, target: orders.state.branches[1].commit, conflicts: 3 };
+    return serve({ ...orders, state: { ...orders.state, operation } });
+  },
+  stashes: () => {
+    const orders = ordersApi();
+    return serve({ ...orders, state: { ...orders.state, stashCount: 1 } });
+  },
+  /** A rebase onto `develop` that stopped at a conflict in its second of three commits. */
+  rebasing: () => {
+    const orders = detachedOrdersApi();
+    const onto = orders.state.branches[1].commit;
+    const operation = { kind: "rebase" as const, onto, step: 2, total: 3, conflicts: 1 };
+    return serve({ ...orders, state: { ...orders.state, operation } });
+  },
+  /** A cherry-pick of `hotfix/mask-tokens` that would change nothing. */
+  "empty-pick": () => {
+    const orders = ordersApi();
+    const commit = orders.state.branches[3].commit;
+    const operation = { kind: "cherryPick" as const, commit, conflicts: 0 };
+    return serve({ ...orders, state: { ...orders.state, operation, changedFiles: 0, untrackedFiles: 0 } });
+  },
+  /** A stash was applied with conflicts, and is still in the list. */
+  "stash-conflicts": () => {
+    const orders = ordersApi();
+    const operation = { kind: "conflicts" as const, conflicts: 2 };
+    return serve({ ...orders, state: { ...orders.state, operation, stashCount: 1 } });
+  },
 };
 
 function applyScheme(dark: boolean): void {
@@ -303,6 +337,7 @@ function serve(initial: DevRepository, settings = designSettings()): Handlers {
       ok({ remoteTags: ok(remote === "origin" ? { ...remoteTags } : { tags: [], truncated: false }) }),
     ...refAnswers(repository, remoteTags),
     ...settingsAnswers(repository, settings),
+    ...historyAnswers(repository),
   };
 }
 

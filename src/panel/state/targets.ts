@@ -1,4 +1,14 @@
-import type { RemoteBranch, RepoState, SwitchTarget, Tag, UpdateInput, Upstream, Worktree } from "../../protocol";
+import type {
+  HistoryAction,
+  RemoteBranch,
+  RepoState,
+  StashEntry,
+  SwitchTarget,
+  Tag,
+  UpdateInput,
+  Upstream,
+  Worktree,
+} from "../../protocol";
 import { defaultRemote, remoteOfBranch, type Label } from "./labels";
 
 /** The branch or tag of a label, as it was when its menu was opened. */
@@ -22,7 +32,13 @@ export type Action =
   | { kind: "switch"; target: SwitchTarget }
   | { kind: "update"; target: UpdateTarget }
   | { kind: "openWorktree"; path: string }
-  | { kind: "delete"; target: RefTarget };
+  | { kind: "delete"; target: RefTarget }
+  /** `ref` is the full name of the target when the user picked it by that. */
+  | { kind: "history"; action: HistoryAction; commit: string; name: string; ref?: string }
+  | { kind: "stashSave" }
+  | { kind: "stashApply"; entry: StashEntry; drop: boolean }
+  | { kind: "stashDrop"; entry: StashEntry }
+  | { kind: "stashBranch"; entry: StashEntry };
 
 /** null for the label of a detached HEAD, which stands for no ref. */
 export function targetOf(label: Label, commit: string, state: RepoState): RefTarget | null {

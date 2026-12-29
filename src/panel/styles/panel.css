@@ -708,6 +708,13 @@ mark {
   background: var(--orca-muted);
 }
 
+.commit-chip-note {
+  flex: none;
+  margin-left: auto;
+  font-size: 12px;
+  line-height: 16px;
+}
+
 .commit-chip .mono,
 .commit-list .mono {
   flex: none;
@@ -1576,6 +1583,358 @@ button.row-content:hover {
 
 .switch[aria-disabled="true"] {
   opacity: 0.5;
+}
+
+.choices {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+/* Level with the first line of the text. */
+.choice input {
+  flex: none;
+  margin: 3px 0 0;
+}
+
+.choice > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.choice-note {
+  display: block;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+}
+
+.operation-strip {
+  background: color-mix(in srgb, var(--mg-warning) 10%, var(--orca-background));
+}
+
+.operation-strip .stale-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.conflicts h2 {
+  margin: 12px 12px 6px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.conflicts h2 .muted {
+  margin-left: 4px;
+  font-weight: 400;
+}
+
+.conflict-head,
+.conflict-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 12px;
+}
+
+.conflict-head {
+  border-bottom: 1px solid var(--orca-border);
+}
+
+.conflict-empty {
+  align-items: flex-start;
+  gap: 12px;
+  padding: 48px 24px 24px;
+}
+
+.conflict-empty .commit-chip {
+  align-self: stretch;
+}
+
+.conflicts .conflict-head h2,
+.conflicts .conflict-empty h2 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.conflicts .conflict-empty h2 {
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.conflict-head p,
+.conflict-empty p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.conflict-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.conflict-step progress {
+  flex: 1;
+  min-width: 0;
+  height: 4px;
+  /* Without this, the system draws the bar, and the rest of it looks the same. */
+  appearance: none;
+}
+
+.conflict-step progress::-webkit-progress-bar {
+  border-radius: 2px;
+  background: var(--orca-muted);
+}
+
+.conflict-step progress::-webkit-progress-value {
+  border-radius: 2px;
+  background: var(--orca-foreground);
+}
+
+.conflict-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.conflict-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 8px 0 12px;
+}
+
+.conflict-list li > .icon {
+  flex: none;
+  color: var(--orca-muted-foreground);
+}
+
+.conflict-list li:has(.conflict-file) {
+  min-height: 48px;
+}
+
+.conflict-list li:has(.conflict-file) > .icon {
+  color: var(--mg-warning-ink);
+}
+
+.conflict-file {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.conflict-file .file-path {
+  max-width: 100%;
+}
+
+.conflict-file .muted {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.mark-resolved .icon {
+  display: none;
+}
+
+.conflict-note,
+.conflict-fallback {
+  margin: 8px 12px;
+}
+
+.conflict-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.conflict-fallback p {
+  margin: 0;
+}
+
+.conflict-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--orca-border);
+}
+
+.conflict-actions .button {
+  height: 32px;
+  padding: 0 14px;
+}
+
+.conflict-continue {
+  margin-left: auto;
+}
+
+.conflict-actions .button[aria-disabled="true"],
+.conflicts .button[aria-disabled="true"],
+.stashes .button[aria-disabled="true"],
+.detail-actions .button[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.stashes {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+}
+
+.stashes > p {
+  margin: 0;
+  padding: 12px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.stashes-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--orca-border);
+}
+
+.stashes-bar > span {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.stashes-bar .muted {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.stashes-bar .button,
+.stash-detail .button,
+.stashes-error .button {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+}
+
+.stashes-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+
+.stashes-error p {
+  margin: 0;
+}
+
+.stashes-error .git-output {
+  align-self: stretch;
+}
+
+.stash-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stash-list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+  padding: 8px 8px 8px 12px;
+  border-bottom: 1px solid var(--orca-border);
+}
+
+.stash-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.stash-row .icon {
+  color: var(--orca-muted-foreground);
+}
+
+.stash-row .muted {
+  grid-column: 2;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.stash-detail {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-left: 22px;
+}
+
+.stash-detail ul {
+  flex: 1 0 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  font-size: 12px;
+  line-height: 20px;
+  list-style: none;
+}
+
+@media (max-width: 360px) {
+  .mark-resolved {
+    width: 28px;
+    padding: 0;
+  }
+
+  .mark-resolved .icon {
+    display: inline;
+  }
+
+  .mark-resolved span,
+  .continue-what {
+    display: none;
+  }
 }
 
 .remotes,

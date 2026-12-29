@@ -1,21 +1,22 @@
-import { createHash } from "node:crypto";
 import type { GraphPage, RepoState, SearchInput, SearchPart, Worktree } from "../../protocol";
 import { fitting, jsonBytes, RESPONSE_BUDGET } from "./budget";
+import { digest } from "./digest";
 import { readLog, searchLog } from "./log";
 import { readRefs, splitRemotePath, type Refs } from "./refs";
 import { listRemotes } from "./remote";
 import type { Repo } from "./repo";
-import { readStatus } from "./status";
+import { readOperation, readStashIndex, type OperationSnapshot } from "./operation";
 import { listWorktrees } from "./worktree";
 
 export async function readState(repo: Repo, signal?: AbortSignal): Promise<RepoState> {
   const snapshot = await readSnapshot(repo, { track: true }, signal);
-  const { refs, worktrees, status, remotes } = snapshot;
+  const { refs, worktrees, remotes, operation, stashes } = snapshot;
+  const { head, changedFiles, untrackedFiles } = operation.status;
   const remoteBranches = refs.remoteBranches
     .map(({ path, commit, at }) => ({ ...splitRemotePath(path, remotes), commit, at }))
     .filter(isBranch);
 
-  let budget = RESPONSE_BUDGET - jsonBytes([worktrees, remotes, status]);
+  let budget = RESPONSE_BUDGET - jsonBytes([worktrees, remotes, head]);
   const branches = refs.branches.slice(0, fitting(refs.branches, budget));
   budget -= jsonBytes(branches);
   // Tags can take what they need up to half, so that neither list pushes the other out.
@@ -24,7 +25,7 @@ export async function readState(repo: Repo, signal?: AbortSignal): Promise<RepoS
   const tags = refs.tags.slice(0, fitting(refs.tags, budget - jsonBytes(keptRemoteBranches)));
 
   return {
-    head: status.head,
+    head,
     branches,
     branchesTruncated: branches.length < refs.branches.length,
     remoteBranches: keptRemoteBranches,
@@ -33,7 +34,10 @@ export async function readState(repo: Repo, signal?: AbortSignal): Promise<RepoS
     tagsTruncated: tags.length < refs.tags.length,
     worktrees,
     remotes,
-    changedFiles: status.changedFiles,
+    changedFiles,
+    untrackedFiles,
+    operation: operation.summary,
+    stashCount: stashes.length,
     fingerprint: fingerprintOf(snapshot),
     tips: digest(tipCommits(refs, worktrees)),
   };
@@ -87,36 +91,44 @@ async function readTips(repo: Repo, signal?: AbortSignal): Promise<{ refs: Refs;
 type Snapshot = {
   refs: Refs;
   worktrees: Worktree[];
-  status: Awaited<ReturnType<typeof readStatus>>;
   remotes: string[];
+  operation: OperationSnapshot;
+  stashes: Awaited<ReturnType<typeof readStashIndex>>;
 };
 
 async function readSnapshot(repo: Repo, options: { track: boolean }, signal?: AbortSignal): Promise<Snapshot> {
-  const [refs, worktrees, status, remotes] = await Promise.all([
+  const [refs, worktrees, remotes, operation, stashes] = await Promise.all([
     readRefs(repo, options, signal),
     listWorktrees(repo, signal),
-    readStatus(repo, signal),
     listRemotes(repo, signal),
+    readOperation(repo, signal),
+    readStashIndex(repo, signal),
   ]);
-  return { refs, worktrees, status, remotes };
+  return { refs, worktrees, remotes, operation, stashes };
 }
 
 /** Leaves out ahead, behind and gone: they follow from the refs, and a check does not compute them. */
-function fingerprintOf({ refs, worktrees, status, remotes }: Snapshot): string {
+function fingerprintOf({ refs, worktrees, remotes, operation, stashes }: Snapshot): string {
   const branches = refs.branches.map(({ name, commit, upstream }) => [
     name,
     commit,
     upstream && [upstream.remote, upstream.branch, upstream.ref],
   ]);
-  return digest([branches, refs.remoteBranches, refs.tags, worktrees, status, remotes]);
+  const { status, summary, token, conflicts } = operation;
+  return digest([
+    branches,
+    refs.remoteBranches,
+    refs.tags,
+    worktrees,
+    [status.head, status.changedFiles, status.untrackedFiles],
+    remotes,
+    [summary, token, conflicts],
+    stashes,
+  ]);
 }
 
 /** Where the graph starts. Stashes are in none of these. */
 function tipCommits({ branches, remoteBranches, tags }: Refs, worktrees: Worktree[]): string[] {
   const commits = [...branches, ...remoteBranches, ...tags, ...worktrees].map(({ commit }) => commit);
   return [...new Set(commits.filter((commit) => commit !== null))].sort();
-}
-
-function digest(value: unknown): string {
-  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }

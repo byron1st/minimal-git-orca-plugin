@@ -45,11 +45,13 @@ type Props = {
   /** Opens the menu of a commit, or of one of its labels. */
   onMenu(at: Point, hash: string, label: Label | null): void;
   onWorktree(at: Point, hash: string, label: Label): void;
+  /** For the uncommitted-changes row: opens stash save, or the operation that is in the way of it. */
+  onStash(): void;
 };
 
 export default function GraphView(props: Props) {
   const { graph, state, labels, selected, marked, query, matches, target, targetHash, paused } = props;
-  const { scroller, onLoadMore, onSelect, onMenu, onWorktree } = props;
+  const { scroller, onLoadMore, onSelect, onMenu, onWorktree, onStash } = props;
   /** The last `target` that was scrolled to. */
   const reached = useRef<object>(null);
   const size = useSize(scroller);
@@ -144,9 +146,14 @@ export default function GraphView(props: Props) {
             />
           </button>
         ) : (
-          <span className="row-content row-uncommitted ellipsis" style={{ paddingLeft: gutter }}>
+          <button
+            type="button"
+            className="row-content row-uncommitted ellipsis"
+            style={{ paddingLeft: gutter }}
+            onClick={onStash}
+          >
             Uncommitted changes ({state.changedFiles})
-          </span>
+          </button>
         )}
       </li>,
     );

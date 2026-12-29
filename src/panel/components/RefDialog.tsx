@@ -1,15 +1,17 @@
 import { useState } from "react";
 import type { RemoteTags, RepoState } from "../../protocol";
 import type { PanelHost } from "../host/types";
-import { useDialogWork } from "../state/dialogWork";
+import { useDialogWork, type Problem } from "../state/dialogWork";
 import { defaultRemote } from "../state/labels";
 import { withTag, type ToastMessage } from "../state/refresh";
 import { findAgain, isListCut, liveUpstream, nameOf, remoteBranchOf, remoteOf, type Action } from "../state/targets";
 import { CreateDialog, RenameDialog } from "./CreateDialog";
 import { DeleteBranchDialog, DeleteRemoteBranchDialog, DeleteTagDialog } from "./DeleteDialog";
+import HistoryDialog from "./HistoryDialog";
 import { OpenWorktreeDialog, SwitchDialog, UpdateDialog } from "./MoveDialogs";
 import ProblemDialog from "./ProblemDialog";
 import PushDialog from "./PushDialog";
+import { StashApplyDialog, StashBranchDialog, StashDropDialog, StashSaveDialog } from "./StashDialogs";
 
 type Props = {
   host: PanelHost;
@@ -29,12 +31,18 @@ type Props = {
   /** Something new is known about the tags of a remote. */
   onRemoteTags(remote: string, change: (known?: RemoteTags) => RemoteTags): void;
   say(toast: ToastMessage): void;
+  onSettings(): void;
+  onStash(): void;
+  onStopped(problem?: Problem): void;
+  onCreateBranch(): void;
+  onOffer(next: "stash" | "merge" | "rebase" | "resolve"): void;
   onClose(): void;
 };
 
 /** The dialog of an action, and the problem that it ran into. */
 export default function RefDialog(props: Props) {
   const { host, workspaceId, subjectOf, onChanged, onRefresh, onAddRemote, onRemoteTags, say, onClose } = props;
+  const { onSettings, onStash, onStopped, onCreateBranch, onOffer } = props;
   const work = useDialogWork({ onChanged, say, onClose });
   // What the user looks at stays as it is until they review it again, also when the graph behind it changes.
   const [seen, setSeen] = useState({ action: props.action, state: props.state, remoteTags: props.remoteTags });
@@ -86,7 +94,7 @@ export default function RefDialog(props: Props) {
     );
   }
 
-  const move = { ...common, state };
+  const move = { ...common, state, onOffer };
   switch (action.kind) {
     case "switch":
       return <SwitchDialog {...move} target={action.target} />;
@@ -94,6 +102,33 @@ export default function RefDialog(props: Props) {
       return <UpdateDialog {...move} target={action.target} />;
     case "openWorktree":
       return <OpenWorktreeDialog {...move} path={action.path} />;
+    case "history":
+      return (
+        <HistoryDialog
+          {...common}
+          state={state}
+          action={action.action}
+          commit={action.commit}
+          name={action.name}
+          targetRef={action.ref}
+          onChanged={onChanged}
+          onSettings={onSettings}
+          onStash={onStash}
+          onCreateBranch={onCreateBranch}
+          onStopped={onStopped}
+        />
+      );
+    case "stashSave":
+      // It counts what there is now: the offer that led here can be newer than what the panel had read.
+      return <StashSaveDialog {...common} state={props.state} onStopped={onStopped} />;
+    case "stashApply":
+      return (
+        <StashApplyDialog {...common} state={state} entry={action.entry} drop={action.drop} onStopped={onStopped} />
+      );
+    case "stashDrop":
+      return <StashDropDialog {...common} state={state} entry={action.entry} onStopped={onStopped} />;
+    case "stashBranch":
+      return <StashBranchDialog {...common} state={state} entry={action.entry} onStopped={onStopped} />;
     default:
       break;
   }
@@ -110,9 +145,15 @@ export default function RefDialog(props: Props) {
             case "refresh":
               onClose();
               return onRefresh();
+            case "stash":
+            case "resolve":
+              // Create and switch offers these.
+              return onOffer(next);
             case "push":
             case "review force push":
             case "open workspace":
+            case "merge":
+            case "rebase":
               // Only other dialogs offer these.
               return;
             default: {
