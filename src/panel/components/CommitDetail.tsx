@@ -23,6 +23,8 @@ type Props = {
   onCreate(kind: "createBranch" | "createTag"): void;
   /** Null when HEAD is at this commit already and has no branch. */
   onCheckOut: (() => void) | null;
+  /** Why nothing can be checked out now. */
+  checkOutBlocked?: string;
   /** What the button of a label opens: a menu, or the place of a worktree. A detached HEAD has none. */
   popupOf(label: Label): "menu" | "dialog" | null;
   onPopup(kind: "menu" | "dialog", at: Point, label: Label): void;
@@ -43,6 +45,7 @@ export default function CommitDetail(props: Props) {
     onSelect,
     onCreate,
     onCheckOut,
+    checkOutBlocked,
     popupOf,
     onPopup,
     canPush,
@@ -73,7 +76,13 @@ export default function CommitDetail(props: Props) {
             Tag…
           </button>
           {onCheckOut && (
-            <button type="button" className="button button-outline" onClick={onCheckOut}>
+            <button
+              type="button"
+              className="button button-outline"
+              title={checkOutBlocked}
+              aria-disabled={Boolean(checkOutBlocked)}
+              onClick={() => !checkOutBlocked && onCheckOut()}
+            >
               <Icon name="checkout" size={14} />
               Check out…
             </button>

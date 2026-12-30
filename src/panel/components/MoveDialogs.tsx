@@ -88,8 +88,11 @@ function MoveProblem({ problem, ...context }: MoveContext & { problem: Problem }
       problem={problem}
       busy={context.work.busy !== null}
       onNext={(next) => {
-        // The other steps are those of a push or a deletion.
-        if (next === "open workspace" && path !== undefined) void showProblem(context, openWorktree(context, path));
+        if (next === "open workspace" && path !== undefined) {
+          void showProblem(context, openWorktree(context, path));
+          return;
+        }
+        if (next === "stash" || next === "merge" || next === "rebase" || next === "resolve") context.onOffer?.(next);
       }}
       onClose={context.onClose}
     />

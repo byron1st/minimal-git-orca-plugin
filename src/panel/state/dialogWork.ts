@@ -14,7 +14,10 @@ export type Problem = {
   filesTruncated?: boolean;
   /** The folder that this is about. */
   path?: string;
-  next?: "review" | "refresh" | "push" | "review force push" | "open workspace";
+  next?:
+    "review" | "refresh" | "push" | "review force push" | "open workspace" | "stash" | "merge" | "rebase" | "resolve";
+  /** A second offer, such as Rebase beside Merge. */
+  also?: "rebase";
 };
 
 export type DialogWork = {
@@ -30,6 +33,8 @@ export type DialogWork = {
   fail(problem: Problem): void;
   /** Goes back from the problem to the dialog. */
   restart(): void;
+  /** Whether the dialog is still there, so that something can follow the change. */
+  isOpen(): boolean;
 };
 
 type Options = { onChanged(): void; say(toast: ToastMessage): void; onClose(): void };
@@ -80,6 +85,7 @@ export function useDialogWork({ onChanged, say, onClose }: Options): DialogWork 
       }
     },
     restart: () => setProblem(null),
+    isOpen: () => isOpen.current,
   };
 }
 
@@ -102,8 +108,8 @@ export function describeFailure(
   error: AppError,
   { action, done, remote, place = "the graph" }: { action: string; done: string; remote?: string; place?: string },
 ): Problem {
-  const { message: text, detail } = error;
-  if (!error.unsettled) return { title: `Could not ${action}`, text, detail };
+  const { message: text, detail, files, filesTruncated } = error;
+  if (!error.unsettled) return { title: `Could not ${action}`, text, detail, files, filesTruncated };
   const where = remote === undefined ? `Look at ${place}` : `Refresh to see what ${remote} has`;
   return {
     title: "The result is not known",

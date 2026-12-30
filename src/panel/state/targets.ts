@@ -1,4 +1,15 @@
-import type { RemoteBranch, RepoState, SwitchTarget, Tag, UpdateInput, Upstream, Worktree } from "../../protocol";
+import type {
+  Commit,
+  HistoryAction,
+  RemoteBranch,
+  RepoState,
+  StashEntry,
+  SwitchTarget,
+  Tag,
+  UpdateInput,
+  Upstream,
+  Worktree,
+} from "../../protocol";
 import { defaultRemote, remoteOfBranch, type Label } from "./labels";
 
 /** The branch or tag of a label, as it was when its menu was opened. */
@@ -22,7 +33,13 @@ export type Action =
   | { kind: "switch"; target: SwitchTarget }
   | { kind: "update"; target: UpdateTarget }
   | { kind: "openWorktree"; path: string }
-  | { kind: "delete"; target: RefTarget };
+  | { kind: "delete"; target: RefTarget }
+  /** `ref` is the full name of the target when the user picked it by that. */
+  | { kind: "history"; action: HistoryAction; commit: string; name: string; ref?: string }
+  | { kind: "stashSave" }
+  | { kind: "stashApply"; entry: StashEntry; drop: boolean }
+  | { kind: "stashDrop"; entry: StashEntry }
+  | { kind: "stashBranch"; entry: StashEntry };
 
 /** null for the label of a detached HEAD, which stands for no ref. */
 export function targetOf(label: Label, commit: string, state: RepoState): RefTarget | null {
@@ -49,6 +66,38 @@ export function targetOf(label: Label, commit: string, state: RepoState): RefTar
       return _exhaustive;
     }
   }
+}
+
+/**
+ * Whether HEAD has the target already, as far as the graph is read, and whether a rebase onto it would still take merge
+ * commits out. An action that finds nothing to do says so itself, so a commit that is not read yet does no harm.
+ */
+export function containedIn(commits: Commit[], head: string, target: string): { has: boolean; hasMerges: boolean } {
+  const byHash = new Map(commits.map((commit) => [commit.hash, commit]));
+  const ancestorsOf = (start: string) => {
+    const found = new Set<string>();
+    const open = [start];
+    for (let hash = open.pop(); hash !== undefined; hash = open.pop()) {
+      if (found.has(hash)) continue;
+      found.add(hash);
+      open.push(...(byHash.get(hash)?.parents ?? []));
+    }
+    return found;
+  };
+  const own = ancestorsOf(head);
+  if (!own.has(target)) return { has: false, hasMerges: false };
+  const theirs = ancestorsOf(target);
+  return {
+    has: true,
+    hasMerges: [...own].some((hash) => !theirs.has(hash) && (byHash.get(hash)?.parents.length ?? 0) > 1),
+  };
+}
+
+/** The message of a stash without what Git puts in front: the branch, and for one without a message the hash of HEAD. */
+export function titleOfStash({ message }: StashEntry): string {
+  const [, isWip, text] = /^(?:(WIP) on|On) (?:\(no branch\)|[^:]+): (.*)$/s.exec(message) ?? [];
+  if (text === undefined) return message;
+  return isWip ? `WIP: ${text.replace(/^[0-9a-f]+ /, "")}` : text;
 }
 
 /** Only what a request takes: the branches of the state know more. */
@@ -110,8 +159,11 @@ export function pushRemoteOf(target: PushTarget, state: RepoState): string | nul
   return target.kind === "branch" ? remoteOfBranch(state, target.name) : defaultRemote(state);
 }
 
-/** Whether the remote is known to lack something of what the label stands for. The menus offer a push in any case. */
-export function isUnpushed({ kind, name, status }: Label, state: RepoState): boolean {
+/**
+ * Whether the remote is known to lack something of what the label stands for. This goes by the remote branch as it was
+ * last fetched, so it knows nothing of a `pushurl` that names another repository.
+ */
+export function isUnpushed({ kind, name, status }: Pick<Label, "kind" | "name" | "status">, state: RepoState): boolean {
   if (kind === "tag") return status === "local";
   if (kind === "remote" || kind === "missingWorktree" || state.remotes.length === 0) return false;
   const branch = state.branches.find((each) => each.name === name);
@@ -121,6 +173,17 @@ export function isUnpushed({ kind, name, status }: Label, state: RepoState): boo
   if (there?.commit === branch.commit) return false;
   const { upstream } = branch;
   return !upstream || upstream.gone || upstream.branch !== name || upstream.ahead > 0;
+}
+
+/**
+ * Why a push of a branch to the only remote would do nothing, as far as `isUnpushed` can tell. With several remotes,
+ * another one may not have the branch.
+ */
+export function noPushReason(name: string, state: RepoState): string | null {
+  const branch = state.branches.find((each) => each.name === name);
+  if (state.remotes.length !== 1 || !branch || isUnpushed({ kind: "branch", name }, state)) return null;
+  const isSame = state.remoteBranches.some((each) => each.branch === name && each.commit === branch.commit);
+  return isSame || !branch.upstream?.behind ? "Up to date" : "Nothing to push";
 }
 
 /** The same branch or tag as it is in `state`; null when that has none. */

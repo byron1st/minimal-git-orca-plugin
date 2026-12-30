@@ -95,9 +95,14 @@ const GIT_FAILURES: { pattern: RegExp; code: ErrorCode; message: string }[] = [
     message: "The remote could not be reached.",
   },
   {
-    pattern: /unable to sign the tag|failed to sign/,
+    pattern: /unable to sign the tag/,
     code: "git_failed",
     message: "Git could not sign the tag, so there is no new tag.",
+  },
+  {
+    pattern: /failed to sign/,
+    code: "git_failed",
+    message: "Git could not sign the commit.",
   },
   {
     pattern: /Please tell me who you are|empty ident name|auto-detect email/,
@@ -106,12 +111,15 @@ const GIT_FAILURES: { pattern: RegExp; code: ErrorCode; message: string }[] = [
   },
 ];
 
+/** For a failure that none of the patterns knows. */
+export const UNKNOWN_FAILURE = "Git could not complete the request.";
+
 /** Turns what a failed Git command printed into an error for the panel. */
 export function classifyGitFailure(stderr: string): AppError {
   const known = GIT_FAILURES.find(({ pattern }) => pattern.test(stderr));
   return {
     code: known?.code ?? "git_failed",
-    message: known?.message ?? "Git could not complete the request.",
+    message: known?.message ?? UNKNOWN_FAILURE,
     detail: toGitDetail(stderr),
   };
 }

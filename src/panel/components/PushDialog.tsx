@@ -203,7 +203,11 @@ function PushToRemote(props: Props & { firstRemote: string }) {
               onClose();
               return onRefresh();
             case "open workspace":
-              // Only a switch or an update offers this.
+            case "stash":
+            case "merge":
+            case "rebase":
+            case "resolve":
+              // Only a switch or an update offers these.
               return;
             default: {
               const _exhaustive: never = next;

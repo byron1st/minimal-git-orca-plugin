@@ -1,7 +1,7 @@
 import { basename, dirname } from "node:path";
 import { join, normalize } from "node:path/posix";
 import type { OrcaWorkerApi } from "orca/worker";
-import type { OpenedConfig, OpenedWorktree, RepoInfo } from "../protocol";
+import type { OpenedConfig, OpenedConflict, OpenedWorktree, RepoInfo } from "../protocol";
 import { AppFailure, hostError, toDetail } from "./errors";
 import { localRunner } from "./exec/local";
 import type { Runner } from "./exec/runner";
@@ -26,6 +26,8 @@ export type Workspaces = {
   openWorktree(from: Workspace, path: string, signal?: AbortSignal): Promise<OpenedWorktree>;
   /** Opens the config file of the repository in Orca. `id` is that of the workspace `from`. */
   openConfig(from: Workspace, id: string, signal?: AbortSignal): Promise<OpenedConfig>;
+  /** Opens a conflicted file of this worktree in the editor of Orca. */
+  openConflict(from: Workspace, id: string, path: string, signal?: AbortSignal): Promise<OpenedConflict>;
   /** Looks everything up again the next time, because a request has failed. */
   forget(id: string): void;
 };
@@ -132,6 +134,24 @@ export function createWorkspaces(orca: OrcaWorkerApi): Workspaces {
     return { kind: "opened" };
   }
 
+  async function openConflict(
+    from: Workspace,
+    id: string,
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<OpenedConflict> {
+    try {
+      await orca.host.call("editor.open", { workspaceId: id, path });
+    } catch (cause) {
+      if (signal?.aborted) throw cause;
+      orca.log(`conflict.open: ${reasonOf(cause)}`);
+      remembered.delete(id);
+      const { message, detail } = cause instanceof AppFailure ? cause.error : { detail: reasonOf(cause) };
+      return { kind: "refused", path: join(from.repo.cwd, path), detail: [message, detail].filter(Boolean).join("\n") };
+    }
+    return { kind: "opened" };
+  }
+
   /**
    * The id of the workspace in a folder of a machine, or null. If there are several, `preferred` comes first.
    * `truncated`: Orca did not list all of its workspaces.
@@ -162,6 +182,7 @@ export function createWorkspaces(orca: OrcaWorkerApi): Workspaces {
   return {
     openWorktree,
     openConfig,
+    openConflict,
     open: (id, signal) => load(id, true, signal),
     find: async (id, signal) => remembered.get(id) ?? load(id, false, signal),
     forget: (id) => void remembered.delete(id),

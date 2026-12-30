@@ -1,6 +1,6 @@
 import { capitalize } from "../text";
 
-const VIEWS = ["graph", "branches", "tags"] as const;
+const VIEWS = ["graph", "branches", "tags", "stashes"] as const;
 export type ViewName = (typeof VIEWS)[number];
 
 export default function ViewTabs({ current, onSelect }: { current: ViewName; onSelect(view: ViewName): void }) {

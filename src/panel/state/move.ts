@@ -2,6 +2,7 @@ import type { AppError, RepoState, SwitchTarget } from "../../protocol";
 import type { PanelHost } from "../host/types";
 import { capitalize } from "../text";
 import { describeFailure, type DialogWork, type Problem } from "./dialogWork";
+import { busyProblem } from "./operation";
 import { sourceOf, type UpdateTarget } from "./targets";
 
 export type MoveContext = {
@@ -11,6 +12,8 @@ export type MoveContext = {
   state: RepoState;
   work: DialogWork;
   onClose(): void;
+  /** Stash, merge, rebase or resolve, offered after a switch or an update that could not go on. */
+  onOffer?(next: "stash" | "merge" | "rebase" | "resolve"): void;
 };
 
 /**
@@ -18,7 +21,7 @@ export type MoveContext = {
  * takes those about the name of a new branch.
  */
 export async function switchTo(
-  { host, workspaceId, work }: MoveContext,
+  { host, workspaceId, state, work }: MoveContext,
   target: SwitchTarget,
   refuse?: (error: AppError) => boolean,
 ): Promise<Problem | null> {
@@ -28,13 +31,20 @@ export async function switchTo(
     if (error.code === "dirty_conflict") {
       return target.kind === "newBranch"
         ? inTheWay(nameOfTarget(target), `The branch was not created and no file was changed.`, "try", error)
-        : inTheWay(nameOfTarget(target), "No file was changed.", "switch", error);
+        : inTheWay(
+            nameOfTarget(target),
+            `You are still on ${placeOf(state)} and no file was changed.`,
+            "switch",
+            error,
+          );
     }
     if (refuse?.(error)) return null;
     const [action, done] = wordsFor(target);
     return describeFailure(error, { action, done });
   }
   switch (switched.value.kind) {
+    case "busy":
+      return busyProblem(state);
     case "switched": {
       const { differs, warning } = switched.value;
       const [, done] = wordsFor(target);
@@ -55,7 +65,7 @@ export async function switchTo(
 
 /** Updates a branch, and ends the dialog when that worked. Returns the problem otherwise. */
 export async function updateBranch(
-  { host, workspaceId, work }: MoveContext,
+  { host, workspaceId, state, work }: MoveContext,
   { name, objectId, upstream }: UpdateTarget,
 ): Promise<Problem | null> {
   const source = sourceOf(upstream);
@@ -69,6 +79,8 @@ export async function updateBranch(
   }
   const { value } = updated;
   switch (value.kind) {
+    case "busy":
+      return busyProblem(state);
     case "updated":
       work.finish(`Updated ${name} from ${source}`, value.warning);
       return null;
@@ -77,12 +89,15 @@ export async function updateBranch(
       return null;
     case "diverged": {
       const { ahead, behind, detail } = value;
-      const theirs = behind === 1 ? "a new commit" : `${behind.toLocaleString("en-US")} new commits`;
-      const ours = ahead === 1 ? "your local commit is" : `your ${ahead.toLocaleString("en-US")} local commits are`;
+      const theirs = behind === 1 ? "1 new commit" : `${behind.toLocaleString("en-US")} new commits`;
+      const ours = ahead === 1 ? "1 of yours is" : `${ahead.toLocaleString("en-US")} of yours are`;
+      // Merge and rebase only change the current branch.
+      const isCurrent = state.head.kind === "branch" && state.head.name === name;
       return {
         title: `${name} has its own commits`,
-        text: `${source} has ${theirs}, and ${ours} not part of ${behind === 1 ? "it" : "them"}. Nothing was changed. Merge or rebase in a terminal.`,
+        text: `${source} has ${theirs}, and ${ours} not on ${source}. Nothing was changed.${isCurrent ? " Merge or rebase to combine them." : ""}`,
         detail,
+        ...(isCurrent ? { next: "merge" as const, also: "rebase" as const } : {}),
       };
     }
     case "moved":
@@ -173,6 +188,9 @@ function wordsFor(target: SwitchTarget): [action: string, done: string] {
   return [`check out ${nameOfTarget(target)}`, `checked out ${nameOfTarget(target)}`];
 }
 
+/** The current branch, or the commit of a detached HEAD. */
+const placeOf = ({ head }: RepoState) => (head.kind === "detached" ? head.commit.slice(0, 7) : head.name);
+
 /** `unchanged` says what is as it was, and `again` what to do once the files are out of the way. */
 function inTheWay(
   name: string,
@@ -184,8 +202,8 @@ function inTheWay(
     const text = `${unchanged} Git would delete these submodule folders with all that is in them. Move them somewhere else, then ${again} again.`;
     return { title: `Submodules are in the way of ${name}`, text, files, filesTruncated };
   }
-  const text = `${unchanged} Commit or discard these files, then ${again} again.`;
-  return { title: `Your changes conflict with ${name}`, text, files, filesTruncated };
+  const text = `${unchanged} Stash these files, or commit or discard them, then ${again} again.`;
+  return { title: `Your changes conflict with ${name}`, text, files, filesTruncated, next: "stash" };
 }
 
 const hasMoved = (name: string): Problem => ({

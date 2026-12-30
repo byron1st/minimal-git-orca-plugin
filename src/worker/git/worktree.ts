@@ -50,7 +50,7 @@ export async function listCheckouts(repo: Repo, signal?: AbortSignal): Promise<{
       { ...repo, cwd: repo.commonDir },
       [
         ...["grep", "--no-index", "--no-color", "--no-line-number", "--no-column"],
-        ...["-a", "-H", "-z", "-e", "", "--", ...files],
+        ...["-a", "-H", "-z", "-G", "-e", "^", "--", ...files],
       ],
       { signal },
       // 1 means that there are none.

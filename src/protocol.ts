@@ -99,6 +99,24 @@ export type Worktree = {
   prunable: boolean;
 };
 
+/** What porcelain v2 says of an unmerged path. */
+export type ConflictKind =
+  "bothModified" | "bothAdded" | "deletedByUs" | "deletedByThem" | "addedByUs" | "addedByThem" | "bothDeleted";
+
+/**
+ * The in-progress operation of this worktree, or unresolved conflicts with none. Enough for the strip, the menus and
+ * the fingerprint; files and names come from `operation.read`.
+ */
+export type OperationSummary =
+  | { kind: "merge"; target: string; conflicts: number }
+  /** `branch` is the one that moves, null for a detached HEAD. */
+  | { kind: "rebase"; onto: string; branch: string | null; step: number; total: number; conflicts: number }
+  | { kind: "cherryPick"; commit: string; conflicts: number }
+  | { kind: "revert"; commit: string; conflicts: number }
+  | { kind: "conflicts"; conflicts: number }
+  | { kind: "am" }
+  | { kind: "bisect" };
+
 export type RepoState = {
   head: Head;
   /** The three ref lists are newest first. A `…Truncated` flag says that older ones did not fit in the response. */
@@ -112,6 +130,11 @@ export type RepoState = {
   remotes: string[];
   /** Entries of `git status`. */
   changedFiles: number;
+  /** Those of them that Git does not track. A new folder counts as one. */
+  untrackedFiles: number;
+  /** The operation of this worktree, or null when none is in progress and no conflict is unresolved. */
+  operation: OperationSummary | null;
+  stashCount: number;
   /** Pass it to `repo.check`. */
   fingerprint: string;
   /** Changes when the graph has to be read again. Equal to the `tips` of a `graph.page` of the same graph. */
@@ -288,7 +311,10 @@ export type NotNow =
 
 export type Switched =
   /** `differs`: the local branch was there before, and is not at the commit of the remote branch. */
-  ({ kind: "switched"; differs?: true } & Done) | NotNow;
+  | ({ kind: "switched"; differs?: true } & Done)
+  | NotNow
+  /** An operation or unresolved conflicts are in this worktree. Nothing was changed. */
+  | { kind: "busy" };
 
 /** Takes the branch to where its upstream is, if that loses nothing. */
 export type UpdateInput = WorkspaceInput & RefAt & { upstream: Pick<Upstream, "remote" | "branch"> };
@@ -298,7 +324,9 @@ export type Updated =
   | { kind: "upToDate" }
   /** Both have commits of their own. Nothing here was changed but the record of the remote branch. */
   | { kind: "diverged"; ahead: number; behind: number; detail?: string }
-  | NotNow;
+  | NotNow
+  /** An operation or unresolved conflicts are in this worktree. Nothing was changed. */
+  | { kind: "busy" };
 
 export type OpenedWorktree =
   | { kind: "opened" }
@@ -407,6 +435,157 @@ export type OpenedConfig =
 /** What came of the second half of `remote.fetch`, when the fetch itself has worked. */
 export type FetchedRemote = { remoteTags: Result<RemoteTags> };
 
+export type HistoryAction = "merge" | "rebase" | "pick" | "revert";
+
+/** What the user confirmed: the current branch, the target, and the options of the action. */
+export type HistoryInput = WorkspaceInput & {
+  action: HistoryAction;
+  commit: string;
+  /** The full name of the ref that the user picked, such as `refs/heads/topic`. Missing when they picked a commit. */
+  ref?: string;
+  /** The commit of HEAD as the user saw it. */
+  head: string;
+  /** The current branch as the user saw it, null when HEAD is detached. */
+  branch: string | null;
+  /** Merge only. Fast-forward when it can, unless this is true. */
+  noFf?: boolean;
+  /** Cherry-pick or revert of a merge commit: 1 is the first parent, 2 the second. */
+  mainline?: 1 | 2;
+};
+
+export type HistoryCommit = Pick<Commit, "hash" | "subject" | "author">;
+
+/** `name` is a local branch at the commit. */
+export type HistoryParent = { hash: string; subject: string; name: string | null };
+
+/** Why a history action did not start. Nothing was changed. */
+export type HistoryRefusal =
+  | { kind: "nothing" }
+  /** Tracked files with changes that are not committed. */
+  | { kind: "dirty"; files: string[]; filesTruncated?: true }
+  /** Ignored files that Git would overwrite without a word. */
+  | { kind: "ignored"; files: string[]; filesTruncated?: true }
+  | { kind: "busy" }
+  /** HEAD, the current branch or the target is no longer where the user saw it. */
+  | { kind: "moved" }
+  | { kind: "noIdentity" }
+  | { kind: "detachedRebase" }
+  /**
+   * `target` is a merge commit, and the user has to choose a `mainline`: the index of the parent plus 1. Only the first
+   * two can be chosen. `more` is how many others there are, whose changes come with either choice.
+   */
+  | { kind: "needsParent"; target: HistoryCommit; parents: [HistoryParent, HistoryParent]; more?: number };
+
+/** Why a history action cannot start, or what the confirmation shows. */
+export type HistoryReview =
+  | {
+      kind: "ready";
+      target: HistoryCommit;
+      /** The newest three of the commits that arrive or move. */
+      commits: (HistoryCommit & { onRemote?: true })[];
+      /** Of all, not only those in `commits`. */
+      commitCount: number;
+      fastForward?: true;
+      /** Rebase only: how many of the commits are already on the upstream of the current branch, and its name. */
+      onRemote?: { name: string; count: number };
+      /** Rebase only: how many merge commits go away. */
+      flattensMerges?: number;
+      detached?: true;
+    }
+  /** Merge only. `detail` is what Git says. */
+  | { kind: "unrelated"; detail: string }
+  | HistoryRefusal;
+
+/**
+ * An operation is still in progress. Without an `error`, conflicts or an empty commit have stopped it, as they should.
+ * With one, something went wrong, such as a hook or the signature. A `warning` is about a commit that it has made.
+ */
+export type Stopped = { kind: "stopped"; error?: AppError } & Done;
+
+export type HistoryResult = ({ kind: "done"; commit: string } & Done) | Stopped | HistoryRefusal;
+
+/** `binary`: both sides have the file, and it is no text. */
+export type ConflictFile = { path: string; kind: ConflictKind; binary?: true };
+
+/**
+ * `keep` and `delete` are for a file that one side does not have. `ours` and `theirs` are those of Git, which can be the
+ * wrong way round for the user.
+ */
+export type ConflictSide = "ours" | "theirs" | "keep" | "delete";
+
+export type SideName = { name: string; hash: string | null; subject: string | null };
+
+export type OperationRead = {
+  /** Stands for the operation and the commit it stopped at. Pass it to the requests that change the operation. */
+  token: string;
+  summary: OperationSummary | null;
+  files: ConflictFile[];
+  filesTruncated?: true;
+  /** The files whose conflicts were resolved since Git stopped, here or elsewhere. */
+  resolved: string[];
+  ours: SideName;
+  /** For a revert this is the state before the commit, and has no hash. */
+  theirs: SideName;
+  /**
+   * The commit that is not applied yet, and that a skip leaves out. Missing for a merge, and when the operation stopped
+   * between two commits: then there is nothing to skip.
+   */
+  current?: HistoryCommit;
+  /**
+   * There is nothing to commit, so an operation can only be skipped or aborted: `already` when the changes of the
+   * cherry-pick are on the branch, `resolved` when the user resolved the conflicts to what the branch has.
+   */
+  empty?: "already" | "resolved";
+};
+
+export type OperationStep =
+  | ({ kind: "done" } & Done)
+  | Stopped
+  | { kind: "nothing" }
+  /** The operation is no longer the one with this `token`. Nothing was changed. */
+  | { kind: "moved" }
+  /** Files with changes in them that were made after they were marked resolved, and that Git would leave out. */
+  | { kind: "unstaged"; files: string[]; filesTruncated?: true }
+  | { kind: "markers"; files: string[]; filesTruncated?: true }
+  | { kind: "unresolved" };
+
+export type OpenedConflict = { kind: "opened" } | { kind: "refused"; path: string; detail: string };
+
+export type StashEntry = {
+  index: number;
+  hash: string;
+  message: string;
+  branch: string | null;
+  /** The commit that it was made at. */
+  base: Pick<Commit, "hash" | "subject">;
+  at: number;
+  files: string[];
+  fileCount: number;
+  filesTruncated?: true;
+};
+
+export type StashList = {
+  entries: StashEntry[];
+  /** The last ones did not fit in the response. */
+  truncated?: true;
+};
+
+export type StashSeen = { index: number; hash: string };
+
+/** Where the user saw that a stash would go: the commit of HEAD, and the current branch, null when it is detached. */
+export type StashPlace = { head: string; branch: string | null };
+
+export type StashResult =
+  | ({ kind: "done" } & Done)
+  | { kind: "nothing" }
+  | { kind: "busy" }
+  /** `head`: the list is as it was, but HEAD or the current branch is not. */
+  | { kind: "moved"; head?: true }
+  /** Conflicts are left to resolve. `kept`: the stash is still in the list. */
+  | { kind: "stopped"; kept?: true }
+  /** These files are in the way. Nothing was changed. */
+  | { kind: "overlap"; files: string[]; filesTruncated?: true };
+
 declare module "orca" {
   interface PluginRequests {
     /**
@@ -416,7 +595,7 @@ declare module "orca" {
     "workspace.focused": { input: undefined; output: Result<{ id: string; name: string }> };
     "repo.open": { input: WorkspaceInput; output: Result<RepoInfo> };
     "repo.state": { input: WorkspaceInput; output: Result<RepoState> };
-    /** Whether HEAD, a ref, an upstream, a worktree, a remote or the number of changed files differs from `fingerprint`. */
+    /** Whether HEAD, a ref, an upstream, a worktree, a remote, changed files, the operation or stashes differ from `fingerprint`. */
     "repo.check": { input: WorkspaceInput & { fingerprint: string }; output: Result<{ changed: boolean }> };
     "graph.page": { input: WorkspaceInput & { skip: number; limit: number }; output: Result<GraphPage> };
     "graph.search": { input: SearchInput; output: Result<SearchPart> };
@@ -470,5 +649,32 @@ declare module "orca" {
     };
     /** Opens the config file of the repository in the editor of Orca. */
     "config.open": { input: WorkspaceInput; output: Result<OpenedConfig> };
+    "history.review": { input: HistoryInput; output: Result<HistoryReview> };
+    "history.merge": { input: HistoryInput; output: Result<HistoryResult> };
+    "history.rebase": { input: HistoryInput; output: Result<HistoryResult> };
+    "history.pick": { input: HistoryInput; output: Result<HistoryResult> };
+    "history.revert": { input: HistoryInput; output: Result<HistoryResult> };
+    "operation.read": { input: WorkspaceInput; output: Result<OperationRead> };
+    "operation.continue": {
+      /** `restage` marks the files of `unstaged` resolved again as they are now. */
+      input: WorkspaceInput & { token: string; restage?: true; confirmMarkers?: true };
+      output: Result<OperationStep>;
+    };
+    "operation.skip": { input: WorkspaceInput & { token: string }; output: Result<OperationStep> };
+    "operation.abort": { input: WorkspaceInput & { token: string }; output: Result<OperationStep> };
+    /** Without a `side` the file is resolved as it is on disk, also when it is not there anymore. */
+    "conflict.resolve": {
+      input: WorkspaceInput & { token: string; path: string; side?: ConflictSide };
+      output: Result<OperationStep>;
+    };
+    "conflict.open": { input: WorkspaceInput & { path: string }; output: Result<OpenedConflict> };
+    "stash.list": { input: WorkspaceInput; output: Result<StashList> };
+    "stash.save": {
+      input: WorkspaceInput & { message: string; includeUntracked: boolean };
+      output: Result<StashResult>;
+    };
+    "stash.apply": { input: WorkspaceInput & StashSeen & StashPlace & { drop: boolean }; output: Result<StashResult> };
+    "stash.drop": { input: WorkspaceInput & StashSeen; output: Result<StashResult> };
+    "stash.branch": { input: WorkspaceInput & StashSeen & StashPlace & { name: string }; output: Result<StashResult> };
   }
 }

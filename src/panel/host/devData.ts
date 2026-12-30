@@ -105,6 +105,9 @@ export function ordersApi(): DevRepository {
       ],
       remotes: ["origin"],
       changedFiles: 3,
+      untrackedFiles: 1,
+      operation: null,
+      stashCount: 0,
     },
   };
 }
@@ -114,7 +117,10 @@ export function detachedOrdersApi(): DevRepository {
   const orders = ordersApi();
   const commit = hash("2e91c05");
   const worktrees = orders.state.worktrees.map((each) => (each.current ? { ...each, branch: null, commit } : each));
-  return { ...orders, state: { ...orders.state, head: { kind: "detached", commit }, worktrees, changedFiles: 0 } };
+  return {
+    ...orders,
+    state: { ...orders.state, head: { kind: "detached", commit }, worktrees, changedFiles: 0, untrackedFiles: 0 },
+  };
 }
 
 /** `ordersApi` whose `develop` has not got the last commits of `origin/develop`. */
@@ -185,6 +191,9 @@ export function emptyOrdersApi(): DevRepository {
       tags: [],
       worktrees: [],
       changedFiles: 0,
+      untrackedFiles: 0,
+      operation: null,
+      stashCount: 0,
     },
   };
 }
@@ -453,6 +462,7 @@ export function refAnswers(repository: ServedRepository, remoteTags = originTags
         head: branch === null ? { kind: "detached", commit } : { kind: "branch", name: branch, commit },
         worktrees: worktrees.map((each) => ({ ...each, current: each === next })),
         changedFiles: 0,
+        untrackedFiles: 0,
       });
       return ok({ kind: "opened" });
     },

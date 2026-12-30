@@ -107,8 +107,13 @@ button {
 
 .button-outline {
   border-color: var(--orca-border);
+  color: var(--orca-foreground);
   font-weight: 500;
   background: var(--orca-background);
+}
+
+.button-outline:not(:focus-visible) {
+  box-shadow: var(--mg-shadow-low);
 }
 
 .icon-button {
@@ -229,6 +234,11 @@ button {
     border: 0;
     color: var(--orca-muted-foreground);
     background: transparent;
+  }
+
+  .branch-bar .button:not(:focus-visible),
+  .ref .button:not(:focus-visible) {
+    box-shadow: none;
   }
 
   .branch-bar .button:not([aria-disabled="true"]):hover,
@@ -403,8 +413,7 @@ mark {
 .menu {
   position: fixed;
   z-index: 1;
-  min-width: 220px;
-  max-width: min(268px, calc(100vw - 16px));
+  width: min(268px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
   padding: 4px;
   overflow-y: auto;
@@ -413,6 +422,18 @@ mark {
   box-shadow:
     0 0 0 1px var(--orca-border),
     var(--mg-shadow);
+}
+
+.menu-wide {
+  width: min(296px, calc(100vw - 16px));
+}
+
+.menu-notice {
+  padding: 8px 10px 6px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--mg-warning-ink);
+  text-wrap: pretty;
 }
 
 .menu-item {
@@ -537,6 +558,11 @@ mark {
   text-wrap: balance;
 }
 
+.whole {
+  display: inline-block;
+  max-width: 100%;
+}
+
 .dialog p {
   margin: 0;
   font-size: 14px;
@@ -555,6 +581,20 @@ mark {
   font-size: 12px;
   line-height: 16px;
   color: var(--orca-muted-foreground);
+}
+
+.dialog-caution {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--mg-warning-ink);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.dialog-caution .icon {
+  margin-top: 1px;
 }
 
 .dialog .dialog-warning {
@@ -1136,7 +1176,11 @@ button.row-content:hover {
 }
 
 .row-uncommitted {
-  line-height: 44px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-right: 8px;
   color: var(--orca-muted-foreground);
 }
 
@@ -1578,6 +1622,361 @@ button.row-content:hover {
   opacity: 0.5;
 }
 
+.option-alone {
+  margin: 0 -8px;
+}
+
+.operation-strip {
+  gap: 10px;
+  padding: 6px 12px;
+  background: color-mix(in srgb, var(--mg-warning) 10%, var(--orca-background));
+}
+
+.operation-strip .stale-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.operation-strip strong {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.conflicts h2 {
+  margin: 14px 12px 6px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.conflicts h2 .muted {
+  margin-left: 4px;
+  font-weight: 400;
+}
+
+.conflict-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 12px;
+  border-bottom: 1px solid var(--orca-border);
+}
+
+.conflicts .conflict-head h2 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.settings-body:has(> .notice) {
+  display: flex;
+  flex-direction: column;
+}
+
+.conflicts .notice h2 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 24px;
+}
+
+.conflict-ways {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.conflict-ways .button-outline {
+  height: 32px;
+  padding: 0 14px;
+}
+
+.conflict-head p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.conflict-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.steps {
+  display: flex;
+  flex: 1;
+  gap: 3px;
+  min-width: 0;
+}
+
+.steps > span {
+  flex: 1 1 0;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--orca-border);
+}
+
+.steps > .steps-done {
+  background: var(--orca-foreground);
+}
+
+.steps > .steps-current {
+  background: var(--orca-ring);
+}
+
+.conflict-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.conflict-list li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 0 8px 0 12px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.row-marked {
+  background: var(--orca-accent);
+}
+
+.conflict-list li > .icon {
+  flex: none;
+  margin-right: 4px;
+  color: var(--orca-muted-foreground);
+}
+
+.conflict-list li:has(.conflict-file) {
+  min-height: 48px;
+}
+
+.conflict-list li:has(.conflict-file) > .icon {
+  color: var(--mg-warning-ink);
+}
+
+.conflict-file {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.conflict-file .file-path {
+  flex: none;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.conflict-file .muted {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.mark-resolved .icon {
+  display: none;
+}
+
+.conflict-note {
+  margin: 8px 12px;
+}
+
+.conflict-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  padding: 12px;
+  border-top: 1px solid var(--orca-border);
+}
+
+.conflict-actions .button {
+  height: 32px;
+  padding: 0 14px;
+}
+
+.conflict-continue {
+  margin-left: auto;
+}
+
+.conflict-actions .button[aria-disabled="true"],
+.conflicts .button[aria-disabled="true"],
+.stashes .button[aria-disabled="true"],
+.detail-actions .button[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.stashes {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+}
+
+.stashes > p {
+  margin: 0;
+  padding: 12px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.stashes-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--orca-border);
+}
+
+.stashes-bar > span {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.stashes-bar .muted {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+}
+
+.stashes-bar .button,
+.stash-detail .button,
+.stashes-error .button {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+}
+
+.stashes-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+
+.stashes-error p {
+  margin: 0;
+}
+
+.stashes-error .git-output {
+  align-self: stretch;
+}
+
+.stash-list {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stash-list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  padding: 0 8px 0 12px;
+}
+
+.stash-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-content: center;
+  height: 44px;
+  column-gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.stash-row .icon {
+  grid-row: 1 / 3;
+  align-self: center;
+  color: var(--orca-muted-foreground);
+}
+
+.stash-row .muted {
+  grid-column: 2;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.stash-detail {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 0 12px 22px;
+}
+
+.stash-detail ul {
+  flex: 1 0 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  font-size: 12px;
+  line-height: 16px;
+  list-style: none;
+}
+
+.stash-detail li {
+  display: flex;
+  align-items: center;
+  height: 26px;
+}
+
+@media (max-width: 360px) {
+  .mark-resolved {
+    width: 28px;
+    padding: 0;
+    border: 0;
+    color: var(--orca-muted-foreground);
+    background: transparent;
+  }
+
+  .mark-resolved:not(:focus-visible) {
+    box-shadow: none;
+  }
+
+  .mark-resolved .icon {
+    display: inline;
+  }
+
+  .mark-resolved span,
+  .continue-what,
+  .wide-only {
+    display: none;
+  }
+
+  .tabs button {
+    flex: 1 1 auto;
+    padding: 0 2px;
+  }
+}
+
 .remotes,
 .upstreams {
   margin: 0;
@@ -1662,6 +2061,12 @@ button.row-content:hover {
   overflow-y: auto;
 }
 
+/* The height of the buttons of the conflict screen. */
+.toasts-raised {
+  bottom: 57px;
+  max-height: calc(100% - 57px);
+}
+
 .toast {
   display: flex;
   flex: none;
@@ -1679,7 +2084,8 @@ button.row-content:hover {
   margin-top: 2px;
 }
 
-.toast-done {
+.toast-done,
+.toast-note {
   color: var(--orca-primary-foreground);
   background: var(--orca-foreground);
 }
@@ -1699,6 +2105,7 @@ button.row-content:hover {
   color: var(--mg-warning);
 }
 
+.toast-note .toast-title,
 .toast-warning .toast-title,
 .toast-failed .toast-title {
   font-weight: 600;

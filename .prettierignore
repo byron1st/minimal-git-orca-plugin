@@ -7,3 +7,6 @@ THIRD_PARTY_NOTICES.md
 
 # Owner-maintained document
 docs/SPEC.md
+
+# Design input, not source
+docs/minimalgit-git-operations-handoff/

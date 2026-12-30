@@ -104,6 +104,7 @@ const update = (
 
 const switched = { ok: true, value: { kind: "switched" } };
 const updated = { ok: true, value: { kind: "updated" } };
+const busy = { ok: true, value: { kind: "busy" } };
 const upToDate = { ok: true, value: { kind: "upToDate" } };
 const moved = { ok: true, value: { kind: "moved" } };
 const failure = (code: string, message = "") => ({
@@ -346,7 +347,7 @@ test("a branch of another worktree is not switched to or updated, also during a 
   expect(theirs).not.toBe(topic);
 });
 
-test("a merge or a rebase that is not finished is named, and nothing changes", async () => {
+test("a merge or a rebase that is not finished blocks a switch and an update, and nothing changes", async () => {
   const { repo, topic, first } = workspace();
   repo.write("file", "ours\n");
   repo.git("commit", "--quiet", "-am", "ours");
@@ -355,12 +356,10 @@ test("a merge or a rebase that is not finished is named, and nothing changes", a
   for (const command of ["merge", "rebase"]) {
     expect(() => repo.git(command, "topic")).toThrow();
     const before = everythingOf(repo);
-    const result = await goTo(worker, { kind: "commit", commit: first });
-    expect(result).toMatchObject(failure("git_failed", "is not finished in this worktree"));
-    expect(result).toMatchObject({ error: { detail: expect.stringContaining("cannot switch branch while") } });
+    expect(await goTo(worker, { kind: "commit", commit: first })).toEqual(busy);
     expect(everythingOf(repo)).toEqual(before);
     if (command === "rebase") {
-      expect(await update(worker, "main", ours)).toMatchObject(failure("ref_checked_out", "is not finished"));
+      expect(await update(worker, "main", ours)).toEqual(busy);
     }
     repo.git(command, "--abort");
   }
@@ -898,14 +897,12 @@ test.each<[string, (repo: TestRepo) => void]>([
     { kind: "commit", commit: first },
     { kind: "newBranch", name: "new", commit: first },
   ] satisfies SwitchTarget[]) {
-    const result = await goTo(worker, target);
-    expect([target.kind, result]).toMatchObject([target.kind, { ok: false, error: { code: "git_failed" } }]);
-    expect(result).toMatchObject({ error: { detail: expect.stringMatching(/\S/) } });
+    expect([target.kind, await goTo(worker, target)]).toEqual([target.kind, busy]);
     expect([everythingOf(repo), notes()]).toEqual(before);
   }
 });
 
-test("a bisect goes on after a switch, as with Git itself, and its branch is not updated before that", async () => {
+test("a bisect blocks a switch and an update of its branch, and nothing changes", async () => {
   const { repo, first, topic } = workspace();
   for (const content of ["a\n", "b\n"]) {
     repo.write("file", content);
@@ -915,12 +912,10 @@ test("a bisect goes on after a switch, as with Git itself, and its branch is not
   repo.git("bisect", "start", "HEAD", first);
   const before = everythingOf(repo);
   const worker = await mount(repo);
-  expect(await update(worker, "main", ours)).toMatchObject(failure("ref_checked_out", "is not finished"));
+  expect(await update(worker, "main", ours)).toEqual(busy);
+  expect(await goTo(worker, { kind: "branch", name: "topic", objectId: topic })).toEqual(busy);
   expect(everythingOf(repo)).toEqual(before);
-  expect(await goTo(worker, { kind: "branch", name: "topic", objectId: topic })).toEqual(switched);
   expect(read(repo, ".git/BISECT_START").trim()).toBe("main");
-  expect(await goTo(worker, { kind: "branch", name: "main", objectId: ours })).toEqual(switched);
-  expect(headOf(repo)).toBe("ref: refs/heads/main");
 });
 
 test("an update of the current branch does not go into a merge that is not finished", async () => {
@@ -930,9 +925,7 @@ test("an update of the current branch does not go into a merge that is not finis
   const worker = await mount(repo);
   for (const note of ["MERGE_HEAD", "CHERRY_PICK_HEAD"]) {
     const before = everythingOf(repo);
-    const result = await update(worker, "main", first);
-    expect(result).toMatchObject(failure("git_failed", "is not finished in this worktree"));
-    expect(result).toMatchObject({ error: { detail: expect.stringContaining("not concluded") } });
+    expect(await update(worker, "main", first)).toEqual(busy);
     expect(everythingOf(repo)).toEqual(before);
     expect(read(repo, `.git/${note}`).trim()).toBe(theirs);
     // The same as a cherry-pick with its conflicts resolved.
@@ -950,7 +943,7 @@ test("another branch can be updated during a rebase, and the one of the rebase c
   const ours = repo.git("rev-parse", "main");
   const worker = await mount(repo);
   expect(await update(worker, "topic", topic)).toEqual(updated);
-  expect(await update(worker, "main", ours)).toMatchObject(failure("ref_checked_out"));
+  expect(await update(worker, "main", ours)).toEqual(busy);
   expect(everythingOf(repo)).toEqual({ ...others, refs: refs.replace(topic, next) });
 });
 

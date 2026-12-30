@@ -1,5 +1,6 @@
 import type { ReactNode, Ref } from "react";
 import type { RepoInfo, RepoState } from "../../protocol";
+import { busyNote } from "../state/operation";
 import { lacksUpstream, updateOf } from "../state/targets";
 import { capitalize } from "../text";
 import Icon from "./Icon";
@@ -44,7 +45,8 @@ type BranchBarProps = {
 /** Where HEAD is, and how that differs from the remote. */
 export function BranchBar({ state, onUpdate, onPush, onCreateBranch, onSetUpstream }: BranchBarProps) {
   const { title, summary } = describeHead(state);
-  const noUpdate = state.head.kind === "branch" ? updateOf(state, state.head.name).reason : undefined;
+  const blocked = busyNote(state);
+  const noUpdate = blocked ?? (state.head.kind === "branch" ? updateOf(state, state.head.name).reason : undefined);
   return (
     <div className="branch-bar">
       <div className="branch-text">

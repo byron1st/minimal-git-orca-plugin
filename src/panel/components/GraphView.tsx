@@ -10,6 +10,7 @@ import {
 } from "react";
 import { MAX_PAGE_COMMITS, type RepoState, type SearchPart } from "../../protocol";
 import type { Label } from "../state/labels";
+import { titleOfOperation } from "../state/operation";
 import type { Graph } from "../state/repository";
 import CommitRow from "./CommitRow";
 import { gutterWidth, ROW_HEIGHT } from "./geometry";
@@ -45,11 +46,32 @@ type Props = {
   /** Opens the menu of a commit, or of one of its labels. */
   onMenu(at: Point, hash: string, label: Label | null): void;
   onWorktree(at: Point, hash: string, label: Label): void;
+  /** For the button of the uncommitted changes. An operation in progress has none. */
+  onStash(): void;
 };
+
+/** What the row above the commits stands for: the files of the operation in progress, or any changes. */
+function Uncommitted({ state: { operation, changedFiles, untrackedFiles } }: { state: RepoState }) {
+  // `git am` and bisect are named, but their files are like any others.
+  if (!operation || operation.kind === "am" || operation.kind === "bisect") {
+    return (
+      <span className="ellipsis">
+        Uncommitted<span className="wide-only"> changes</span> ({changedFiles})
+      </span>
+    );
+  }
+  const files = changedFiles - untrackedFiles;
+  return (
+    <span className="ellipsis">
+      {titleOfOperation(operation)}
+      {files > 0 && ` (${files === 1 ? "1 file" : `${files} files`})`}
+    </span>
+  );
+}
 
 export default function GraphView(props: Props) {
   const { graph, state, labels, selected, marked, query, matches, target, targetHash, paused } = props;
-  const { scroller, onLoadMore, onSelect, onMenu, onWorktree } = props;
+  const { scroller, onLoadMore, onSelect, onMenu, onWorktree, onStash } = props;
   /** The last `target` that was scrolled to. */
   const reached = useRef<object>(null);
   const size = useSize(scroller);
@@ -144,9 +166,14 @@ export default function GraphView(props: Props) {
             />
           </button>
         ) : (
-          <span className="row-content row-uncommitted ellipsis" style={{ paddingLeft: gutter }}>
-            Uncommitted changes ({state.changedFiles})
-          </span>
+          <div className="row-content row-uncommitted" style={{ paddingLeft: gutter }}>
+            <Uncommitted state={state} />
+            {!state.operation && (
+              <button type="button" className="button button-outline" onClick={onStash}>
+                Stash…
+              </button>
+            )}
+          </div>
         )}
       </li>,
     );

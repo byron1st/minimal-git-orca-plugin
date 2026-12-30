@@ -3,6 +3,7 @@ import { AppFailure } from "../errors";
 import { both, changeFiles, writeGit, type Limits } from "./change";
 import { findRef, fullName, readObjectId, requireNewName, requireValidName } from "./refName";
 import type { Repo } from "./repo";
+import { isBusy, readOperation } from "./operation";
 import { readPlace, runOnFiles, type Place } from "./workingTree";
 import { findCheckout } from "./worktree";
 
@@ -16,6 +17,7 @@ type Goal = { kind: "branch" | "new" | "detached"; name: string; commit: string 
 export async function switchTo(repo: Repo, target: SwitchTarget, limits: Limits): Promise<Switched> {
   const { deadline, signal } = limits;
   return changeFiles(repo, limits, async (): Promise<Switched> => {
+    if (isBusy((await readOperation(repo, signal)).summary)) return { kind: "busy" };
     switch (target.kind) {
       case "branch": {
         await requireValidName(repo, "branch", target.name, signal);

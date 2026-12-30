@@ -24,6 +24,9 @@ export const BASE_ENV = {
   GCM_INTERACTIVE: "never",
 };
 
+/** For every command that gets a path of the repository. Git would take `*` and `[` in one for a pattern. */
+export const LITERAL_PATHS = { GIT_LITERAL_PATHSPECS: "1" };
+
 /** For every command that changes nothing. */
 export const READ_OPTIONS = {
   // GIT_NO_LAZY_FETCH: in a partial clone, reading a missing object fails instead of contacting the remote.
@@ -36,10 +39,11 @@ export const READ_OPTIONS = {
 export async function readGit(
   { runner, cwd }: Pick<Repo, "runner" | "cwd">,
   argv: string[],
-  options: { signal?: AbortSignal; stdin?: string } = {},
+  { env, ...options }: { signal?: AbortSignal; stdin?: string; env?: Record<string, string> } = {},
   isSuccess?: (result: RunResult) => boolean,
 ): Promise<string> {
-  return runGit(runner, argv, { ...READ_OPTIONS, ...options, cwd }, isSuccess);
+  const allEnv = { ...READ_OPTIONS.env, ...env };
+  return runGit(runner, argv, { ...READ_OPTIONS, ...options, env: allEnv, cwd }, isSuccess);
 }
 
 /** Runs a Git command that contacts a remote. `isSuccess` accepts results besides exit code 0. */
