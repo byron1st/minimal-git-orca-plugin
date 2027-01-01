@@ -37,6 +37,10 @@ export default function Dialog(props: Props) {
     if (!dialog?.querySelector("input")) closeButton.current?.focus();
     return () => dialog?.close();
   }, []);
+  // A button that is replaced takes the focus with it, and the next key press must not go to a new one.
+  useLayoutEffect(() => {
+    if (document.activeElement === document.body) closeButton.current?.focus();
+  });
 
   /** Stops a click that was not meant for the buttons as they are now. Forms need a text first, so they are safe. */
   function dropHastyClick(event: MouseEvent): void {

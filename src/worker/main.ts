@@ -7,6 +7,8 @@ import {
   SETTING_KEYS,
   textProblem,
   urlProblem,
+  type ChangePick,
+  type ChangeSection,
   type ConflictSide,
   type DeleteInput,
   type Link,
@@ -30,10 +32,13 @@ import { AppFailure, hostError, maskCredentials } from "./errors";
 import { field } from "./field";
 import { createBranch, readLostCommits, renameBranch } from "./git/branch";
 import { requestDeadline } from "./git/change";
+import { readChangeList, stageFiles, unstageFiles } from "./git/changes";
 import { readCommit } from "./git/commit";
+import { commitStaged } from "./git/commitStaged";
 import { resolveConflict } from "./git/conflicts";
 import { followBranch, isAllowed, readSettings, writeSetting } from "./git/config";
 import { deleteRef } from "./git/deleteRef";
+import { discardFiles, reviewDiscard } from "./git/discard";
 import { abortOperation, continueOperation, reviewHistory, runHistoryAction, skipOperation } from "./git/history";
 import { readOperationDetails } from "./git/operation";
 import { forcePush, pushRef, reviewForcePush } from "./git/push";
@@ -330,9 +335,53 @@ export default function activate(orca: OrcaWorkerApi): void {
     ),
   );
   orca.panels.handle(
-    "conflict.open",
-    answer("conflict.open", parseConflictPath, (workspace, { workspaceId, path }, signal) =>
-      workspaces.openConflict(workspace, workspaceId, path, signal),
+    "file.open",
+    answer("file.open", parseFile, (workspace, { workspaceId, path }, signal) =>
+      workspaces.openFile(workspace, workspaceId, path, signal),
+    ),
+  );
+  orca.panels.handle(
+    "changes.read",
+    answer("changes.read", parseWorkspace, ({ repo }, _input, signal) => readChangeList(repo, signal)),
+  );
+  for (const [action, run, sections] of [
+    ["stage", stageFiles, ["unstaged", "untracked"]],
+    ["unstage", unstageFiles, ["staged"]],
+  ] as const) {
+    const name = `changes.${action}` as const;
+    const parse = (input: unknown) => ({ ...parseTimed(input), pick: parsePick(input, sections) });
+    orca.panels.handle(
+      name,
+      answer(name, parse, ({ repo }, { deadline, pick }, signal) =>
+        run(repo, pick, { deadline, signal, onLate: (change) => void logLate(name, signal, change) }),
+      ),
+    );
+  }
+  orca.panels.handle(
+    "changes.review",
+    answer("changes.review", parseDiscard, ({ repo }, { pick }, signal) => reviewDiscard(repo, pick, signal)),
+  );
+  orca.panels.handle(
+    "changes.discard",
+    answer(
+      "changes.discard",
+      (input) => ({ ...parseDiscard(input), ...parseToken(input) }),
+      ({ repo }, { deadline, pick, token }, signal) =>
+        discardFiles(repo, pick, token, {
+          deadline,
+          signal,
+          onLate: (change) => void logLate("changes.discard", signal, change),
+        }),
+    ),
+  );
+  orca.panels.handle(
+    "changes.commit",
+    answer("changes.commit", parseMessage, ({ repo }, { deadline, token, branch, message }, signal) =>
+      commitStaged(
+        repo,
+        { token, branch, message },
+        { deadline, signal, onLate: (change) => void logLate("changes.commit", signal, change) },
+      ),
     ),
   );
   orca.panels.handle(
@@ -623,7 +672,7 @@ function parseContinue(input: unknown): Timed & { token: string; restage?: true;
   return { ...parseToken(input), ...(restage && { restage }), ...(confirmMarkers && { confirmMarkers }) };
 }
 
-function parseConflictPath(input: unknown): WorkspaceInput & { path: string } {
+function parseFile(input: unknown): WorkspaceInput & { path: string } {
   return { ...parseWorkspace(input), path: parseRepoPath(input) };
 }
 
@@ -633,6 +682,35 @@ function parseResolve(input: unknown): Timed & { token: string; path: string; si
     throw invalid("side");
   }
   return { ...parseToken(input), path: parseRepoPath(input), ...(side !== undefined && { side }) };
+}
+
+/** The files that the user picked, of these sections only. */
+function parsePick(input: unknown, sections: readonly ChangeSection[]): ChangePick {
+  const pick = field(input, "pick");
+  const files = field(pick, "files");
+  const all = field(pick, "all");
+  const isSection = (value: unknown): value is ChangeSection => sections.some((section) => section === value);
+  if (!Array.isArray(files) || !isListOf(all, isSection)) throw invalid("pick");
+  return {
+    all,
+    files: files.map((file: unknown) => {
+      const section = field(file, "section");
+      if (!isSection(section)) throw invalid("section");
+      return { section, path: parseRepoPath(file) };
+    }),
+  };
+}
+
+function parseDiscard(input: unknown): WorkspaceInput & { pick: ChangePick } {
+  return { ...parseWorkspace(input), pick: parsePick(input, ["unstaged", "untracked"]) };
+}
+
+function parseMessage(input: unknown): Timed & { token: string; branch: string | null; message: string } {
+  const message = parseText(input, "message");
+  // Git would end the message at the first NUL.
+  if (message.trim() === "" || message.includes("\0")) throw invalid("message");
+  const branch = field(input, "branch") === null ? null : parseText(input, "branch");
+  return { ...parseToken(input), branch, message };
 }
 
 function parseRepoPath(input: unknown): string {

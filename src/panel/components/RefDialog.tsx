@@ -165,6 +165,8 @@ export default function RefDialog(props: Props) {
             case "open workspace":
             case "merge":
             case "rebase":
+            case "settings":
+            case "open file":
               // Only other dialogs offer these.
               return;
             default: {

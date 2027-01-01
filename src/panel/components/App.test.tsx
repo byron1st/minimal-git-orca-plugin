@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { PluginRequestInput, PluginRequestOutput } from "orca";
 import { StrictMode } from "react";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 import {
   type AppError,
   type GraphPage,
@@ -19,146 +19,35 @@ import {
 import {
   behindOrdersApi,
   detachedOrdersApi,
-  detailsOf,
   emptyOrdersApi,
   largeOrdersApi,
   ordersApi,
-  originTags,
-  refAnswers,
   refsOrdersApi,
-  searchCommits,
   type DevRepository,
-  type ServedRepository,
 } from "../host/devData";
-import { historyAnswers } from "../host/devHistory";
 import { designSettings, readOnlySettings, settingsAnswers, type DevSettings } from "../host/devSettings";
-import type { FocusedWorkspace, PanelHost, RequestName, ViewSettings } from "../host/types";
+import type { ViewSettings } from "../host/types";
+import {
+  type Answers,
+  type FakeRepository,
+  fakeRepository,
+  fakeHost,
+  settle,
+  wait,
+  open,
+  graph,
+  rowOf,
+  title,
+  offline,
+  deferred,
+} from "../../../test/fakeApp";
 import App from "./App";
-
-type Answers = { [K in RequestName]: (input: PluginRequestInput<K>) => Promise<PluginRequestOutput<K>> };
-
-/** A repository behind the fake host. A test changes it as Git would, with a new fingerprint and maybe new tips. */
-type FakeRepository = ServedRepository;
-
-beforeEach(() => {
-  vi.useFakeTimers();
-  HTMLElement.prototype.scrollIntoView = () => undefined;
-  // jsdom has no layout. This is the size of the design screens.
-  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(380);
-  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(660);
-});
-afterEach(() => void vi.useRealTimers());
-
-function fakeRepository(repository: DevRepository, name = "orders-api"): FakeRepository {
-  return { ...repository, repo: { ...repository.repo, name, key: `local:${name}` }, fingerprint: "f1", tips: "t1" };
-}
-
-/** A host with one repository for each workspace id. */
-function fakeHost(repositories: Record<string, FakeRepository>) {
-  const ok = <T,>(value: T): Result<T> => ({ ok: true, value });
-  const answers: Answers = {
-    "workspace.focused": async () => ok({ id: "a", name: "workspace a" }),
-    "repo.open": async ({ workspaceId }) => ok(repositories[workspaceId].repo),
-    "repo.state": async ({ workspaceId }) => {
-      const { state, fingerprint, tips } = repositories[workspaceId];
-      return ok({ ...state, fingerprint, tips });
-    },
-    "repo.check": async ({ workspaceId, fingerprint }) =>
-      ok({ changed: fingerprint !== repositories[workspaceId].fingerprint }),
-    "graph.page": async ({ workspaceId, skip, limit }) => {
-      const { commits, tips } = repositories[workspaceId];
-      return ok({ commits: commits.slice(skip, skip + limit), done: skip + limit >= commits.length, tips });
-    },
-    "graph.search": async ({ workspaceId, ...input }) => {
-      const repository = repositories[workspaceId];
-      return ok({ ...searchCommits(repository, input), tips: repository.tips });
-    },
-    "commit.details": async ({ workspaceId, hash }) => ok(detailsOf(repositories[workspaceId], hash)),
-    "remote.fetch": async () => ok({ remoteTags: ok(originTags()) }),
-    // Only the first repository can be changed.
-    ...refAnswers(Object.values(repositories)[0]),
-    ...settingsAnswers(Object.values(repositories)[0]),
-    ...historyAnswers(Object.values(repositories)[0]),
-  };
-  const requests: { name: RequestName; input: unknown }[] = [];
-  const settings: ViewSettings = { showRemoteBranches: true, showTags: true };
-  let handler: (workspace: FocusedWorkspace | null) => void = () => undefined;
-  let onSettings: () => void = () => undefined;
-  const host: PanelHost = {
-    request(name, input) {
-      requests.push({ name, input });
-      return answers[name](input);
-    },
-    onWorkspace(next) {
-      handler = next;
-      return () => {
-        handler = () => undefined;
-      };
-    },
-    readSettings: async () => ({ ...settings }),
-    onSettings(next) {
-      onSettings = next;
-      return () => {
-        onSettings = () => undefined;
-      };
-    },
-    async writeSetting(key, value) {
-      settings[key] = value;
-      onSettings();
-    },
-  };
-  return {
-    host,
-    answers,
-    /** The names of the requests since the last call. */
-    takeRequests: () => requests.splice(0).map(({ name }) => name),
-    /** What the requests with this name asked for. */
-    inputsOf: (wanted: RequestName) => requests.filter(({ name }) => name === wanted).map(({ input }) => input),
-    /** Changes a view setting as the settings screen of Orca does. */
-    async setElsewhere(key: keyof ViewSettings, value: boolean) {
-      await act(() => host.writeSetting(key, value));
-      await settle();
-    },
-    async focus(id: string | null) {
-      await act(async () => handler(id === null ? null : { id, name: `workspace ${id}` }));
-      await settle();
-    },
-    /** Focuses a workspace whose id Orca keeps from the panel. `workspace.focused` answers with it. */
-    async focusWithoutId(name: string) {
-      await act(async () => handler({ id: null, name }));
-      await settle();
-    },
-  };
-}
-
-/** Lets answers arrive without moving to the next check. */
-const settle = () => act(() => vi.advanceTimersByTimeAsync(0));
-const wait = (milliseconds: number) => act(() => vi.advanceTimersByTimeAsync(milliseconds));
-
-async function open(repository: FakeRepository) {
-  const fake = fakeHost({ a: repository });
-  const view = render(<App host={fake.host} />);
-  await fake.focus("a");
-  return { ...fake, ...view };
-}
-
-const graph = () => screen.getByRole("main", { name: "Commit graph" });
-const rowOf = (subject: string) => within(graph()).getByText(subject).closest("li")!;
-const title = () => screen.getByRole("heading", { level: 1 }).textContent;
-
-const offline: AppError = { code: "git_failed", message: "Git could not complete the request." };
-
-function deferred<T>() {
-  let resolve: (value: T) => void = () => undefined;
-  const promise = new Promise<T>((done) => (resolve = done));
-  return { promise, resolve };
-}
 
 test("shows the repository, the branch, its distance to the remote, and the graph", async () => {
   await open(fakeRepository(ordersApi()));
   expect(title()).toBe("orders-api");
   expect(screen.getByText("2 to push, up to date with origin")).toBeTruthy();
-  expect(within(graph()).getAllByRole("listitem")[0].textContent).toBe("Uncommitted changes (3)Stash…");
+  expect(within(graph()).getAllByRole("listitem")[0].textContent).toBe("Uncommitted changes (5)Stash…");
   expect(rowOf("Retry webhook delivery with backoff").textContent).toContain("4 min");
 });
 
@@ -551,7 +440,7 @@ test("dashes join the uncommitted changes to HEAD only where no other line runs"
   const head = { kind: "branch" as const, name: "old", commit: repository.commits[1].hash };
   Object.assign(repository, { state: { ...repository.state, head }, fingerprint: "f2" });
   await wait(3_000);
-  expect(within(graph()).getAllByRole("listitem")[0].textContent).toContain("Uncommitted changes (3)");
+  expect(within(graph()).getAllByRole("listitem")[0].textContent).toContain("Uncommitted changes (5)");
   expect(dashes()).toBe(0);
 });
 
@@ -625,10 +514,10 @@ test("checks every 3 seconds and reads again only what changed", async () => {
   expect(takeRequests()).toEqual(["repo.check"]);
 
   // The same commits, so the graph stays.
-  Object.assign(repository, { state: { ...repository.state, changedFiles: 5 }, fingerprint: "f2" });
+  Object.assign(repository, { state: { ...repository.state, changedFiles: 7 }, fingerprint: "f2" });
   await wait(3_000);
   expect(takeRequests()).toEqual(["repo.check", "repo.state"]);
-  expect(within(graph()).getAllByRole("listitem")[0].textContent).toContain("Uncommitted changes (5)");
+  expect(within(graph()).getAllByRole("listitem")[0].textContent).toContain("Uncommitted changes (7)");
 
   const commit = { ...repository.commits[0], hash: "new", parents: [repository.commits[0].hash], subject: "Newest" };
   Object.assign(repository, { commits: [commit, ...repository.commits], fingerprint: "f3", tips: "t2" });
@@ -639,18 +528,39 @@ test("checks every 3 seconds and reads again only what changed", async () => {
   expect(takeRequests()).toEqual(["repo.check"]);
 });
 
-test("a check starts only after the one before has ended", async () => {
+test("a check starts only after the one before has ended, and a slow one rests ten times as long", async () => {
   const { answers, takeRequests } = await open(fakeRepository(ordersApi()));
   const slow = deferred<Result<{ changed: boolean }>>();
   answers["repo.check"] = () => slow.promise;
   takeRequests();
-  await wait(20_000);
+  // Longer than several intervals, so that a check that did not wait would show.
+  await wait(3_000 + 17_000);
   expect(takeRequests()).toEqual(["repo.check"]);
   slow.resolve({ ok: true, value: { changed: false } });
-  await wait(2_999);
+  await wait(169_999);
   expect(takeRequests()).toEqual([]);
   await wait(1);
   expect(takeRequests()).toEqual(["repo.check"]);
+  await wait(3_000);
+  expect(takeRequests()).toEqual(["repo.check"]);
+});
+
+test("a host that fails slowly is tried again after its pauses, however long it took", async () => {
+  const { answers, takeRequests } = await open(fakeRepository(ordersApi()));
+  const failSlowly = () => {
+    const slow = deferred<Result<{ changed: boolean }>>();
+    setTimeout(() => slow.resolve({ ok: false, error: unreachable }), 25_000);
+    return slow.promise;
+  };
+  answers["repo.check"] = failSlowly;
+  await wait(3_000);
+  takeRequests();
+  for (const pause of [6_000, 12_000, 24_000]) {
+    await wait(25_000 + pause - 1);
+    expect(takeRequests()).toEqual([]);
+    await wait(1);
+    expect(takeRequests()).toEqual(["repo.check"]);
+  }
 });
 
 test("does not check while the page is hidden, and checks a remote host every 10 seconds", async () => {
@@ -1535,7 +1445,7 @@ test("search starts again when the history changes, but not when a file does", a
   const { takeRequests } = await open(repository);
   await searchFor("order");
   fireEvent.keyDown(searchBox(), { key: "Enter" });
-  Object.assign(repository, { state: { ...repository.state, changedFiles: 5 }, fingerprint: "f2" });
+  Object.assign(repository, { state: { ...repository.state, changedFiles: 7 }, fingerprint: "f2" });
   takeRequests();
   await wait(3_000);
   expect(takeRequests()).not.toContain("graph.search");
@@ -5010,7 +4920,7 @@ test("the conflict screen names the sides and asks before taking one", async () 
       theirs: { name: "fix/order-total", hash: full("b07a9d4"), subject: "Fix order total" },
     },
   });
-  answers["conflict.open"] = async () => ({
+  answers["file.open"] = async () => ({
     ok: true,
     value: { kind: "refused", path: "/code/orders-api/internal/webhook/sender.go", detail: "no editor" },
   });
@@ -5090,7 +5000,7 @@ test("dirty files offer a stash before a merge starts", async () => {
   expect(screen.getByText(/Merging starts from a clean state/)).toBeTruthy();
   // The offered dialog takes the place of the open one.
   await click(button("Stash changes…"));
-  expect(heading()).toBe("Stash 2 changes");
+  expect(heading()).toBe("Stash 3 changes");
 });
 
 test("rebase, cherry-pick and revert open their confirmation", async () => {
@@ -5139,9 +5049,9 @@ test("stash save can include untracked files, and a stash can be applied from th
   const repository = fakeRepository(ordersApi());
   const { inputsOf } = await open(repository);
   await click(button("Stash…"));
-  expect(heading()).toBe("Stash 2 changes");
-  await click(screen.getByRole("checkbox", { name: /^Include 1 untracked file/ }));
   expect(heading()).toBe("Stash 3 changes");
+  await click(screen.getByRole("checkbox", { name: /^Include 2 untracked files/ }));
+  expect(heading()).toBe("Stash 5 changes");
   await click(within(dialog()).getByRole("button", { name: "Stash" }));
   expect(screen.getByText("Stashed the changes")).toBeTruthy();
   expect(inputsOf("stash.save")).toEqual([{ workspaceId: "a", message: "", includeUntracked: true }]);
@@ -5225,7 +5135,7 @@ test("files in the way of a switch open the stash dialog", async () => {
   expect(heading()).toBe("Your changes conflict with hotfix/mask-tokens");
   // The offered dialog takes the place of the open one.
   await click(button("Stash changes…"));
-  expect(heading()).toBe("Stash 2 changes");
+  expect(heading()).toBe("Stash 3 changes");
   // The end of a double click or a held Enter on that offer does not stash.
   const save = within(dialog()).getByRole("button", { name: "Stash" });
   fireEvent.click(save, { detail: 2 });
@@ -5510,7 +5420,7 @@ test("files in the way of an update open the stash dialog, which saves the typed
   answerWith(answers, "branch.update", { ok: false, error: IN_THE_WAY });
   await click(button("Update"));
   await click(button("Stash changes…"));
-  expect(heading()).toBe("Stash 2 changes");
+  expect(heading()).toBe("Stash 3 changes");
   type("Message (optional)", "before the update");
   const saving = deferred<PluginRequestOutput<"stash.save">>();
   answers["stash.save"] = () => saving.promise;
@@ -5531,7 +5441,7 @@ test("files in the way of Create and switch open the stash dialog", async () => 
   type("Name", "new");
   await click(button("Create and switch"));
   await click(button("Stash changes…"));
-  expect(heading()).toBe("Stash 2 changes");
+  expect(heading()).toBe("Stash 3 changes");
 });
 
 test("an operation in progress during Create and switch opens the conflicts", async () => {
@@ -5933,13 +5843,13 @@ test("conflict markers lead to the file", async () => {
   answers["operation.continue"] = async () => ({ ok: true, value: { kind: "markers", files: [SENDER] } });
   await click(button("Continue merge"));
   await confirmDialog("Open the file");
-  expect(inputsOf("conflict.open")).toEqual([{ workspaceId: "a", path: SENDER }]);
+  expect(inputsOf("file.open")).toEqual([{ workspaceId: "a", path: SENDER }]);
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
 test("a file that the editor cannot open shows why", async () => {
   const { answers } = await openScreen(MERGE, { files: [{ path: SENDER, kind: "bothModified" }] });
-  answers["conflict.open"] = async () => ({
+  answers["file.open"] = async () => ({
     ok: true,
     value: { kind: "refused", path: `/code/orders-api/${SENDER}`, detail: "No editor takes this host." },
   });
@@ -6395,7 +6305,7 @@ test("while an operation is in progress, check out is off and the row above the 
   expect(disabled(screen.getByRole("menuitem", { name: "Check out commit" }))).toBe(true);
   expect(screen.getByText("Dimmed actions wait until the merge ends.")).toBeTruthy();
   fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
-  expect(within(graph()).getAllByRole("listitem")[0].textContent).toBe("Merge in progress (2 files)");
+  expect(within(graph()).getAllByRole("listitem")[0].textContent).toBe("Merge in progress (5 files)");
   expect(screen.queryByRole("button", { name: "Stash…" })).toBeNull();
 });
 

@@ -1578,6 +1578,7 @@ button.row-content:hover {
   align-items: flex-start;
 }
 
+.dialog-note .link-button,
 .field-actions .link-button {
   color: var(--orca-foreground);
 }
@@ -2061,12 +2062,6 @@ button.row-content:hover {
   overflow-y: auto;
 }
 
-/* The height of the buttons of the conflict screen. */
-.toasts-raised {
-  bottom: 57px;
-  max-height: calc(100% - 57px);
-}
-
 .toast {
   display: flex;
   flex: none;
@@ -2140,6 +2135,228 @@ button.row-content:hover {
 
 .icon-button.toast-close:hover {
   background: color-mix(in srgb, currentColor 15%, transparent);
+}
+
+/* Uncommitted changes. Its rows look like those of the conflict screen. */
+
+.uncommitted-open {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  text-align: left;
+  background: transparent;
+}
+
+.row-uncommitted:has(.uncommitted-open:hover) {
+  background: var(--orca-muted);
+}
+
+.uncommitted-open:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--orca-ring);
+}
+
+.changes-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 44px;
+  padding: 0 12px 0 6px;
+}
+
+.changes-bar h1 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.changes-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 44px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--orca-border);
+}
+
+.changes-tools:has(> .icon-button) {
+  gap: 4px;
+  padding-right: 8px;
+}
+
+.changes-count {
+  flex: 1;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.changes .button[aria-disabled="true"],
+.changes .icon-button[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.changes-section {
+  padding-top: 4px;
+}
+
+.changes-section ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.changes-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+}
+
+.changes-head h2 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.changes-head h2 .muted {
+  margin-left: 4px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.changes-head h2:first-child,
+.changes-busy li {
+  padding-left: 12px;
+}
+
+.changes-section li {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding-right: 8px;
+}
+
+.check + .conflict-file {
+  margin-left: 4px;
+}
+
+.changes .conflict-file {
+  min-height: 40px;
+  justify-content: center;
+}
+
+.changes-deleted .file-name {
+  text-decoration: line-through;
+}
+
+.check {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 40px;
+  margin-left: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mg-control-radius);
+  background: transparent;
+}
+
+.changes-head .check {
+  height: 36px;
+}
+
+.check-box {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--orca-ring);
+  border-radius: 4px;
+}
+
+[aria-checked="true"] > .check-box,
+[aria-checked="mixed"] > .check-box {
+  border: 0;
+  color: var(--orca-primary-foreground);
+  background: var(--orca-primary);
+}
+
+.check-box .icon {
+  stroke-width: 2;
+}
+
+.changes-note {
+  margin: 0;
+  padding: 4px 12px 8px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+  text-wrap: pretty;
+}
+
+.changes-head + .changes-note {
+  padding-top: 0;
+}
+
+.changes > .notice .button {
+  height: 32px;
+  padding: 0 14px;
+}
+
+.changes-footer {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-top: 1px solid var(--orca-border);
+}
+
+.changes-footer textarea {
+  width: 100%;
+  padding: 7px 8px;
+  border: 1px solid var(--orca-input);
+  border-radius: var(--mg-control-radius);
+  font: inherit;
+  color: inherit;
+  background: var(--orca-background);
+  resize: none;
+}
+
+.changes-footer textarea::placeholder {
+  color: var(--orca-muted-foreground);
+}
+
+.changes-wait p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--orca-muted-foreground);
+  text-wrap: pretty;
+}
+
+.changes-commit {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.changes-commit .muted {
+  font-size: 12px;
+  line-height: 16px;
 }
 
 /* First read */

@@ -12,12 +12,13 @@ It follows the focused Orca workspace, on this machine, on an SSH host or on a p
 - **Branches and tags:** create, rename and delete branches, create and delete tags, and push a branch or a tag without checking it out. A force push comes only after a list of what it would remove.
 - **Lists:** a tab for the branches and one for the tags, newest first, with a filter and what is not on the remote yet. A click on one shows its commit in the graph.
 - **Checkout:** switch to a branch, a tag or a commit, and update a branch from its upstream when that needs no merge.
+- **Uncommitted changes:** a click on the first row of the graph lists the staged, unstaged and untracked files. Open them in the Orca editor, stage and unstage them, commit what is staged, or discard changes after a review.
 - **Merge, rebase, cherry-pick, revert:** apply a branch, a tag or a commit to the current branch, after a review of what goes where. When Git stops at conflicts, open the files in the Orca editor, mark them resolved, and continue, skip or abort.
-- **Stash:** save, apply and delete stashes, and make a branch from one. Your files change only through these actions and a checkout.
+- **Stash:** save, apply and delete stashes, and make a branch from one. Your files change only through these actions, a discard and a checkout.
 - **Worktrees:** a click on the label of another worktree shows its folder and a button that opens its Orca workspace.
 - **Repository settings:** user, signing, remotes, and the upstream of each branch, with where each value comes from. It writes only the config file of the repository, never your global Git settings. Sign-in details in a remote URL stay hidden. A button opens `.git/config` in Orca.
 
-Interactive rebase is planned. Writing commits, diffs and pull requests are out of scope. The full requirements are in [docs/SPEC.md](docs/SPEC.md) (in Korean).
+Interactive rebase is planned. Diffs, staging parts of a file, amending commits and pull requests are out of scope. The full requirements are in [docs/SPEC.md](docs/SPEC.md) (in Korean).
 
 ## Repositories on other hosts
 

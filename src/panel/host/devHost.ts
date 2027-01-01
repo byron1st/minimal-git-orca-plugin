@@ -14,6 +14,7 @@ import {
   type DevRepository,
   type ServedRepository,
 } from "./devData";
+import { manyChanges, mergedChanges, noChanges, partialChanges, setChanges, type DevChanges } from "./devChanges";
 import { historyAnswers } from "./devHistory";
 import { designSettings, readOnlySettings, settingsAnswers } from "./devSettings";
 import "./devTheme.css";
@@ -184,10 +185,10 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
     return serve({ ...orders, state: { ...orders.state, tags: [] } });
   },
   "no-remote": () => {
-    const { repo, commits, state } = ordersApi();
+    const { repo, commits, state, changes } = ordersApi();
     const branches = state.branches.map(({ name, commit, at }) => ({ name, commit, at }));
     const settings = { ...designSettings(), remotes: [] };
-    return serve({ repo, commits, state: { ...state, branches, remoteBranches: [], remotes: [] } }, settings);
+    return serve({ repo, commits, changes, state: { ...state, branches, remoteBranches: [], remotes: [] } }, settings);
   },
   "settings-read-only": () => serve(ordersApi(), readOnlySettings()),
   /** An editor is faster than the user. */
@@ -248,7 +249,7 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
   merging: () => {
     const orders = ordersApi();
     const operation = { kind: "merge" as const, target: orders.state.branches[1].commit, conflicts: 3 };
-    return serve({ ...orders, state: { ...orders.state, operation } });
+    return serve(withChanges({ ...orders, state: { ...orders.state, operation } }, mergedChanges()));
   },
   stashes: () => {
     const orders = ordersApi();
@@ -266,22 +267,78 @@ const SCENARIOS: Record<string, () => Partial<Handlers>> = {
       total: 3,
       conflicts: 1,
     };
-    return serve({ ...orders, state: { ...orders.state, operation } });
+    return serve(withChanges({ ...orders, state: { ...orders.state, operation } }, noChanges()));
   },
   /** A cherry-pick of `hotfix/mask-tokens` that would change nothing. */
   "empty-pick": () => {
     const orders = ordersApi();
     const commit = orders.state.branches[3].commit;
     const operation = { kind: "cherryPick" as const, commit, conflicts: 0 };
-    return serve({ ...orders, state: { ...orders.state, operation, changedFiles: 0, untrackedFiles: 0 } });
+    return serve(withChanges({ ...orders, state: { ...orders.state, operation } }, noChanges()));
   },
   /** A stash was applied with conflicts, and is still in the list. */
   "stash-conflicts": () => {
     const orders = ordersApi();
     const operation = { kind: "conflicts" as const, conflicts: 2 };
-    return serve({ ...orders, state: { ...orders.state, operation, stashCount: 1 } });
+    return serve(withChanges({ ...orders, state: { ...orders.state, operation, stashCount: 1 } }, noChanges()));
+  },
+  /** A file with staged and unstaged changes, and one of every other kind. */
+  partial: () => serve(withChanges(ordersApi(), partialChanges())),
+  many: () => serve(withChanges(ordersApi(), manyChanges())),
+  /** The last change goes away while its screen is open. */
+  clean: () => serve(withChanges(ordersApi(), { ...noChanges(), unstaged: ordersApi().changes.unstaged })),
+  "detached-changes": () => serve(withChanges(detachedOrdersApi(), ordersApi().changes)),
+  bisecting: () => {
+    const orders = detachedOrdersApi();
+    const state = { ...orders.state, operation: { kind: "bisect" as const } };
+    return serve(withChanges({ ...orders, state }, ordersApi().changes));
+  },
+  "commit-hook": () => ({
+    ...serve(ordersApi()),
+    "changes.commit": async () =>
+      ok({
+        kind: "refused",
+        isHook: true,
+        detail: "pre-commit: golangci-lint found 1 issue\ninternal/webhook/sender.go:42: unused variable",
+      }),
+  }),
+  "no-identity": () => ({ ...serve(ordersApi()), "changes.commit": async () => ok({ kind: "noIdentity" }) }),
+  /** Someone else stages a file before the commit. */
+  "staged-moved": () => {
+    const handlers = serve(ordersApi());
+    let isFirst = true;
+    return {
+      ...handlers,
+      async "changes.commit"(input) {
+        if (!isFirst) return handlers["changes.commit"](input);
+        isFirst = false;
+        const pick = { files: [], all: ["unstaged" as const] };
+        await handlers["changes.stage"]({ workspaceId: input.workspaceId, pick });
+        return ok({ kind: "moved" });
+      },
+    };
+  },
+  /** An editor saves the file after the first review. */
+  "discard-moved": () => {
+    const handlers = serve(ordersApi());
+    let isFirst = true;
+    return {
+      ...handlers,
+      async "changes.discard"(input) {
+        if (!isFirst) return handlers["changes.discard"](input);
+        isFirst = false;
+        return ok({ kind: "moved" });
+      },
+    };
   },
 };
+
+/** The repository with other files, and counts that fit them. */
+function withChanges(repository: DevRepository, changes: DevChanges): DevRepository {
+  const served = { ...repository, fingerprint: "", tips: "" };
+  setChanges(served, changes);
+  return { ...repository, state: served.state, changes };
+}
 
 function applyScheme(dark: boolean): void {
   document.documentElement.classList.toggle("dark", dark);

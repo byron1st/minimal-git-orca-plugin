@@ -1,4 +1,5 @@
 import type { ConflictFile, ConflictKind, Head } from "../../protocol";
+import { digest } from "./digest";
 import { readGit, type Repo } from "./repo";
 
 const CONFLICT: Record<string, ConflictKind> = {
@@ -13,16 +14,28 @@ const CONFLICT: Record<string, ConflictKind> = {
 
 export type Status = {
   head: Head;
-  /** The number of entries, conflicts and untracked files included. */
+  /** The number of files, conflicts and untracked files included. */
   changedFiles: number;
-  untrackedFiles: number;
+  /** Paths. One with a slash at the end is another repository. */
+  untracked: string[];
   conflicts: ConflictFile[];
   /** The tracked files with changes, without the conflicts. */
   tracked: Tracked[];
+  /** Stands for all files with changes and what is staged of them, but not for what is on disk. */
+  files: string;
 };
 
 export type Tracked = {
   path: string;
+  /** What is staged, and how the disk differs from that: two letters of `git help status`, or a dot. */
+  staged: string;
+  unstaged: string;
+  /** Six octal digits, all zero when there is nothing. */
+  modes: { head: string; index: string; disk: string };
+  /** That of what is staged. */
+  hash: string;
+  /** Another commit is checked out in the submodule. */
+  hasNewCommit: boolean;
   /** Something in it is not in the index. */
   isUnstaged: boolean;
   isSubmodule: boolean;
@@ -39,9 +52,9 @@ export async function readStatus(repo: Repo, signal?: AbortSignal): Promise<Stat
     repo,
     [
       // As configuration and not as options, because only configuration reaches the status that Git runs in submodules.
-      // A new folder counts as one entry, whatever the user configured.
+      // Every file of a new folder counts, whatever the user configured.
       "-c",
-      "status.showUntrackedFiles=normal",
+      "status.showUntrackedFiles=all",
       // Looking for renames reads old file contents, which a partial clone would fetch from its remote.
       "-c",
       "status.renames=false",
@@ -55,29 +68,38 @@ export async function readStatus(repo: Repo, signal?: AbortSignal): Promise<Stat
   );
   let commit = "";
   let name = "";
-  let untrackedFiles = 0;
+  const untracked: string[] = [];
   const conflicts: Status["conflicts"] = [];
   const tracked: Status["tracked"] = [];
-  for (const record of output.split("\0")) {
+  const records = output.split("\0");
+  for (const record of records) {
     if (record.startsWith("# branch.oid ")) commit = record.slice("# branch.oid ".length);
     else if (record.startsWith("# branch.head ")) name = record.slice("# branch.head ".length);
-    else if (record.startsWith("? ")) untrackedFiles++;
+    else if (record.startsWith("? ")) untracked.push(record.slice(2));
     // The number of fields before the path is that of `git help status`.
     else if (record.startsWith("1 ")) {
-      // `1 XY sub …`: X is what is staged, and `sub` starts with `S` for a submodule.
-      const isSubmodule = record[5] === "S";
+      // `1 XY sub mH mI mW hH hI path`: `sub` starts with `S` for a submodule, and `C` stands for another commit.
+      const [, [staged, unstaged], sub, head, index, disk, , hash] = record.split(" ", 8);
+      const isSubmodule = sub.startsWith("S");
       tracked.push({
         path: porcelainPath(record, 8),
-        isUnstaged: record[3] !== ".",
+        staged,
+        unstaged,
+        modes: { head, index, disk },
+        hash,
+        hasNewCommit: sub[1] === "C",
+        isUnstaged: unstaged !== ".",
         isSubmodule,
-        isSubmoduleOnly: isSubmodule && record[2] === ".",
+        isSubmoduleOnly: isSubmodule && staged === ".",
       });
     } else if (record.startsWith("u ")) {
       conflicts.push({ path: porcelainPath(record, 10), kind: CONFLICT[record.slice(2, 4)] ?? "bothModified" });
     }
   }
-  const changedFiles = untrackedFiles + conflicts.length + tracked.length;
-  const rest = { changedFiles, untrackedFiles, conflicts, tracked };
+  const changedFiles = untracked.length + conflicts.length + tracked.length;
+  // The other records are about the branch.
+  const files = digest(records.filter((record) => !record.startsWith("# ")));
+  const rest = { changedFiles, untracked, conflicts, tracked, files };
 
   if (commit === "(initial)") return { head: { kind: "unborn", name }, ...rest };
   if (name === "(detached)") return { head: { kind: "detached", commit }, ...rest };

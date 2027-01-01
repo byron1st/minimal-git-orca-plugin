@@ -494,7 +494,7 @@ test("repo.state counts untracked files whatever the Git config says", async () 
   mkdirSync(join(repo.path, "folder"));
   repo.write("folder/one", "");
   repo.write("folder/two", "");
-  expect((await readState(await mount(repo.path))).changedFiles).toBe(2);
+  expect((await readState(await mount(repo.path))).changedFiles).toBe(3);
 });
 
 test("repo.state of a partial clone does not contact the remote", async () => {

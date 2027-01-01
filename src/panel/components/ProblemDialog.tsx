@@ -1,9 +1,9 @@
-import type { Problem } from "../state/dialogWork";
+import type { Problem, ProblemStep } from "../state/dialogWork";
 import Dialog from "./Dialog";
 import FileList from "./FileList";
 import Icon from "./Icon";
 
-const NEXT: Record<NonNullable<Problem["next"]>, { text: string; closeLabel: "Cancel" | "Close" }> = {
+const NEXT: Record<ProblemStep, { text: string; closeLabel: "Cancel" | "Close" }> = {
   review: { text: "Review again", closeLabel: "Cancel" },
   refresh: { text: "Refresh", closeLabel: "Close" },
   push: { text: "Push again", closeLabel: "Close" },
@@ -13,6 +13,8 @@ const NEXT: Record<NonNullable<Problem["next"]>, { text: string; closeLabel: "Ca
   merge: { text: "Merge…", closeLabel: "Cancel" },
   rebase: { text: "Rebase…", closeLabel: "Cancel" },
   resolve: { text: "Resolve", closeLabel: "Close" },
+  settings: { text: "Open settings", closeLabel: "Cancel" },
+  "open file": { text: "Open file", closeLabel: "Cancel" },
 };
 
 type Props = {
@@ -20,13 +22,13 @@ type Props = {
   /** While something is read for the next step. */
   busy?: boolean;
   /** For a problem with a `next`. */
-  onNext?(next: NonNullable<Problem["next"]>): void;
+  onNext?(next: ProblemStep): void;
   onClose(): void;
 };
 
 /** Says what went wrong, and offers what the user can do about it. */
 export default function ProblemDialog({ problem, busy = false, onNext, onClose }: Props) {
-  const { title, text, detail, files, filesTruncated, path, next, also } = problem;
+  const { title, text, detail, files, filesTruncated, filesLabel = "Files in the way", path, next, also } = problem;
   return (
     <Dialog
       key={title}
@@ -55,6 +57,7 @@ export default function ProblemDialog({ problem, busy = false, onNext, onClose }
               >
                 {next === "open workspace" && <Icon name="folder" size={14} />}
                 {next === "stash" && <Icon name="stash" size={14} />}
+                {next === "settings" && <Icon name="settings" size={14} />}
                 {busy ? (next === "open workspace" ? "Opening…" : "Reading…") : NEXT[next].text}
               </button>
             )}
@@ -64,7 +67,7 @@ export default function ProblemDialog({ problem, busy = false, onNext, onClose }
     >
       <p>{text}</p>
       {path !== undefined && <p className="dialog-path mono">{path}</p>}
-      {files && <FileList files={files} truncated={filesTruncated} label="Files in the way" />}
+      {files && <FileList files={files} truncated={filesTruncated} label={filesLabel} />}
       {detail && (
         <details className="git-output" open={next !== "review"}>
           <summary>Git output</summary>

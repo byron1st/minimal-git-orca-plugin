@@ -15,6 +15,8 @@ import { ask } from "./ask";
 const PAGE_COMMITS = 300;
 const CHECK_INTERVAL_MS = { local: 3_000, remote: 10_000 };
 const MAX_CHECK_INTERVAL_MS = 300_000;
+/** A check that takes long, as in a very large worktree, runs at most this part of the time. */
+const MAX_CHECK_SHARE = 0.1;
 
 /** A workspace whose id is known, so that the worker can be asked about it. */
 type Workspace = { id: string; name: string };
@@ -367,7 +369,9 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     const workspaceId = workspace.id;
 
     let error: AppError | null = null;
+    const startedAt = performance.now();
     const checked = await ask(host.request("repo.check", { workspaceId, fingerprint: state.fingerprint }));
+    const restMs = Math.min((performance.now() - startedAt) / MAX_CHECK_SHARE, MAX_CHECK_INTERVAL_MS);
     if (current !== generation) return;
     if (!checked.ok) {
       error = checked.error;
@@ -387,7 +391,11 @@ function createWatcher(host: PanelHost, initial: View, publish: (view: View) => 
     }
     checking = 0;
     if (checkAgain) void check();
-    else schedule(repo.host, missedChecks, () => void check());
+    else {
+      // A host that does not answer takes long too, and has pauses of its own.
+      const delay = missedChecks === 0 ? Math.max(intervalOf(repo.host, 0), restMs) : undefined;
+      schedule(repo.host, missedChecks, () => void check(), delay);
+    }
   }
 
   async function loadMore(limit = PAGE_COMMITS): Promise<void> {

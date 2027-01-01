@@ -15,8 +15,16 @@ import type {
   Switched,
 } from "../../protocol";
 
+import { designChanges, noChanges, setChanges, type DevChanges } from "./devChanges";
+
 /** The repository of the approved design screens, or a variant of it. */
-export type DevRepository = { repo: RepoInfo; state: Omit<RepoState, "fingerprint" | "tips">; commits: Commit[] };
+export type DevRepository = {
+  repo: RepoInfo;
+  state: Omit<RepoState, "fingerprint" | "tips">;
+  commits: Commit[];
+  /** The files behind the counts of the state. */
+  changes: DevChanges;
+};
 
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;
@@ -104,11 +112,12 @@ export function ordersApi(): DevRepository {
         { ...worktree, path: "/code/orders-api-pool", branch: "spike/pool", commit: hash("88b1c3a"), prunable: true },
       ],
       remotes: ["origin"],
-      changedFiles: 3,
-      untrackedFiles: 1,
+      changedFiles: 5,
+      untrackedFiles: 2,
       operation: null,
       stashCount: 0,
     },
+    changes: designChanges(),
   };
 }
 
@@ -120,6 +129,7 @@ export function detachedOrdersApi(): DevRepository {
   return {
     ...orders,
     state: { ...orders.state, head: { kind: "detached", commit }, worktrees, changedFiles: 0, untrackedFiles: 0 },
+    changes: noChanges(),
   };
 }
 
@@ -183,6 +193,7 @@ export function emptyOrdersApi(): DevRepository {
   return {
     repo,
     commits: [],
+    changes: noChanges(),
     state: {
       ...state,
       head: { kind: "unborn", name: "main" },
@@ -461,9 +472,8 @@ export function refAnswers(repository: ServedRepository, remoteTags = originTags
       change({
         head: branch === null ? { kind: "detached", commit } : { kind: "branch", name: branch, commit },
         worktrees: worktrees.map((each) => ({ ...each, current: each === next })),
-        changedFiles: 0,
-        untrackedFiles: 0,
       });
+      setChanges(repository, noChanges());
       return ok({ kind: "opened" });
     },
     "remote.tag": async ({ name }) =>

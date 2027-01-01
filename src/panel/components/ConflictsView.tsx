@@ -10,7 +10,7 @@ import type {
 } from "../../protocol";
 import type { PanelHost } from "../host/types";
 import { ask } from "../state/ask";
-import { describeFailure, useDialogWork, type Problem } from "../state/dialogWork";
+import { describeFailure, unsettledToast, useDialogWork, type Problem } from "../state/dialogWork";
 import {
   inProgress,
   kindOfConflict,
@@ -23,6 +23,7 @@ import {
   type InProgress,
   type Side,
 } from "../state/operation";
+import { fileActions, fileName } from "../state/files";
 import type { ToastMessage } from "../state/refresh";
 import { capitalize } from "../text";
 import Dialog, { Caution, CommitChip, Words } from "./Dialog";
@@ -70,8 +71,6 @@ const VERSIONS: Record<ConflictKind, ("ours" | "theirs")[]> = {
   bothDeleted: [],
 };
 
-const fileName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
-
 /** For a file that one side does not have. `added`: that side never had it, and did not delete it. */
 const oneSided = (kind: ConflictKind, ours: Side, theirs: Side) => ({
   ...(VERSIONS[kind][0] === "theirs" ? { has: theirs, lacks: ours } : { has: ours, lacks: theirs }),
@@ -93,6 +92,8 @@ export default function ConflictsView({
   ...props
 }: Props) {
   const work = useDialogWork({ onChanged, say, onClose: () => onClose(true) });
+  // Not through `work`, which would say that no change is running while one is.
+  const { open: openFile, copyPath } = fileActions({ host, workspaceId, hostName, say });
   const backButton = useRef<HTMLButtonElement>(null);
   /** Goes up with every change, so that the screen is read again. Until that has arrived, it is not acted on. */
   const [wanted, setWanted] = useState(0);
@@ -164,14 +165,8 @@ export default function ConflictsView({
     setWanted((count) => count + 1);
     if (result.ok) return result.value;
     isTold.current = true;
-    const { code, message, detail, unsettled } = result.error;
-    // It is not known whether it was done, so this does not say that it failed.
-    if (unsettled) {
-      const title =
-        code !== "timeout" && hostName !== null ? `${hostName} stopped answering` : "The result is not known";
-      const text = `${code === "timeout" ? `${message} ` : ""}${button} may or may not have finished. The state shown here was read again.`;
-      say({ kind: "failed", title, text, detail });
-    } else work.fail(describeFailure(result.error, { action, done }));
+    if (result.error.unsettled) say(unsettledToast(result.error, { button, hostName }));
+    else work.fail(describeFailure(result.error, { action, done }));
     return null;
   }
 
@@ -289,31 +284,6 @@ export default function ConflictsView({
         const _exhaustive: never = current;
         return _exhaustive;
       }
-    }
-  }
-
-  // Not through `work`, which would say that no change is running while one is.
-  async function openFile(path: string): Promise<void> {
-    const result = await ask(host.request("conflict.open", { workspaceId, path }));
-    const opened = result.ok ? result.value : { kind: "refused" as const, path, detail: result.error.detail };
-    if (opened.kind === "opened") return;
-    say({
-      kind: "note",
-      icon: "file",
-      title: "Orca could not open this file",
-      path: hostName === null ? opened.path : `${hostName}:${opened.path}`,
-      text: result.ok ? undefined : result.error.message,
-      detail: opened.detail,
-    });
-  }
-
-  async function copyPath(path: string): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(path);
-      say({ kind: "done", title: "Copied the path" });
-    } catch (cause) {
-      console.error("[minimal-git] Could not copy the path", cause);
-      say({ kind: "failed", title: "Could not copy the path", text: path });
     }
   }
 

@@ -12,50 +12,17 @@ import {
 import { dirname, join, relative } from "node:path";
 import { mockHost, mountWorker, type TestWorker } from "orca/testing";
 import { expect, onTestFinished, test, vi } from "vitest";
-import { fakeOrca, fakeSsh } from "../../test/fakePrograms";
 import { initRepo, newPath, openTestRepo, type TestRepo } from "../../test/gitRepo";
-import { MAX_CHANGED_FILES, type ConflictSide, type HistoryAction, type HistoryInput, type Result } from "../protocol";
+import { here, mount, mountOverSsh, repoWith, valueOf } from "../../test/repoWorker";
+import { MAX_CHANGED_FILES, type ConflictSide, type HistoryAction, type HistoryInput } from "../protocol";
 import { localRunner } from "./exec/local";
 import { findInTheWay } from "./git/inTheWay";
 import * as main from "./main";
-
-const here = { workspaceId: "w0" };
 
 /** Where HEAD is now, as a panel sends it with a stash that the user has just confirmed. */
 function placeOf(repo: TestRepo): { head: string; branch: string | null } {
   const name = repo.git("rev-parse", "--abbrev-ref", "HEAD");
   return { head: repo.git("rev-parse", "HEAD"), branch: name === "HEAD" ? null : name };
-}
-
-async function mount(repo: TestRepo, calls: unknown[] = [], refuseOpen = false): Promise<TestWorker> {
-  const workspaces = [{ id: "w0", kind: "worktree", name: "w0", branch: null, path: repo.path, hostId: "local" }];
-  return mountWorker(main, {
-    host: mockHost({
-      results: {
-        "workspace.list": { workspaces, truncated: false },
-        "editor.open": (params: unknown) => {
-          if (refuseOpen) throw new Error("no editor");
-          calls.push(params);
-          return { opened: true };
-        },
-      },
-    }),
-  });
-}
-
-function valueOf<T>(result: Result<T>): T {
-  if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}\n${result.error.detail}`);
-  return result.value;
-}
-
-function repoWith(files: Record<string, string> = { file: "one\n" }): TestRepo {
-  const repo = initRepo();
-  repo.git("config", "user.name", "Ada");
-  repo.git("config", "user.email", "ada@example.com");
-  for (const [name, content] of Object.entries(files)) repo.write(name, content);
-  repo.git("add", ".");
-  repo.commit("first");
-  return repo;
 }
 
 function diverge(repo: TestRepo): { main: string; topic: string } {
@@ -502,7 +469,7 @@ test("a conflicted stash apply stays as unresolved conflicts and keeps the stash
   });
 });
 
-test("conflict.open asks Orca to open the file, and a refused open returns the path", async () => {
+test("file.open asks Orca to open the file, and a refused open returns the path", async () => {
   const repo = repoWith();
   repo.git("switch", "--quiet", "-c", "topic");
   repo.write("file", "topic\n");
@@ -515,14 +482,14 @@ test("conflict.open asks Orca to open the file, and a refused open returns the p
   const worker = await mount(repo, calls);
   const head = repo.git("rev-parse", "HEAD");
   valueOf(await run(worker, "merge", { commit: topic, head }));
-  expect(valueOf(await worker.request("conflict.open", { ...here, path: "file" }))).toEqual({ kind: "opened" });
+  expect(valueOf(await worker.request("file.open", { ...here, path: "file" }))).toEqual({ kind: "opened" });
   expect(calls).toEqual([{ workspaceId: "w0", path: "file" }]);
   expect(valueOf(await resolve(worker, "file", "ours"))).toMatchObject({
     kind: "stopped",
   });
 
-  const refused = await mount(repo, [], true);
-  expect(valueOf(await refused.request("conflict.open", { ...here, path: "file" }))).toMatchObject({
+  const refused = await mount(repo, [], { refuseOpen: true });
+  expect(valueOf(await refused.request("file.open", { ...here, path: "file" }))).toMatchObject({
     kind: "refused",
     path: join(repo.path, "file"),
   });
@@ -578,7 +545,7 @@ test("rejects invalid history, operation, conflict and stash input", async () =>
     ["conflict.resolve", { token: "t", path: "../file" }],
     ["conflict.resolve", { token: "t", path: "/tmp/file" }],
     ["conflict.resolve", { token: "t", path: "file", side: "both" }],
-    ["conflict.open", { path: "a/../../b" }],
+    ["file.open", { path: "a/../../b" }],
     ["stash.save", { message: "wip" }],
     ["stash.save", { message: 1, includeUntracked: false }],
     ["stash.apply", { index: 0, hash: id, head: id, branch: null }],
@@ -2697,24 +2664,6 @@ test("an untracked file inside a submodule does not block a merge that Git would
   expect(contentOf(repo, "sub/build.log")).toBe("output\n");
 });
 
-/** As `mount`, with the repository on an SSH host. Every command goes through a shell of its own there. */
-async function mountOverSsh(repo: TestRepo, calls: unknown[]): Promise<TestWorker> {
-  fakeOrca({ hosts: [{ id: "ssh:t1", name: "build-01" }] });
-  fakeSsh();
-  const workspaces = [{ id: "w0", kind: "worktree", name: "w0", branch: null, path: repo.path, hostId: "ssh:t1" }];
-  return mountWorker(main, {
-    host: mockHost({
-      results: {
-        "workspace.list": { workspaces, truncated: false },
-        "editor.open": (params: unknown) => {
-          calls.push(params);
-          return { opened: true };
-        },
-      },
-    }),
-  });
-}
-
 test("over SSH a merge is resolved, restaged and continued, and a stash is saved, applied and dropped", async () => {
   // Names that a shell or a pathspec could read otherwise.
   const name = "it's $(x) \\ *.txt";
@@ -2735,7 +2684,7 @@ test("over SSH a merge is resolved, restaged and continued, and a stash is saved
   const merge = { commit: topic, head, ref: "refs/heads/topic=x" };
   expect(valueOf(await run(worker, "merge", merge))).toEqual({ kind: "stopped" });
   expect((await readNow(worker)).files.map(({ path }) => path).sort()).toEqual([name, "한글.txt"].sort());
-  expect(valueOf(await worker.request("conflict.open", { ...here, path: "한글.txt" }))).toEqual({ kind: "opened" });
+  expect(valueOf(await worker.request("file.open", { ...here, path: "한글.txt" }))).toEqual({ kind: "opened" });
   expect(calls).toEqual([{ workspaceId: "w0", path: "한글.txt" }]);
   valueOf(await resolve(worker, name, "theirs"));
   valueOf(await resolve(worker, "한글.txt", "ours"));

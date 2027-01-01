@@ -46,6 +46,7 @@ const SHAPES = {
       <path d="M4.5 4.7h1M4.5 11.2h1" />
     </>
   ),
+  minus: <path d="M3.5 8h9" />,
   more: (
     <g fill="currentColor" stroke="none">
       <circle cx="3.5" cy="8" r="1.3" />
