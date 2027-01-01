@@ -217,7 +217,7 @@ async function listMoving(repo: Repo, onto: string, signal?: AbortSignal): Promi
  */
 const KEEP_LINES = ["-c", "commit.cleanup=scissors"];
 /** With `submodule.recurse`, going back overwrites the changes inside of submodules. */
-const NO_RECURSE = ["-c", "submodule.recurse=false"];
+export const NO_RECURSE = ["-c", "submodule.recurse=false"];
 
 /** Otherwise Git leaves the title of a revert to the editor, and commits a placeholder without one. */
 const REVERT_CONFIG = ["-c", "revert.reference=false"];
@@ -410,7 +410,7 @@ function leftConflicts({ conflicts }: OperationSnapshot, stderr: string): Done {
   return { warning: { code: "git_failed", message, detail: toDetail(stderr) } };
 }
 
-async function hasIdentity(repo: Repo, signal?: AbortSignal): Promise<boolean> {
+export async function hasIdentity(repo: Repo, signal?: AbortSignal): Promise<boolean> {
   const read = async (key: string) =>
     (await readGit(repo, ["config", "--get", key], { signal }, ({ exitCode }) => exitCode === 1)).trim();
   const [name, email] = await Promise.all([read("user.name"), read("user.email")]);

@@ -154,7 +154,14 @@ function summarize(files: Map<string, string[]>, conflicts: number): OperationSu
 }
 
 export async function readOperationDetails(repo: Repo, signal?: AbortSignal): Promise<OperationRead> {
-  const operation = await readOperation(repo, signal);
+  return describeOperation(repo, await readOperation(repo, signal), signal);
+}
+
+export async function describeOperation(
+  repo: Repo,
+  operation: OperationSnapshot,
+  signal?: AbortSignal,
+): Promise<OperationRead> {
   const { summary, token, conflicts, isEmpty } = operation;
   const current = operation.current === "" ? undefined : await readHistoryCommit(repo, operation.current, signal);
   const sides = await sideNames(repo, operation, current, signal);

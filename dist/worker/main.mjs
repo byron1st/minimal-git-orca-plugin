@@ -44,6 +44,9 @@ function urlProblem(url) {
 	if (/:.*\s.*@/.test(url)) return "Write a space as %20.";
 	return null;
 }
+/** Whether a file can be staged, or unstaged when it is. A list with `all` leaves out the others. */
+var canMove = ({ kind }) => kind !== "repository" && kind !== "submoduleInside";
+var canDiscard = (section, { kind, isSubmodule }) => !isSubmodule && (section === "unstaged" ? kind === "modified" || kind === "deleted" : section === "untracked" && kind === "added");
 // src/worker/errors.ts
 var MAX_DETAIL_BYTES = 65536;
 /**
@@ -438,6 +441,11 @@ function fitting(items, budget) {
 	let used = 0;
 	const end = items.findIndex((item) => (used += jsonBytes(item) + 1) > budget);
 	return end === -1 ? items.length : end;
+}
+/** The first of `files`, as many as a list in a response takes. */
+function firstPaths(files, budget) {
+	const first = files.slice(0, 500);
+	return first.slice(0, fitting(first, budget));
 }
 /** Linux takes no single argument over 128 KiB, and over SSH the whole command is one. */
 var BATCH_LENGTH = 32768;
@@ -1415,145 +1423,13 @@ async function readLostCommits(repo, { local, remoteBranch }, signal) {
 		...staying
 	], signal);
 }
-// src/worker/git/commit.ts
-var FORMAT = [
-	"%H",
-	"%P",
-	"%an",
-	"%ae",
-	"%at",
-	"%cn",
-	"%ce",
-	"%ct",
-	"%s",
-	"%b"
-];
-/** Even with six bytes of JSON for each character, a message leaves room for the files. */
-var MAX_MESSAGE_LENGTH = 5e4;
-async function readCommit(repo, hash, signal) {
-	const [output, changes] = await Promise.all([readGit(repo, [
-		"log",
-		"-1",
-		"-z",
-		`--format=${FORMAT.join("%x00")}`,
-		"--encoding=UTF-8",
-		"--no-show-signature",
-		hash,
-		"--"
-	], { signal }), readChanges$1(repo, hash, signal)]);
-	if (output === "") throw new AppFailure({
-		code: "git_failed",
-		message: "This is not a commit."
-	}, "the hash names another object");
-	const [id, parents, author, authorEmail, authoredAt, committer, committerEmail, committedAt, subject, body] = output.split("\0");
-	const details = {
-		hash: id,
-		parents: parents ? parents.split(" ") : [],
-		subject: cut(subject),
-		body: cut(body.trimEnd()),
-		author: {
-			name: cut(author),
-			email: cut(authorEmail),
-			at: Number(authoredAt)
-		},
-		committer: {
-			name: cut(committer),
-			email: cut(committerEmail),
-			at: Number(committedAt)
-		}
-	};
-	if (!changes) return {
-		...details,
-		changes
-	};
-	const files = changes.files.slice(0, 500);
-	const fitted = files.slice(0, fitting(files, RESPONSE_BUDGET - jsonBytes(details)));
-	return {
-		...details,
-		changes: {
-			...changes,
-			files: fitted
-		}
-	};
-}
-function cut(text) {
-	return text.length > MAX_MESSAGE_LENGTH ? `${text.slice(0, MAX_MESSAGE_LENGTH)}…` : text;
-}
-async function readChanges$1(repo, hash, signal) {
-	const compare = (...options) => readGit(repo, [
-		"diff-tree",
-		"-r",
-		"-z",
-		"--root",
-		"--no-commit-id",
-		"--diff-merges=first-parent",
-		"--ignore-submodules=none",
-		"--no-ext-diff",
-		"--no-textconv",
-		...options,
-		hash
-	], { signal });
-	try {
-		return summarize$1(parseNumstat(await compare("--numstat", "--find-renames")));
-	} catch (cause) {
-		if (!isMissingObject(cause)) throw cause;
-	}
-	try {
-		return summarize$1((await compare("--name-only", "--no-renames")).split("\0").filter(Boolean).map((path) => ({
-			path,
-			lines: "unknown"
-		})));
-	} catch (cause) {
-		if (!isMissingObject(cause)) throw cause;
-		return null;
-	}
-}
-/**
-* What Git says when GIT_NO_LAZY_FETCH keeps it from fetching an object that a partial clone left out. The words depend
-* on the version: 2.56 says `unable to read tree`.
-*/
-function isMissingObject(cause) {
-	return cause instanceof AppFailure && /from promisor remote|lazy fetching disabled|unable to read (tree|[0-9a-f]{40})/.test(cause.error.detail ?? "");
-}
-/** `added deleted path`, or for a rename `added deleted` and then both paths. Binary files have `-` as numbers. */
-function parseNumstat(output) {
-	const fields = output.split("\0");
-	const files = [];
-	for (let index = 0; fields[index]; index++) {
-		const [, added, deleted, path] = /^(\S+)\t(\S+)\t(.*)$/s.exec(fields[index]) ?? [];
-		const lines = added === "-" ? "binary" : {
-			added: Number(added),
-			deleted: Number(deleted)
-		};
-		if (path) files.push({
-			path,
-			lines
-		});
-		else files.push({
-			oldPath: fields[++index],
-			path: fields[++index],
-			lines
-		});
-	}
-	return files;
-}
-function summarize$1(files) {
-	let added = 0;
-	let deleted = 0;
-	for (const { lines } of files) {
-		if (typeof lines === "string") continue;
-		added += lines.added;
-		deleted += lines.deleted;
-	}
-	return {
-		files,
-		fileCount: files.length,
-		added,
-		deleted
-	};
+// src/worker/git/digest.ts
+/** Stands for a value that is only compared with a later one. */
+function digest(value) {
+	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 // src/worker/git/inTheWay.ts
-/** The mode of a submodule in the index. */
+/** The modes of a submodule and of a symbolic link in the index. */
 var SUBMODULE = "160000";
 var LINK = "120000";
 async function readIndex(repo, signal) {
@@ -1573,13 +1449,23 @@ async function readIndex(repo, signal) {
 		};
 	});
 }
-/** Those of `paths` that are on disk. With an index that does not exist, Git lists every file as untracked. */
-async function onDisk(repo, paths, signal) {
-	const env = {
-		...LITERAL_PATHS,
-		GIT_INDEX_FILE: `${repo.gitDir}/minimal-git-no-index`
-	};
-	return (await mapBatches(paths, (batch) => readGit(repo, [
+/** Whether Git was told that the disk ignores upper and lower case. */
+async function ignoresCase(repo, signal) {
+	return (await readGit(repo, [
+		"config",
+		"--type=bool",
+		"--get",
+		"core.ignoreCase"
+	], { signal }, ({ exitCode }) => exitCode === 1)).trim() === "true";
+}
+/**
+* What is on disk at `paths` or inside of them. With an index that does not exist, Git lists every file as untracked,
+* and another repository with a slash at the end. `inAnyCase` also finds what differs only in upper and lower case.
+*/
+async function onDisk(repo, paths, signal, inAnyCase = false) {
+	const env = { GIT_INDEX_FILE: `${repo.gitDir}/minimal-git-no-index` };
+	const magic = inAnyCase ? ":(icase,literal)" : ":(literal)";
+	return (await mapBatches(paths.map((path) => magic + path), (batch) => readGit(repo, [
 		"ls-files",
 		"--others",
 		"-z",
@@ -1617,24 +1503,31 @@ async function findHiddenEdits(repo, index, written, signal) {
 	});
 	return [...links.flat(), ...edited.flat()];
 }
-/** Whether `path` is still a link with this hash. `hash-object` would read what it points to. */
-async function isLinkTo(repo, path, hash, signal) {
+/** Whether `path` is still a link with this hash. */
+var isLinkTo = async (repo, path, hash, signal) => await readLinkHash(repo, path, signal) === hash;
+/** What the hash of a link on disk would be, or null when there is no link. `hash-object` reads what it points to. */
+async function readLinkHash(repo, path, signal) {
 	const options = [
 		"--no-index",
 		"--no-ext-diff",
 		"--no-color",
 		"--full-index"
 	];
-	const isDifferent = ({ exitCode }) => exitCode === 1;
-	const output = await readGit(repo, [
-		"diff",
-		...options,
-		"--",
-		"/dev/null",
-		path
-	], { signal }, isDifferent);
-	return output.includes(`\nnew file mode ${LINK}\n`) && output.includes(`..${hash}\n`);
+	const isRead = ({ exitCode }) => exitCode === 1;
+	for (const other of ["/dev/null", `${repo.commonDir}/objects/info`]) {
+		const output = await readGit(repo, [
+			"diff",
+			...options,
+			"--",
+			other,
+			path
+		], { signal }, isRead);
+		const [, hash] = LINK_DIFF.exec(output) ?? [];
+		if (hash) return hash;
+	}
+	return null;
 }
+var LINK_DIFF = new RegExp(`^new file mode ${LINK}\\nindex 0+\\.\\.(\\w+)$`, "m");
 var HIDDEN_EDITS = "Git was told not to look at these files (assume-unchanged), so it would overwrite the edits in them without a word. Keep a copy, or run git update-index --no-assume-unchanged on them and commit or stash the edits. Nothing was changed.";
 /** For an abort or a skip: a stash fails while there are conflicts, and a commit would go with the operation. */
 var HIDDEN_EDITS_ON_RESET = "Git was told not to look at these files (assume-unchanged), and it would overwrite the edits in them without a word. Copy the files to another place. Then run git update-index --no-assume-unchanged and git checkout -- on them in a terminal, and try again. Nothing was changed.";
@@ -1652,9 +1545,9 @@ function refuseFiles(files, message) {
 * What a command would overwrite on disk that writes the files `written`: what is at one of the paths, inside of one, or
 * in the place of a folder around one. `ignored` is for a command that refuses to overwrite any other file, and
 * `everything` for one that needs an empty place: that finds tracked files and empty folders too. A disk that ignores
-* upper and lower case has the same place for `a` and `A`.
+* upper and lower case has the same place for `a` and `A`; `inAnyCase` takes them for the same on every disk.
 */
-async function findInTheWay(repo, written, what, signal, known) {
+async function findInTheWay(repo, written, what, signal, known, inAnyCase = false) {
 	const paths = [...written];
 	if (paths.length === 0) return [];
 	const isAll = what === "everything";
@@ -1667,19 +1560,13 @@ async function findInTheWay(repo, written, what, signal, known) {
 		env
 	})).split("\0").filter(Boolean);
 	const others = ["--others", ...isAll ? [] : ["--ignored", "--exclude-standard"]];
-	const [top, tracked, deleted, ignoreCase] = await Promise.all([
+	const [top, tracked, deleted, isFolded] = await Promise.all([
 		list([...others, "--directory"]),
 		isAll ? known?.tracked ?? list(["--cached"]) : [],
 		isAll ? known?.deleted ?? list(["--deleted"]) : [],
-		readGit(repo, [
-			"config",
-			"--type=bool",
-			"--get",
-			"core.ignoreCase"
-		], { signal }, ({ exitCode }) => exitCode === 1)
+		inAnyCase || ignoresCase(repo, signal)
 	]);
-	const isFolded = ignoreCase.trim() === "true";
-	const fold = (path) => isFolded ? path.normalize("NFC").toLowerCase() : path;
+	const fold = (path) => isFolded ? foldName(path) : path;
 	const exact = new Set(paths.map(fold));
 	const around = new Set([...exact].flatMap(foldersOf));
 	const isInside = (path) => foldersOf(path).some((folder) => exact.has(folder));
@@ -1711,16 +1598,13 @@ async function findInTheWay(repo, written, what, signal, known) {
 	const empty = [...folders, ...deeper.flat().filter(isFolder).map(withoutSlash)].filter((path) => !named.has(path) && (exact.has(fold(path)) || isInside(fold(path))));
 	return [.../* @__PURE__ */ new Set([...files, ...empty])];
 }
+/** The same for two names that a disk can take for one: it can ignore upper and lower case, and how accents are written. */
+var foldName = (path) => path.normalize("NFC").toLowerCase();
 var withoutSlash = (path) => path.replace(/\/$/, "");
 /** The folders around a path, from the outermost one. */
 function foldersOf(path) {
 	const parts = path.split("/");
 	return parts.slice(1).map((_, index) => parts.slice(0, index + 1).join("/"));
-}
-// src/worker/git/digest.ts
-/** Stands for a value that is only compared with a later one. */
-function digest(value) {
-	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 // src/worker/git/status.ts
 var CONFLICT = {
@@ -1736,7 +1620,7 @@ var CONFLICT = {
 async function readStatus(repo, signal) {
 	const output = await readGit(repo, [
 		"-c",
-		"status.showUntrackedFiles=normal",
+		"status.showUntrackedFiles=all",
 		"-c",
 		"status.renames=false",
 		"status",
@@ -1747,29 +1631,41 @@ async function readStatus(repo, signal) {
 	], { signal });
 	let commit = "";
 	let name = "";
-	let untrackedFiles = 0;
+	const untracked = [];
 	const conflicts = [];
 	const tracked = [];
-	for (const record of output.split("\0")) if (record.startsWith("# branch.oid ")) commit = record.slice(13);
+	const records = output.split("\0");
+	for (const record of records) if (record.startsWith("# branch.oid ")) commit = record.slice(13);
 	else if (record.startsWith("# branch.head ")) name = record.slice(14);
-	else if (record.startsWith("? ")) untrackedFiles++;
+	else if (record.startsWith("? ")) untracked.push(record.slice(2));
 	else if (record.startsWith("1 ")) {
-		const isSubmodule = record[5] === "S";
+		const [, [staged, unstaged], sub, head, index, disk, , hash] = record.split(" ", 8);
+		const isSubmodule = sub.startsWith("S");
 		tracked.push({
 			path: porcelainPath(record, 8),
-			isUnstaged: record[3] !== ".",
+			staged,
+			unstaged,
+			modes: {
+				head,
+				index,
+				disk
+			},
+			hash,
+			hasNewCommit: sub[1] === "C",
+			isUnstaged: unstaged !== ".",
 			isSubmodule,
-			isSubmoduleOnly: isSubmodule && record[2] === "."
+			isSubmoduleOnly: isSubmodule && staged === "."
 		});
 	} else if (record.startsWith("u ")) conflicts.push({
 		path: porcelainPath(record, 10),
 		kind: CONFLICT[record.slice(2, 4)] ?? "bothModified"
 	});
 	const rest = {
-		changedFiles: untrackedFiles + conflicts.length + tracked.length,
-		untrackedFiles,
+		changedFiles: untracked.length + conflicts.length + tracked.length,
+		untracked,
 		conflicts,
-		tracked
+		tracked,
+		files: digest(records.filter((record) => !record.startsWith("# ")))
 	};
 	if (commit === "(initial)") return {
 		head: {
@@ -1883,7 +1779,7 @@ async function readOperation(repo, signal) {
 	const [status, files] = await Promise.all([readStatus(repo, signal), readStateFiles(repo, signal)]);
 	const { conflicts, tracked, head } = status;
 	const lineOf = (file) => files.get(file)?.[0] ?? "";
-	const summary = summarize(files, conflicts.length);
+	const summary = summarize$1(files, conflicts.length);
 	const rebased = {
 		commit: lineOf("rebase-merge/stopped-sha") || lineOf("rebase-apply/original-commit"),
 		branch: (lineOf("rebase-merge/head-name") || lineOf("rebase-apply/head-name")).replace(/^refs\/heads\//, "")
@@ -1921,7 +1817,7 @@ function currentOf(summary, files, { conflicts, isClean, commit }) {
 	const isBetween = isClean ? files.has("rebase-merge/amend") || !hasMessage : files.has("rebase-merge/amend") && !hasMessage;
 	return isMergeBackend && conflicts === 0 && isBetween ? "" : commit;
 }
-function summarize(files, conflicts) {
+function summarize$1(files, conflicts) {
 	const lineOf = (file) => files.get(file)?.[0] ?? "";
 	const numberOf = (file) => {
 		const number = Number(lineOf(file));
@@ -1980,7 +1876,9 @@ function summarize(files, conflicts) {
 	} : null;
 }
 async function readOperationDetails(repo, signal) {
-	const operation = await readOperation(repo, signal);
+	return describeOperation(repo, await readOperation(repo, signal), signal);
+}
+async function describeOperation(repo, operation, signal) {
 	const { summary, token, conflicts, isEmpty } = operation;
 	const current = operation.current === "" ? void 0 : await readHistoryCommit(repo, operation.current, signal);
 	const sides = await sideNames(repo, operation, current, signal);
@@ -2202,7 +2100,7 @@ async function readPlace(repo, signal) {
 */
 async function runHistory(repo, { argv, env, stdin, arriving, refs = [], noBefore }, deadline) {
 	const { cwd } = repo;
-	const [before] = await Promise.all([noBefore ? null : readChanges(repo).catch(() => null), arriving && keepSubmodules(repo, arriving, deadline)]);
+	const [before] = await Promise.all([noBefore ? null : readChanges$1(repo).catch(() => null), arriving && keepSubmodules(repo, arriving, deadline)]);
 	if (refs.length > 0) {
 		const options = {
 			cwd,
@@ -2300,7 +2198,7 @@ async function explainFailure(repo, { failure, stderr, before }) {
 	}, failure.message);
 	const isEarly = /index\.lock': File exists|cannot switch branch while|have not concluded your/.test(stderr);
 	if (unsettled || isEarly) return failure;
-	const after = await readChanges(repo).catch(() => null);
+	const after = await readChanges$1(repo).catch(() => null);
 	if (before !== null && after === before) return failure;
 	return new AppFailure({
 		code: "git_failed",
@@ -2309,7 +2207,7 @@ async function explainFailure(repo, { failure, stderr, before }) {
 	}, `${failure.message}, with some files changed`);
 }
 /** What `git status` lists, only to compare it. */
-var readChanges = (repo) => readGit(repo, [
+var readChanges$1 = (repo) => readGit(repo, [
 	"status",
 	"--porcelain",
 	"-z",
@@ -2387,437 +2285,6 @@ var firstOf = (files) => ({
 	files: files.slice(0, 500),
 	...files.length > 500 && { filesTruncated: true }
 });
-// src/worker/git/conflicts.ts
-/** The sides that have the file. */
-var VERSIONS = {
-	bothModified: ["ours", "theirs"],
-	bothAdded: ["ours", "theirs"],
-	deletedByThem: ["ours"],
-	addedByUs: ["ours"],
-	deletedByUs: ["theirs"],
-	addedByThem: ["theirs"],
-	bothDeleted: []
-};
-/** Marks a file resolved: as it is on disk, or with the version of one side. */
-async function resolveConflict(repo, { token, path, side }, limits) {
-	return changeFiles(repo, limits, async () => {
-		const before = await readOperation(repo, limits.signal);
-		const conflict = before.conflicts.find((file) => file.path === path);
-		if (before.token !== token || !conflict) return { kind: "moved" };
-		const git = async (argv, deadline) => {
-			const { failure } = await runHistory(repo, {
-				argv,
-				env: LITERAL_PATHS,
-				noBefore: true
-			}, deadline);
-			if (failure) throw failure;
-		};
-		const run = (argv, deadline) => git([
-			...argv,
-			"--",
-			path
-		], deadline);
-		const add = (deadline) => run(["add", "--force"], deadline);
-		const versions = VERSIONS[conflict.kind];
-		if (side === void 0) await add(limits.deadline);
-		else if (side === "delete" && versions.length < 2) await run(["rm", "--quiet"], limits.deadline);
-		else {
-			const version = side === "keep" && versions.length === 1 ? versions[0] : versions.find((each) => each === side);
-			if (!version) throw new AppFailure({
-				code: "git_failed",
-				message: "This file has no such version to choose. Nothing was changed."
-			}, `no ${side} for ${conflict.kind}`);
-			const commit = await readSubmoduleSide(repo, path, version, limits.signal);
-			if (commit !== null) await git([
-				"update-index",
-				"--add",
-				"--cacheinfo",
-				`${SUBMODULE},${commit},${path}`
-			], limits.deadline);
-			else {
-				await run([
-					"checkout",
-					"--quiet",
-					`--${version}`
-				], limits.deadline);
-				await add(1e400);
-			}
-		}
-		return { kind: (await afterChange(readOperation(repo))).summary ? "stopped" : "done" };
-	});
-}
-/** The commit that a side of a conflict has for a submodule, or null when that side has a file there. */
-async function readSubmoduleSide(repo, path, version, signal) {
-	const output = await readGit(repo, [
-		"ls-files",
-		"--stage",
-		"-z",
-		"--",
-		path
-	], {
-		signal,
-		env: LITERAL_PATHS
-	});
-	const stage = version === "ours" ? "2" : "3";
-	const entry = output.split("\0").map((record) => record.split("	")[0].split(" ")).find(([, , at]) => at === stage);
-	return entry && entry[0] === "160000" ? entry[1] : null;
-}
-// src/worker/git/refs.ts
-var FIELDS = [
-	"%(refname)",
-	"%(objectname)",
-	"%(objecttype)",
-	"%(*objectname)",
-	"%(*objecttype)",
-	"%(upstream)",
-	"%(upstream:remotename)",
-	"%(upstream:remoteref)",
-	"%(creatordate:unix)"
-];
-/**
-* Reads all branches and tags, newest first. Counting ahead and behind walks the history of every branch, so it
-* happens only with `track`; without it the counts are 0 and `gone` is false.
-*/
-async function readRefs(repo, { track }, signal) {
-	const output = await readGit(repo, [
-		"for-each-ref",
-		"--sort=refname",
-		"--sort=-creatordate",
-		`--format=${(track ? [...FIELDS, "%(upstream:track,nobracket)"] : FIELDS).join("%00")}`,
-		"refs/heads",
-		"refs/remotes",
-		"refs/tags"
-	], { signal });
-	const refs = {
-		branches: [],
-		remoteBranches: [],
-		tags: []
-	};
-	const nestedTags = [];
-	for (const line of output.split("\n").filter(Boolean)) {
-		const [ref, objectId, type, peeledId, peeledType, upstream, remote, remoteRef, date, counts = ""] = line.split("\0");
-		const at = date === "" ? null : Number(date);
-		if (ref.startsWith("refs/heads/")) {
-			const branch = {
-				name: ref.slice(11),
-				commit: objectId,
-				at
-			};
-			if (upstream) branch.upstream = parseUpstream(upstream, remote, remoteRef, counts);
-			refs.branches.push(branch);
-		} else if (ref.startsWith("refs/remotes/")) refs.remoteBranches.push({
-			path: ref.slice(13),
-			commit: objectId,
-			at
-		});
-		else {
-			const commit = type === "commit" ? objectId : peeledType === "commit" ? peeledId : null;
-			const tag = {
-				name: ref.slice(10),
-				objectId,
-				commit,
-				at
-			};
-			if (peeledType === "tag") nestedTags.push(tag);
-			refs.tags.push(tag);
-		}
-	}
-	if (nestedTags.length > 0) await peelNestedTags(repo, nestedTags, signal);
-	return refs;
-}
-/** The name of an upstream as the panel knows it, from its full name on the remote. */
-var upstreamBranch = (remoteRef) => remoteRef.replace(/^refs\/heads\//, "");
-function parseUpstream(ref, remote, remoteRef, counts) {
-	return {
-		remote: maskUrl(remote),
-		branch: upstreamBranch(remoteRef),
-		ref,
-		gone: counts === "gone",
-		ahead: Number(/ahead (\d+)/.exec(counts)?.[1] ?? 0),
-		behind: Number(/behind (\d+)/.exec(counts)?.[1] ?? 0)
-	};
-}
-/** Before Git 2.45, `for-each-ref` looks only one step into a tag of a tag. */
-async function peelNestedTags(repo, tags, signal) {
-	(await readGit(repo, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
-		signal,
-		stdin: tags.map(({ objectId }) => `${objectId}^{commit}\n`).join("")
-	})).split("\n").forEach((line, index) => {
-		const [commit, type] = line.split(" ");
-		if (type === "commit") tags[index].commit = commit;
-	});
-}
-/** Splits `origin/feature/x` into remote and branch. A remote name can contain `/`, so the longest match wins. */
-function splitRemotePath(path, remotes) {
-	const remote = remotes.filter((name) => path.startsWith(`${name}/`)).sort((a, b) => b.length - a.length)[0] ?? path.split("/", 1)[0];
-	return {
-		remote,
-		branch: path.slice(remote.length + 1)
-	};
-}
-// src/worker/git/config.ts
-async function readEntries(repo, signal) {
-	const read = async (...options) => (await readGit(repo, [
-		"config",
-		...options,
-		"--show-origin",
-		"-z",
-		"--list"
-	], { signal })).split("\0").slice(0, -1);
-	const [all, own] = await Promise.all([read("--show-scope"), read("--local", "--no-includes")]);
-	const [ownFile] = own;
-	const entries = [];
-	for (let index = 0; index + 2 < all.length; index += 3) {
-		const [scope, file, text] = all.slice(index, index + 3);
-		const end = text.indexOf("\n");
-		entries.push({
-			key: end === -1 ? text : text.slice(0, end),
-			value: end === -1 ? null : text.slice(end + 1),
-			origin: originOf(scope, file, ownFile)
-		});
-	}
-	return entries;
-}
-function originOf(scope, file, ownFile) {
-	const path = file.replace(/^file:/, "");
-	switch (scope) {
-		case "local": return file === ownFile ? { scope: "repository" } : {
-			scope: "include",
-			file: path
-		};
-		case "worktree":
-		case "global":
-		case "system": return {
-			scope,
-			file: path
-		};
-		default: return { scope: "command" };
-	}
-}
-function byKeyOf(entries) {
-	const byKey = /* @__PURE__ */ new Map();
-	for (const entry of entries) byKey.set(entry.key, [...byKey.get(entry.key) ?? [], entry]);
-	return byKey;
-}
-var isOwn = ({ origin }) => origin.scope === "repository";
-async function readSettings(repo, signal) {
-	const [entries, refs] = await Promise.all([readEntries(repo, signal), readGit(repo, [
-		"for-each-ref",
-		"--format=%(refname)%00%(upstream)",
-		"refs/heads",
-		"refs/remotes"
-	], { signal })]);
-	const byKey = byKeyOf(entries);
-	const setting = (key) => describeSetting(key, byKey.get(key) ?? []);
-	const settings = {
-		"user.name": setting("user.name"),
-		"user.email": setting("user.email"),
-		"commit.gpgsign": setting("commit.gpgsign"),
-		"gpg.format": setting("gpg.format"),
-		"user.signingkey": setting("user.signingkey")
-	};
-	const remotes = remoteNames([...byKey.keys()]).map((name) => describeRemote(name, byKey));
-	const tracking = new Map(refs.split("\n").flatMap((line) => {
-		const [ref, upstream] = line.split("\0");
-		return ref ? [[ref, upstream]] : [];
-	}));
-	const branches = [...tracking].flatMap(([ref, upstream]) => {
-		if (!ref.startsWith("refs/heads/")) return [];
-		return describeBranch(ref.slice(11), byKey, upstream !== "" && tracking.has(upstream));
-	});
-	const kept = branches.slice(0, fitting(branches, RESPONSE_BUDGET - jsonBytes([settings, remotes])));
-	return {
-		settings,
-		remotes,
-		branches: kept,
-		branchesTruncated: kept.length < branches.length
-	};
-}
-function describeSetting(key, entries) {
-	const last = entries.at(-1);
-	const own = entries.filter(isOwn).map(({ value }) => value);
-	if (!last) return {
-		value: null,
-		origin: null,
-		own,
-		isReadOnly: false,
-		isInvalid: false
-	};
-	const { origin } = last;
-	const value = key === "commit.gpgsign" ? readBoolean(last.value) : last.value;
-	return {
-		value,
-		origin,
-		own,
-		isReadOnly: [
-			"include",
-			"worktree",
-			"command"
-		].includes(origin.scope),
-		isInvalid: !isAllowed(key, value)
-	};
-}
-/** `true` or `false` as Git understands the value, or the value itself when it does not. */
-function readBoolean(value) {
-	if (value === null || /^(true|yes|on)$/i.test(value)) return "true";
-	if (/^(false|no|off|)$/i.test(value)) return "false";
-	const number = /^\s*[+-]?(0x[\da-f]+|\d+)[kmg]?$/i.exec(value);
-	return number ? String(Number(number[1]) !== 0) : value;
-}
-/** Whether Git can use the value. */
-function isAllowed(key, value) {
-	if (key === "commit.gpgsign") return value === "true" || value === "false";
-	return value !== null && (key !== "gpg.format" || SIGNING_FORMATS.some((format) => format === value));
-}
-function describeRemote(name, byKey) {
-	const read = (key) => byKey.get(`remote.${name}.${key}`) ?? [];
-	const [urls, pushUrls] = [read("url"), read("pushurl")].map((entries) => entries.flatMap(({ value }) => value ? [maskUrl(value)] : []));
-	const origin = read("url").find((entry) => !isOwn(entry))?.origin ?? null;
-	return {
-		name,
-		urls,
-		pushUrls,
-		isMasked: read("url").some(({ value }) => value !== null && maskUrl(value) !== value),
-		canChangeUrl: origin === null && read("url").length === 1,
-		origin
-	};
-}
-function describeBranch(name, byKey, isThere) {
-	const [remotes, merges] = ["remote", "merge"].map((key) => byKey.get(`branch.${name}.${key}`) ?? []);
-	const [remote, merge] = [remotes, merges].map((entries) => entries.at(-1)?.value);
-	const upstream = remote && merge ? {
-		remote: maskUrl(remote),
-		branch: upstreamBranch(merge)
-	} : null;
-	const isReadOnly = name === "HEAD" || remotes.length > 1 || merges.length > 1 || ![...remotes, ...merges].every(isOwn);
-	return {
-		name,
-		upstream,
-		isGone: upstream !== null && !isThere,
-		isReadOnly
-	};
-}
-/** Whether two things are the same as far as JSON can tell. Both have to be made in the same way. */
-var isSame = (one, other) => JSON.stringify(one) === JSON.stringify(other);
-/** Sets a value in the config file of the repository, or removes it from there, if that still has what the user saw. */
-async function writeSetting(repo, { key, seen, value }, limits) {
-	return changeRepo(repo, limits, async () => {
-		const { own, isReadOnly } = describeSetting(key, byKeyOf(await readEntries(repo, limits.signal)).get(key) ?? []);
-		if (isReadOnly || !isSame(own, seen)) return { kind: "moved" };
-		const wanted = value === null ? [] : [value];
-		if (isSame(own, wanted)) return { kind: "changed" };
-		return {
-			kind: "changed",
-			...await runSteps(repo, [
-				"config",
-				"--local",
-				...value === null ? ["--unset-all", key] : [
-					"--replace-all",
-					"--",
-					key,
-					value
-				]
-			], limits, { isDone: ({ settings }) => isSame(settings[key].own, wanted) })
-		};
-	});
-}
-/** Makes a local branch follow a remote one, or nothing, if it still follows what the user saw. */
-async function followBranch(repo, { name, seen, upstream }, limits) {
-	const { signal } = limits;
-	return changeRepo(repo, limits, async () => {
-		await requireValidName(repo, "branch", name, signal);
-		const [entries, found] = await Promise.all([readEntries(repo, signal), findRef(repo, `refs/heads/${name}`, signal)]);
-		const branch = describeBranch(name, byKeyOf(entries), true);
-		if (!found || branch.isReadOnly || !isSame(branch.upstream, seen)) return { kind: "moved" };
-		if (upstream === null) {
-			if (seen === null) return { kind: "changed" };
-			return {
-				kind: "changed",
-				...await runSteps(repo, [
-					"branch",
-					"--unset-upstream",
-					"--",
-					name
-				], limits, { isDone: ({ branches }) => branches.find((each) => each.name === name)?.upstream === null })
-			};
-		}
-		const path = `${upstream.remote}/${upstream.branch}`;
-		await requireValidName(repo, "branch", path, signal);
-		if (!await findRef(repo, `refs/remotes/${path}`, signal)) throw new AppFailure({
-			code: "git_failed",
-			message: `${path} does not exist anymore.`
-		}, "no such remote branch");
-		return {
-			kind: "changed",
-			...await runSteps(repo, [
-				"branch",
-				`--set-upstream-to=refs/remotes/${path}`,
-				"--",
-				name
-			], limits, { isDone: () => false })
-		};
-	});
-}
-/**
-* Runs a Git command that can change the settings and remote branches in several steps. When it fails, this finds out
-* what it has done until then. `isDone` tells whether all that matters is done. `url` is one that Git could print with a
-* password in it.
-*/
-async function runSteps(repo, argv, { deadline }, { isDone, url }) {
-	const mask = (text) => toDetail(url === void 0 ? text : text.replaceAll(url, () => maskUrl(url)));
-	const before = await readRaw(repo);
-	try {
-		const notes = await writeGit(repo, argv, { deadline });
-		if (argv[0] === "config" || !/^(warning|error|Note): /m.test(notes)) return {};
-		return { warning: {
-			code: "git_failed",
-			message: "Git did it, but it also printed a message.",
-			detail: mask(notes)
-		} };
-	} catch (cause) {
-		if (!(cause instanceof AppFailure)) throw cause;
-		const { code, message, detail: output, unsettled } = cause.error;
-		const detail = output && mask(output);
-		const error = {
-			...cause.error,
-			detail
-		};
-		const failure = new AppFailure(error, cause.message, cause.interrupted);
-		const now = await Promise.all([readRaw(repo), readSettings(repo)]).catch(() => null);
-		if (!now) throw new AppFailure({
-			...error,
-			unsettled: true
-		}, `${cause.message}, and the settings are unreadable`);
-		const [after, settings] = now;
-		if (unsettled) {
-			if (!isDone(settings)) throw failure;
-			return { warning: {
-				code,
-				message: `Nobody saw how Git ended, but the settings show that it is done. ${message}`,
-				detail
-			} };
-		}
-		if (after === before) throw failure;
-		if (isDone(settings)) return { warning: {
-			...error,
-			message: `Git did not finish all of it. ${error.message}`
-		} };
-		throw new AppFailure({
-			...error,
-			message: `${error.message} It had done a part before that.`
-		}, cause.message);
-	}
-}
-/** The config file and the remote branches, only to compare them. */
-async function readRaw(repo) {
-	return (await Promise.all([readGit(repo, [
-		"config",
-		"--local",
-		"--no-includes",
-		"--list",
-		"-z"
-	]), readGit(repo, ["for-each-ref", "refs/remotes"])])).join("\0\0");
-}
 // src/worker/git/written.ts
 /**
 * The paths that a history action can write, also those that it only writes on the way. More than it will write do no
@@ -3640,6 +3107,1278 @@ async function readMarkers(repo, signal) {
 		env: LITERAL_PATHS
 	}, ({ exitCode }) => exitCode === 1))).flatMap((output) => output.split("\0").filter(Boolean));
 }
+// src/worker/git/changes.ts
+async function readChangeList(repo, signal) {
+	const snapshot = await readOperation(repo, signal);
+	const { status, summary } = snapshot;
+	const [changes, operation] = await Promise.all([listChanges(repo, status, signal), isBusy(summary) ? describeOperation(repo, snapshot, signal) : null]);
+	let budget = RESPONSE_BUDGET - jsonBytes(operation);
+	const listOf = (section) => {
+		const all = changes.filter((change) => change.section === section).map(({ entry }) => entry);
+		const first = all.slice(0, 500);
+		const files = first.slice(0, fitting(first, budget));
+		budget -= jsonBytes(files);
+		return {
+			files,
+			count: all.length,
+			movable: all.filter(canMove).length
+		};
+	};
+	const sections = {
+		staged: listOf("staged"),
+		unstaged: listOf("unstaged"),
+		untracked: listOf("untracked")
+	};
+	return {
+		token: tokenOf(status),
+		total: status.changedFiles - changes.filter(({ entry }) => entry.kind === "renamed").length,
+		sections,
+		operation,
+		conflicts: status.conflicts.length
+	};
+}
+/** Stands for what a commit would have in it. */
+var tokenOf = ({ head, tracked }) => digest([head, stagedOf(tracked).map(({ path, staged, modes, hash }) => [
+	path,
+	staged,
+	modes.head,
+	modes.index,
+	hash
+])]);
+var stagedOf = (tracked) => tracked.filter(({ staged }) => staged !== ".");
+async function listChanges(repo, status, signal) {
+	const staged = stagedOf(status.tracked);
+	const renames = await readRenames(repo, staged, signal);
+	const isMoved = new Set(renames.values());
+	const goneIntended = await readGoneIntended(repo, status, signal);
+	return [
+		...staged.filter(({ path }) => !isMoved.has(path)).map((tracked) => {
+			const from = renames.get(tracked.path);
+			return {
+				section: "staged",
+				entry: from === void 0 ? stagedEntry(tracked) : {
+					path: tracked.path,
+					kind: "renamed",
+					from
+				},
+				tracked
+			};
+		}),
+		...status.tracked.filter(({ unstaged }) => unstaged !== ".").map((tracked) => unstagedChange(tracked, goneIntended)),
+		...status.untracked.map((path) => {
+			return {
+				section: "untracked",
+				entry: path.endsWith("/") ? {
+					path: path.slice(0, -1),
+					kind: "repository"
+				} : {
+					path,
+					kind: "added"
+				}
+			};
+		})
+	];
+}
+/** The new and the old path of files whose contents did not change. Finding others would need the contents. */
+async function readRenames(repo, staged, signal) {
+	const has = (letter) => staged.some((file) => file.staged === letter);
+	if (!has("A") || !has("D")) return /* @__PURE__ */ new Map();
+	const fields = (await readGit(repo, [
+		"diff",
+		"--cached",
+		...[
+			"--name-status",
+			"-z",
+			"--find-renames=100%",
+			"--ignore-submodules=none",
+			"--no-ext-diff"
+		]
+	], { signal })).split("\0");
+	const renames = /* @__PURE__ */ new Map();
+	for (let at = 0; at + 1 < fields.length; at += fields[at].startsWith("R") ? 3 : 2) if (fields[at].startsWith("R")) renames.set(fields[at + 2], fields[at + 1]);
+	return renames;
+}
+/** The hash of an empty file, with SHA-1 and with SHA-256. */
+var EMPTY = /^(e69de29bb2d1d6434b8b29ae775ad8c2e48c5391|473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813)$/;
+/**
+* The files that were added with `--intent-to-add` and are gone from the disk. `git status` lists them like an empty
+* file of the last commit.
+*/
+async function readGoneIntended(repo, { head, tracked }, signal) {
+	const paths = tracked.filter(({ staged, unstaged, hash }) => staged === "." && unstaged === "D" && EMPTY.test(hash)).map(({ path }) => path);
+	if (paths.length === 0 || head.kind === "unborn") return new Set(paths);
+	const lists = await mapBatches(paths, (batch) => readGit(repo, [
+		"ls-tree",
+		"-z",
+		"--name-only",
+		head.commit,
+		"--",
+		...batch
+	], { signal }));
+	const committed = new Set(lists.flatMap((list) => list.split("\0")));
+	return new Set(paths.filter((path) => !committed.has(path)));
+}
+function stagedEntry({ path, staged, modes }) {
+	const kind = staged === "D" ? "deleted" : staged === "A" ? "added" : "modified";
+	if (kind === "modified" && modes.head === "160000" && modes.index === "160000") return {
+		path,
+		kind: "submodule"
+	};
+	const isSubmodule = modes.head === "160000" || modes.index === "160000";
+	return {
+		path,
+		kind,
+		...isSubmodule && { isSubmodule }
+	};
+}
+function unstagedChange(tracked, goneIntended) {
+	const { path, unstaged, modes, isSubmodule, hasNewCommit } = tracked;
+	if (unstaged === "A") return {
+		section: "untracked",
+		entry: {
+			path,
+			kind: "added"
+		},
+		tracked
+	};
+	if (goneIntended.has(path)) return {
+		section: "untracked",
+		entry: {
+			path,
+			kind: "deleted"
+		},
+		tracked
+	};
+	const entryOf = () => {
+		if (modes.index !== "160000" && modes.disk === "160000") return {
+			path,
+			kind: "repository"
+		};
+		if (unstaged === "D") return {
+			path,
+			kind: "deleted",
+			...modes.index === "160000" && { isSubmodule: true }
+		};
+		if (modes.index === "160000" && modes.disk !== "160000") return {
+			path,
+			kind: "modified",
+			isSubmodule: true
+		};
+		if (isSubmodule) return {
+			path,
+			kind: hasNewCommit ? "submodule" : "submoduleInside"
+		};
+		return {
+			path,
+			kind: "modified"
+		};
+	};
+	return {
+		section: "unstaged",
+		entry: entryOf(),
+		tracked
+	};
+}
+/** Those of the changes that the user has picked and that are still there. */
+function pickedOf(changes, { files, all }) {
+	const keyOf = (section, path) => `${section}\0${path}`;
+	const keys = new Set(files.map(({ section, path }) => keyOf(section, path)));
+	return changes.filter(({ section, entry }) => all.includes(section) || keys.has(keyOf(section, entry.path)));
+}
+/** Puts what is on disk of the picked files into the index. */
+function stageFiles(repo, pick, limits) {
+	return changeFiles(repo, limits, async () => {
+		const { summary, status } = await readOperation(repo, limits.signal);
+		if (isBusy(summary)) return { kind: "busy" };
+		const changes = (await listChanges(repo, status, limits.signal)).filter(({ section }) => section !== "staged");
+		const picked = pickedOf(changes, pick).filter(({ entry }) => canMove(entry));
+		if (picked.length === 0) return { kind: "moved" };
+		const [kept, moved] = splitBy(picked, isOnlyCopyOfNew);
+		refuseOverlap(changes, moved, kept);
+		const [gone, present] = splitBy(moved, ({ entry }) => entry.kind === "deleted");
+		const command = [
+			...NO_RECURSE,
+			"update-index",
+			"-z"
+		];
+		const spelled = await spellFolders(repo, pathsOf(present), limits.signal);
+		await runOnPaths(repo, {
+			argv: [
+				...command,
+				"--add",
+				"--remove",
+				"--replace",
+				"--stdin"
+			],
+			stdin: spelled.join("\0")
+		}, limits.deadline);
+		await runOnPaths(repo, {
+			argv: [
+				...command,
+				"--force-remove",
+				"--stdin"
+			],
+			stdin: pathsOf(gone).join("\0")
+		}, present.length > 0 ? 1e400 : limits.deadline);
+		return {
+			kind: "done",
+			...keptOf(kept)
+		};
+	});
+}
+/**
+* Gives the folders of new files the spelling that they have in the index, when the disk ignores upper and lower case.
+* `git add` does the same. Otherwise a clone on another disk would have two folders.
+*/
+async function spellFolders(repo, paths, signal) {
+	if (!await ignoresCase(repo, signal)) return paths;
+	const exact = new Set((await readIndex(repo, signal)).flatMap(({ path }) => foldersOf(path)));
+	const known = new Map([...exact].map((folder) => [foldName(folder), folder]));
+	return paths.map((path) => {
+		const folder = foldersOf(path).findLast((each) => known.has(foldName(each)));
+		if (folder === void 0 || exact.has(folder)) return path;
+		return `${known.get(foldName(folder))}${path.slice(folder.length)}`;
+	});
+}
+/** Takes the picked files in the index back to the last commit. */
+function unstageFiles(repo, pick, limits) {
+	return changeFiles(repo, limits, async () => {
+		const { summary, status } = await readOperation(repo, limits.signal);
+		if (isBusy(summary)) return { kind: "busy" };
+		const changes = (await listChanges(repo, status, limits.signal)).filter(({ section }) => section === "staged");
+		const picked = pickedOf(changes, pick);
+		if (picked.length === 0) return { kind: "moved" };
+		const [kept, moved] = splitBy(picked, isOnlyCopy);
+		refuseOverlap(changes, moved, kept);
+		await runOnPaths(repo, {
+			argv: [
+				...NO_RECURSE,
+				"reset",
+				"--quiet",
+				"--pathspec-from-file=-",
+				"--pathspec-file-nul"
+			],
+			stdin: pathsOf(moved).join("\0"),
+			env: LITERAL_PATHS
+		}, limits.deadline);
+		return {
+			kind: "done",
+			...keptOf(kept)
+		};
+	});
+}
+/**
+* Whether only the index has what is staged of a file: it is gone from the disk, or another repository has its place.
+* Of a submodule, the index has no contents.
+*/
+var isOnlyCopy = ({ entry, tracked }) => tracked !== void 0 && tracked.modes.index !== "160000" && !["renamed", "deleted"].includes(entry.kind) && (tracked.unstaged === "D" || tracked.modes.disk === "160000");
+/** The same for a file whose deletion would be staged. That of an older file is one that the user can take back. */
+var isOnlyCopyOfNew = ({ tracked }) => tracked?.staged === "A" && tracked.unstaged === "D" && tracked.modes.index !== "160000";
+var splitBy = (changes, isFirst) => [changes.filter(isFirst), changes.filter((change) => !isFirst(change))];
+var keptOf = (kept) => kept.length > 0 && { kept: {
+	files: firstPaths(pathsOf(kept), 921600),
+	count: kept.length
+} };
+/** The paths of the files, with both of a renamed one. */
+var pathsOf = (changes) => changes.flatMap(({ entry: { path, from } }) => from === void 0 ? [path] : [path, from]);
+/** Runs a Git command that takes paths from its input, unless there are none. */
+async function runOnPaths(repo, command, deadline) {
+	if (command.stdin === "") return;
+	const { failure } = await runHistory(repo, {
+		...command,
+		noBefore: true
+	}, deadline);
+	if (failure) throw failure;
+}
+/**
+* Rejects when a file was replaced by a folder or the other way around, and only one of the two is picked. Git changes
+* both of them in the index. Those that cannot be moved are not in it. `kept` were picked, but have to stay.
+*/
+function refuseOverlap(changes, moved, kept) {
+	const taken = new Set(pathsOf(moved));
+	const around = new Set([...taken].flatMap(foldersOf));
+	const isTouched = (path) => around.has(path) || foldersOf(path).some((folder) => taken.has(folder));
+	refuseFiles(pathsOf(kept).filter(isTouched), "Only Git still has what is staged of these files, and it would be lost, because the files that you picked take their place. Nothing was changed.");
+	refuseFiles([...new Set(pathsOf(changes.filter(({ entry }) => canMove(entry))).filter((path) => !taken.has(path)))].filter(isTouched), "A file and a folder have the same place here, so Git can only change these files together with the ones you picked. Select them too. Nothing was changed.");
+}
+// src/worker/git/commit.ts
+var FORMAT = [
+	"%H",
+	"%P",
+	"%an",
+	"%ae",
+	"%at",
+	"%cn",
+	"%ce",
+	"%ct",
+	"%s",
+	"%b"
+];
+/** Even with six bytes of JSON for each character, a message leaves room for the files. */
+var MAX_MESSAGE_LENGTH = 5e4;
+async function readCommit(repo, hash, signal) {
+	const [output, changes] = await Promise.all([readGit(repo, [
+		"log",
+		"-1",
+		"-z",
+		`--format=${FORMAT.join("%x00")}`,
+		"--encoding=UTF-8",
+		"--no-show-signature",
+		hash,
+		"--"
+	], { signal }), readChanges(repo, hash, signal)]);
+	if (output === "") throw new AppFailure({
+		code: "git_failed",
+		message: "This is not a commit."
+	}, "the hash names another object");
+	const [id, parents, author, authorEmail, authoredAt, committer, committerEmail, committedAt, subject, body] = output.split("\0");
+	const details = {
+		hash: id,
+		parents: parents ? parents.split(" ") : [],
+		subject: cut(subject),
+		body: cut(body.trimEnd()),
+		author: {
+			name: cut(author),
+			email: cut(authorEmail),
+			at: Number(authoredAt)
+		},
+		committer: {
+			name: cut(committer),
+			email: cut(committerEmail),
+			at: Number(committedAt)
+		}
+	};
+	if (!changes) return {
+		...details,
+		changes
+	};
+	const files = changes.files.slice(0, 500);
+	const fitted = files.slice(0, fitting(files, RESPONSE_BUDGET - jsonBytes(details)));
+	return {
+		...details,
+		changes: {
+			...changes,
+			files: fitted
+		}
+	};
+}
+function cut(text) {
+	return text.length > MAX_MESSAGE_LENGTH ? `${text.slice(0, MAX_MESSAGE_LENGTH)}…` : text;
+}
+async function readChanges(repo, hash, signal) {
+	const compare = (...options) => readGit(repo, [
+		"diff-tree",
+		"-r",
+		"-z",
+		"--root",
+		"--no-commit-id",
+		"--diff-merges=first-parent",
+		"--ignore-submodules=none",
+		"--no-ext-diff",
+		"--no-textconv",
+		...options,
+		hash
+	], { signal });
+	try {
+		return summarize(parseNumstat(await compare("--numstat", "--find-renames")));
+	} catch (cause) {
+		if (!isMissingObject(cause)) throw cause;
+	}
+	try {
+		return summarize((await compare("--name-only", "--no-renames")).split("\0").filter(Boolean).map((path) => ({
+			path,
+			lines: "unknown"
+		})));
+	} catch (cause) {
+		if (!isMissingObject(cause)) throw cause;
+		return null;
+	}
+}
+/**
+* What Git says when GIT_NO_LAZY_FETCH keeps it from fetching an object that a partial clone left out. The words depend
+* on the version: 2.56 says `unable to read tree`.
+*/
+function isMissingObject(cause) {
+	return cause instanceof AppFailure && /from promisor remote|lazy fetching disabled|unable to read (tree|[0-9a-f]{40})/.test(cause.error.detail ?? "");
+}
+/** `added deleted path`, or for a rename `added deleted` and then both paths. Binary files have `-` as numbers. */
+function parseNumstat(output) {
+	const fields = output.split("\0");
+	const files = [];
+	for (let index = 0; fields[index]; index++) {
+		const [, added, deleted, path] = /^(\S+)\t(\S+)\t(.*)$/s.exec(fields[index]) ?? [];
+		const lines = added === "-" ? "binary" : {
+			added: Number(added),
+			deleted: Number(deleted)
+		};
+		if (path) files.push({
+			path,
+			lines
+		});
+		else files.push({
+			oldPath: fields[++index],
+			path: fields[++index],
+			lines
+		});
+	}
+	return files;
+}
+function summarize(files) {
+	let added = 0;
+	let deleted = 0;
+	for (const { lines } of files) {
+		if (typeof lines === "string") continue;
+		added += lines.added;
+		deleted += lines.deleted;
+	}
+	return {
+		files,
+		fileCount: files.length,
+		added,
+		deleted
+	};
+}
+// src/worker/git/commitStaged.ts
+/**
+* What Git says stays in English, and the rest is that of the user: a hook that reads files with `LC_ALL=C` fails at the
+* first letter that is not ASCII.
+*/
+var MESSAGES_ONLY = {
+	LC_ALL: "",
+	LC_MESSAGES: "C",
+	LANGUAGE: ""
+};
+var placeOf = (head) => ({
+	branch: head.kind === "detached" ? null : head.name,
+	commit: head.kind === "unborn" ? null : head.commit
+});
+/** Commits what is staged, if that and HEAD are as in `token`. The hooks and the signature are those of the user. */
+function commitStaged(repo, { token, branch, message }, limits) {
+	return changeFiles(repo, limits, async () => {
+		const canCommit = await hasIdentity(repo, limits.signal);
+		const { summary, status } = await readOperation(repo, limits.signal);
+		if (isBusy(summary)) return { kind: "busy" };
+		const before = placeOf(status.head);
+		if (before.branch !== branch) return {
+			kind: "moved",
+			head: true
+		};
+		if (tokenOf(status) !== token) return { kind: "moved" };
+		const staged = stagedOf(status.tracked);
+		if (staged.length === 0) return { kind: "nothing" };
+		if (!canCommit) return { kind: "noIdentity" };
+		const { failure, exitCode, stderr } = await runHistory(repo, {
+			argv: [
+				...NO_RECURSE,
+				"commit",
+				"--quiet",
+				"--cleanup=whitespace",
+				"-F",
+				"-"
+			],
+			stdin: message,
+			env: MESSAGES_ONLY,
+			noBefore: true
+		}, limits.deadline);
+		if (failure?.error.unsettled) throw failure;
+		const place = await (failure ? afterChange(readPlace(repo)) : readPlace(repo).catch(() => null));
+		if (failure && failure.error.code === "git_failed" && place?.commit === before.commit) {
+			const isHook = exitCode === 1 && !/^(error: Error building trees|Aborting commit due to empty )/m.test(stderr);
+			return {
+				kind: "refused",
+				...isHook && { isHook },
+				detail: failure.error.detail
+			};
+		}
+		const files = place && await readCommitted(repo, before, place).catch(() => null);
+		if (failure?.error.detail?.includes("cannot lock ref")) throw failure;
+		if (failure && !files) {
+			if (place?.commit === before.commit) throw failure;
+			throw new AppFailure({
+				...failure.error,
+				unsettled: true
+			}, `${failure.message}, and HEAD has moved`);
+		}
+		return {
+			kind: "done",
+			files: files ? files.count : staged.length,
+			...files && !isSame$1(files.changes, staged) && { isChanged: true },
+			...failure && lateFailure(failure)
+		};
+	});
+}
+/** What the commit at `place` has in it, or null when it is not one that was made on `before`. */
+async function readCommitted(repo, before, { branch, commit }) {
+	if (!commit || commit === before.commit || branch !== before.branch) return null;
+	if (((await readGit(repo, [
+		"rev-list",
+		"--parents",
+		"-n",
+		"1",
+		commit,
+		"--"
+	])).trim().split(" ").slice(1)[0] ?? null) !== before.commit) return null;
+	const fields = (await readGit(repo, [
+		"diff-tree",
+		...[
+			"-r",
+			"--root",
+			"--no-commit-id",
+			"--raw",
+			"--no-abbrev",
+			"-z",
+			"--find-renames=100%"
+		],
+		"--ignore-submodules=none",
+		commit,
+		"--"
+	])).split("\0");
+	const changes = [];
+	let count = 0;
+	for (let at = 0; fields[at]?.startsWith(":"); count++) {
+		const [, mode, , hash, letter] = fields[at].split(" ");
+		const isRename = letter.startsWith("R");
+		if (isRename) changes.push([
+			fields[at + 1],
+			"000000",
+			hash.replace(/./g, "0")
+		]);
+		changes.push([
+			fields[at + (isRename ? 2 : 1)],
+			mode,
+			hash
+		]);
+		at += isRename ? 3 : 2;
+	}
+	return {
+		count,
+		changes
+	};
+}
+function isSame$1(changes, staged) {
+	const keys = new Set(changes.map((change) => change.join("\0")));
+	return keys.size === staged.length && staged.every(({ path, modes, hash }) => keys.has([
+		path,
+		modes.index,
+		hash
+	].join("\0")));
+}
+// src/worker/git/conflicts.ts
+/** The sides that have the file. */
+var VERSIONS = {
+	bothModified: ["ours", "theirs"],
+	bothAdded: ["ours", "theirs"],
+	deletedByThem: ["ours"],
+	addedByUs: ["ours"],
+	deletedByUs: ["theirs"],
+	addedByThem: ["theirs"],
+	bothDeleted: []
+};
+/** Marks a file resolved: as it is on disk, or with the version of one side. */
+async function resolveConflict(repo, { token, path, side }, limits) {
+	return changeFiles(repo, limits, async () => {
+		const before = await readOperation(repo, limits.signal);
+		const conflict = before.conflicts.find((file) => file.path === path);
+		if (before.token !== token || !conflict) return { kind: "moved" };
+		const git = async (argv, deadline) => {
+			const { failure } = await runHistory(repo, {
+				argv,
+				env: LITERAL_PATHS,
+				noBefore: true
+			}, deadline);
+			if (failure) throw failure;
+		};
+		const run = (argv, deadline) => git([
+			...argv,
+			"--",
+			path
+		], deadline);
+		const add = (deadline) => run(["add", "--force"], deadline);
+		const versions = VERSIONS[conflict.kind];
+		if (side === void 0) await add(limits.deadline);
+		else if (side === "delete" && versions.length < 2) await run(["rm", "--quiet"], limits.deadline);
+		else {
+			const version = side === "keep" && versions.length === 1 ? versions[0] : versions.find((each) => each === side);
+			if (!version) throw new AppFailure({
+				code: "git_failed",
+				message: "This file has no such version to choose. Nothing was changed."
+			}, `no ${side} for ${conflict.kind}`);
+			const commit = await readSubmoduleSide(repo, path, version, limits.signal);
+			if (commit !== null) await git([
+				"update-index",
+				"--add",
+				"--cacheinfo",
+				`${SUBMODULE},${commit},${path}`
+			], limits.deadline);
+			else {
+				await run([
+					"checkout",
+					"--quiet",
+					`--${version}`
+				], limits.deadline);
+				await add(1e400);
+			}
+		}
+		return { kind: (await afterChange(readOperation(repo))).summary ? "stopped" : "done" };
+	});
+}
+/** The commit that a side of a conflict has for a submodule, or null when that side has a file there. */
+async function readSubmoduleSide(repo, path, version, signal) {
+	const output = await readGit(repo, [
+		"ls-files",
+		"--stage",
+		"-z",
+		"--",
+		path
+	], {
+		signal,
+		env: LITERAL_PATHS
+	});
+	const stage = version === "ours" ? "2" : "3";
+	const entry = output.split("\0").map((record) => record.split("	")[0].split(" ")).find(([, , at]) => at === stage);
+	return entry && entry[0] === "160000" ? entry[1] : null;
+}
+// src/worker/git/refs.ts
+var FIELDS = [
+	"%(refname)",
+	"%(objectname)",
+	"%(objecttype)",
+	"%(*objectname)",
+	"%(*objecttype)",
+	"%(upstream)",
+	"%(upstream:remotename)",
+	"%(upstream:remoteref)",
+	"%(creatordate:unix)"
+];
+/**
+* Reads all branches and tags, newest first. Counting ahead and behind walks the history of every branch, so it
+* happens only with `track`; without it the counts are 0 and `gone` is false.
+*/
+async function readRefs(repo, { track }, signal) {
+	const output = await readGit(repo, [
+		"for-each-ref",
+		"--sort=refname",
+		"--sort=-creatordate",
+		`--format=${(track ? [...FIELDS, "%(upstream:track,nobracket)"] : FIELDS).join("%00")}`,
+		"refs/heads",
+		"refs/remotes",
+		"refs/tags"
+	], { signal });
+	const refs = {
+		branches: [],
+		remoteBranches: [],
+		tags: []
+	};
+	const nestedTags = [];
+	for (const line of output.split("\n").filter(Boolean)) {
+		const [ref, objectId, type, peeledId, peeledType, upstream, remote, remoteRef, date, counts = ""] = line.split("\0");
+		const at = date === "" ? null : Number(date);
+		if (ref.startsWith("refs/heads/")) {
+			const branch = {
+				name: ref.slice(11),
+				commit: objectId,
+				at
+			};
+			if (upstream) branch.upstream = parseUpstream(upstream, remote, remoteRef, counts);
+			refs.branches.push(branch);
+		} else if (ref.startsWith("refs/remotes/")) refs.remoteBranches.push({
+			path: ref.slice(13),
+			commit: objectId,
+			at
+		});
+		else {
+			const commit = type === "commit" ? objectId : peeledType === "commit" ? peeledId : null;
+			const tag = {
+				name: ref.slice(10),
+				objectId,
+				commit,
+				at
+			};
+			if (peeledType === "tag") nestedTags.push(tag);
+			refs.tags.push(tag);
+		}
+	}
+	if (nestedTags.length > 0) await peelNestedTags(repo, nestedTags, signal);
+	return refs;
+}
+/** The name of an upstream as the panel knows it, from its full name on the remote. */
+var upstreamBranch = (remoteRef) => remoteRef.replace(/^refs\/heads\//, "");
+function parseUpstream(ref, remote, remoteRef, counts) {
+	return {
+		remote: maskUrl(remote),
+		branch: upstreamBranch(remoteRef),
+		ref,
+		gone: counts === "gone",
+		ahead: Number(/ahead (\d+)/.exec(counts)?.[1] ?? 0),
+		behind: Number(/behind (\d+)/.exec(counts)?.[1] ?? 0)
+	};
+}
+/** Before Git 2.45, `for-each-ref` looks only one step into a tag of a tag. */
+async function peelNestedTags(repo, tags, signal) {
+	(await readGit(repo, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+		signal,
+		stdin: tags.map(({ objectId }) => `${objectId}^{commit}\n`).join("")
+	})).split("\n").forEach((line, index) => {
+		const [commit, type] = line.split(" ");
+		if (type === "commit") tags[index].commit = commit;
+	});
+}
+/** Splits `origin/feature/x` into remote and branch. A remote name can contain `/`, so the longest match wins. */
+function splitRemotePath(path, remotes) {
+	const remote = remotes.filter((name) => path.startsWith(`${name}/`)).sort((a, b) => b.length - a.length)[0] ?? path.split("/", 1)[0];
+	return {
+		remote,
+		branch: path.slice(remote.length + 1)
+	};
+}
+// src/worker/git/config.ts
+async function readEntries(repo, signal) {
+	const read = async (...options) => (await readGit(repo, [
+		"config",
+		...options,
+		"--show-origin",
+		"-z",
+		"--list"
+	], { signal })).split("\0").slice(0, -1);
+	const [all, own] = await Promise.all([read("--show-scope"), read("--local", "--no-includes")]);
+	const [ownFile] = own;
+	const entries = [];
+	for (let index = 0; index + 2 < all.length; index += 3) {
+		const [scope, file, text] = all.slice(index, index + 3);
+		const end = text.indexOf("\n");
+		entries.push({
+			key: end === -1 ? text : text.slice(0, end),
+			value: end === -1 ? null : text.slice(end + 1),
+			origin: originOf(scope, file, ownFile)
+		});
+	}
+	return entries;
+}
+function originOf(scope, file, ownFile) {
+	const path = file.replace(/^file:/, "");
+	switch (scope) {
+		case "local": return file === ownFile ? { scope: "repository" } : {
+			scope: "include",
+			file: path
+		};
+		case "worktree":
+		case "global":
+		case "system": return {
+			scope,
+			file: path
+		};
+		default: return { scope: "command" };
+	}
+}
+function byKeyOf(entries) {
+	const byKey = /* @__PURE__ */ new Map();
+	for (const entry of entries) byKey.set(entry.key, [...byKey.get(entry.key) ?? [], entry]);
+	return byKey;
+}
+var isOwn = ({ origin }) => origin.scope === "repository";
+async function readSettings(repo, signal) {
+	const [entries, refs] = await Promise.all([readEntries(repo, signal), readGit(repo, [
+		"for-each-ref",
+		"--format=%(refname)%00%(upstream)",
+		"refs/heads",
+		"refs/remotes"
+	], { signal })]);
+	const byKey = byKeyOf(entries);
+	const setting = (key) => describeSetting(key, byKey.get(key) ?? []);
+	const settings = {
+		"user.name": setting("user.name"),
+		"user.email": setting("user.email"),
+		"commit.gpgsign": setting("commit.gpgsign"),
+		"gpg.format": setting("gpg.format"),
+		"user.signingkey": setting("user.signingkey")
+	};
+	const remotes = remoteNames([...byKey.keys()]).map((name) => describeRemote(name, byKey));
+	const tracking = new Map(refs.split("\n").flatMap((line) => {
+		const [ref, upstream] = line.split("\0");
+		return ref ? [[ref, upstream]] : [];
+	}));
+	const branches = [...tracking].flatMap(([ref, upstream]) => {
+		if (!ref.startsWith("refs/heads/")) return [];
+		return describeBranch(ref.slice(11), byKey, upstream !== "" && tracking.has(upstream));
+	});
+	const kept = branches.slice(0, fitting(branches, RESPONSE_BUDGET - jsonBytes([settings, remotes])));
+	return {
+		settings,
+		remotes,
+		branches: kept,
+		branchesTruncated: kept.length < branches.length
+	};
+}
+function describeSetting(key, entries) {
+	const last = entries.at(-1);
+	const own = entries.filter(isOwn).map(({ value }) => value);
+	if (!last) return {
+		value: null,
+		origin: null,
+		own,
+		isReadOnly: false,
+		isInvalid: false
+	};
+	const { origin } = last;
+	const value = key === "commit.gpgsign" ? readBoolean(last.value) : last.value;
+	return {
+		value,
+		origin,
+		own,
+		isReadOnly: [
+			"include",
+			"worktree",
+			"command"
+		].includes(origin.scope),
+		isInvalid: !isAllowed(key, value)
+	};
+}
+/** `true` or `false` as Git understands the value, or the value itself when it does not. */
+function readBoolean(value) {
+	if (value === null || /^(true|yes|on)$/i.test(value)) return "true";
+	if (/^(false|no|off|)$/i.test(value)) return "false";
+	const number = /^\s*[+-]?(0x[\da-f]+|\d+)[kmg]?$/i.exec(value);
+	return number ? String(Number(number[1]) !== 0) : value;
+}
+/** Whether Git can use the value. */
+function isAllowed(key, value) {
+	if (key === "commit.gpgsign") return value === "true" || value === "false";
+	return value !== null && (key !== "gpg.format" || SIGNING_FORMATS.some((format) => format === value));
+}
+function describeRemote(name, byKey) {
+	const read = (key) => byKey.get(`remote.${name}.${key}`) ?? [];
+	const [urls, pushUrls] = [read("url"), read("pushurl")].map((entries) => entries.flatMap(({ value }) => value ? [maskUrl(value)] : []));
+	const origin = read("url").find((entry) => !isOwn(entry))?.origin ?? null;
+	return {
+		name,
+		urls,
+		pushUrls,
+		isMasked: read("url").some(({ value }) => value !== null && maskUrl(value) !== value),
+		canChangeUrl: origin === null && read("url").length === 1,
+		origin
+	};
+}
+function describeBranch(name, byKey, isThere) {
+	const [remotes, merges] = ["remote", "merge"].map((key) => byKey.get(`branch.${name}.${key}`) ?? []);
+	const [remote, merge] = [remotes, merges].map((entries) => entries.at(-1)?.value);
+	const upstream = remote && merge ? {
+		remote: maskUrl(remote),
+		branch: upstreamBranch(merge)
+	} : null;
+	const isReadOnly = name === "HEAD" || remotes.length > 1 || merges.length > 1 || ![...remotes, ...merges].every(isOwn);
+	return {
+		name,
+		upstream,
+		isGone: upstream !== null && !isThere,
+		isReadOnly
+	};
+}
+/** Whether two things are the same as far as JSON can tell. Both have to be made in the same way. */
+var isSame = (one, other) => JSON.stringify(one) === JSON.stringify(other);
+/** Sets a value in the config file of the repository, or removes it from there, if that still has what the user saw. */
+async function writeSetting(repo, { key, seen, value }, limits) {
+	return changeRepo(repo, limits, async () => {
+		const { own, isReadOnly } = describeSetting(key, byKeyOf(await readEntries(repo, limits.signal)).get(key) ?? []);
+		if (isReadOnly || !isSame(own, seen)) return { kind: "moved" };
+		const wanted = value === null ? [] : [value];
+		if (isSame(own, wanted)) return { kind: "changed" };
+		return {
+			kind: "changed",
+			...await runSteps(repo, [
+				"config",
+				"--local",
+				...value === null ? ["--unset-all", key] : [
+					"--replace-all",
+					"--",
+					key,
+					value
+				]
+			], limits, { isDone: ({ settings }) => isSame(settings[key].own, wanted) })
+		};
+	});
+}
+/** Makes a local branch follow a remote one, or nothing, if it still follows what the user saw. */
+async function followBranch(repo, { name, seen, upstream }, limits) {
+	const { signal } = limits;
+	return changeRepo(repo, limits, async () => {
+		await requireValidName(repo, "branch", name, signal);
+		const [entries, found] = await Promise.all([readEntries(repo, signal), findRef(repo, `refs/heads/${name}`, signal)]);
+		const branch = describeBranch(name, byKeyOf(entries), true);
+		if (!found || branch.isReadOnly || !isSame(branch.upstream, seen)) return { kind: "moved" };
+		if (upstream === null) {
+			if (seen === null) return { kind: "changed" };
+			return {
+				kind: "changed",
+				...await runSteps(repo, [
+					"branch",
+					"--unset-upstream",
+					"--",
+					name
+				], limits, { isDone: ({ branches }) => branches.find((each) => each.name === name)?.upstream === null })
+			};
+		}
+		const path = `${upstream.remote}/${upstream.branch}`;
+		await requireValidName(repo, "branch", path, signal);
+		if (!await findRef(repo, `refs/remotes/${path}`, signal)) throw new AppFailure({
+			code: "git_failed",
+			message: `${path} does not exist anymore.`
+		}, "no such remote branch");
+		return {
+			kind: "changed",
+			...await runSteps(repo, [
+				"branch",
+				`--set-upstream-to=refs/remotes/${path}`,
+				"--",
+				name
+			], limits, { isDone: () => false })
+		};
+	});
+}
+/**
+* Runs a Git command that can change the settings and remote branches in several steps. When it fails, this finds out
+* what it has done until then. `isDone` tells whether all that matters is done. `url` is one that Git could print with a
+* password in it.
+*/
+async function runSteps(repo, argv, { deadline }, { isDone, url }) {
+	const mask = (text) => toDetail(url === void 0 ? text : text.replaceAll(url, () => maskUrl(url)));
+	const before = await readRaw(repo);
+	try {
+		const notes = await writeGit(repo, argv, { deadline });
+		if (argv[0] === "config" || !/^(warning|error|Note): /m.test(notes)) return {};
+		return { warning: {
+			code: "git_failed",
+			message: "Git did it, but it also printed a message.",
+			detail: mask(notes)
+		} };
+	} catch (cause) {
+		if (!(cause instanceof AppFailure)) throw cause;
+		const { code, message, detail: output, unsettled } = cause.error;
+		const detail = output && mask(output);
+		const error = {
+			...cause.error,
+			detail
+		};
+		const failure = new AppFailure(error, cause.message, cause.interrupted);
+		const now = await Promise.all([readRaw(repo), readSettings(repo)]).catch(() => null);
+		if (!now) throw new AppFailure({
+			...error,
+			unsettled: true
+		}, `${cause.message}, and the settings are unreadable`);
+		const [after, settings] = now;
+		if (unsettled) {
+			if (!isDone(settings)) throw failure;
+			return { warning: {
+				code,
+				message: `Nobody saw how Git ended, but the settings show that it is done. ${message}`,
+				detail
+			} };
+		}
+		if (after === before) throw failure;
+		if (isDone(settings)) return { warning: {
+			...error,
+			message: `Git did not finish all of it. ${error.message}`
+		} };
+		throw new AppFailure({
+			...error,
+			message: `${error.message} It had done a part before that.`
+		}, cause.message);
+	}
+}
+/** The config file and the remote branches, only to compare them. */
+async function readRaw(repo) {
+	return (await Promise.all([readGit(repo, [
+		"config",
+		"--local",
+		"--no-includes",
+		"--list",
+		"-z"
+	]), readGit(repo, ["for-each-ref", "refs/remotes"])])).join("\0\0");
+}
+// src/worker/git/discard.ts
+/** Reads what `discardFiles` would do. The token stands for the files, what is staged of them and their contents. */
+async function reviewDiscard(repo, pick, signal) {
+	const read = await readTargets(repo, pick, signal);
+	if (read === "busy") return { kind: "busy" };
+	const { targets, untrackedCount } = read;
+	if (targets.picked.length === 0) return { kind: "moved" };
+	await refuseHidden(repo, targets, [], signal);
+	const files = targets.picked.map(({ entry }) => entry.path);
+	return {
+		kind: "ready",
+		token: digest(await readContents(repo, targets, signal)),
+		files: firstPaths(files, RESPONSE_BUDGET),
+		count: files.length,
+		stagedCount: targets.picked.filter(({ section, tracked }) => section === "unstaged" && tracked?.staged !== ".").length,
+		untrackedCount
+	};
+}
+/** Takes the picked files back to what is in the index, and deletes the untracked ones, if all is as reviewed. */
+function discardFiles(repo, pick, token, limits) {
+	return changeFiles(repo, limits, async () => {
+		const first = await readTargets(repo, pick, limits.signal);
+		if (first === "busy") return { kind: "busy" };
+		if (first.targets.picked.length === 0) return { kind: "moved" };
+		await refuseHidden(repo, first.targets, [], limits.signal);
+		await writeGit(repo, ["update-index", "--force-write-index"], limits);
+		const now = await readTargets(repo, pick, limits.signal);
+		if (now === "busy") return { kind: "busy" };
+		const { targets } = now;
+		const contents = await readContents(repo, targets, limits.signal).catch(goneOnTheWay);
+		if (!contents || digest(contents) !== token) return { kind: "moved" };
+		await refuseHidden(repo, targets, [], limits.signal);
+		const { failure, stderr } = await discard(repo, targets, contents, limits.deadline);
+		return describe(repo, targets, failure, stderr);
+	});
+}
+/** A file that is gone since `git status` has no contents to read. */
+function goneOnTheWay(cause) {
+	if (cause instanceof AppFailure && cause.error.code === "git_failed") return null;
+	throw cause;
+}
+async function readTargets(repo, pick, signal) {
+	const { summary, status } = await readOperation(repo, signal);
+	if (isBusy(summary)) return "busy";
+	const changes = (await listChanges(repo, status, signal)).filter(({ section, entry }) => canDiscard(section, entry));
+	const picked = pickedOf(changes, pick);
+	const pathsOf = (isWanted) => picked.filter(isWanted).map(({ entry }) => entry.path);
+	return {
+		targets: {
+			picked,
+			untracked: pathsOf(({ section, tracked }) => section === "untracked" && !tracked),
+			intended: pathsOf(({ section, tracked }) => section === "untracked" && tracked !== void 0),
+			restored: pathsOf(({ section }) => section === "unstaged"),
+			deleted: pathsOf(({ section, entry }) => section === "unstaged" && entry.kind === "deleted")
+		},
+		untrackedCount: changes.filter(({ section }) => section === "untracked").length
+	};
+}
+/**
+* Rejects when Git would delete or overwrite a file that the user has not picked: one in the place of a deleted file, or
+* a tracked one that has the name of a new file on a disk that ignores upper and lower case. `core.ignoreCase` does not
+* say for sure whether the disk does. `cleaned` are the files that were deleted just now, and can have left folders.
+*/
+async function refuseHidden(repo, { deleted, untracked, intended }, cleaned, signal) {
+	const deletions = [...untracked, ...intended];
+	if (deleted.length + deletions.length === 0) return;
+	const [index, gone, inside] = await Promise.all([
+		readIndex(repo, signal),
+		readGit(repo, [
+			"ls-files",
+			"--deleted",
+			"-z"
+		], { signal }).then((output) => new Set(output.split("\0"))),
+		onDisk(repo, deleted, signal, true)
+	]);
+	const around = await findInTheWay(repo, deleted, "everything", signal, {
+		tracked: index.map(({ path }) => path),
+		deleted: [...gone]
+	}, true);
+	const picked = /* @__PURE__ */ new Set([...deletions, ...[...deletions, ...cleaned].flatMap(foldersOf)]);
+	const isEmpty = new Set(deleted);
+	refuseFiles([.../* @__PURE__ */ new Set([...inside.filter((path) => !picked.has(path)).map(withoutSlash), ...around.filter((path) => !picked.has(path) && !isEmpty.has(path))])], "These are in the place of files that you deleted, and Git would delete them to bring those back. Move them first. Nothing was discarded.");
+	const present = index.filter(({ tag, path }) => tag.toUpperCase() !== "S" && !gone.has(path) && !picked.has(path));
+	const trackedAt = new Map(present.map(({ path }) => [foldName(path), path]));
+	refuseFiles(deletions.flatMap((path) => {
+		const tracked = trackedAt.get(foldName(path));
+		return tracked === void 0 ? [] : [path, tracked];
+	}), "The names of these files differ only in upper and lower case, or in how accents are written, so they can be the same file on this disk. Deleting the new one could delete the one that Git tracks. Rename or delete it yourself. Nothing was discarded.");
+}
+async function readContents(repo, { picked, untracked }, signal) {
+	const listed = await mapBatches(untracked, (batch) => readGit(repo, [
+		"ls-files",
+		"--others",
+		"--eol",
+		"-z",
+		"--",
+		...batch
+	], {
+		signal,
+		env: LITERAL_PATHS
+	}));
+	const links = new Set(listed.flatMap((output) => output.split("\0").flatMap((line) => /^i\/ *w\/ [^\t]*\t(.*)$/s.exec(line)?.[1] ?? [])));
+	const present = picked.filter(({ entry }) => entry.kind !== "deleted");
+	const isNew = ({ section }) => section === "untracked";
+	const isLink = ({ entry, tracked }) => tracked ? tracked.modes.disk === LINK : links.has(entry.path);
+	const pathsOf = (changes) => changes.map(({ entry }) => entry.path);
+	const hashes = /* @__PURE__ */ new Map();
+	for (const group of [present.filter(isNew), present.filter((change) => !isNew(change))]) {
+		const files = pathsOf(group.filter((change) => !isLink(change)));
+		await mapBatches(pathsOf(group.filter(isLink)), async (batch) => {
+			for (const path of batch) {
+				const hash = await readLinkHash(repo, path, signal);
+				if (hash) hashes.set(path, `link ${hash}`);
+				else files.push(path);
+			}
+		});
+		await mapBatches(files, async (batch) => {
+			(await readGit(repo, [
+				"hash-object",
+				"--no-filters",
+				"--",
+				...batch
+			], { signal })).trimEnd().split("\n").forEach((hash, at) => hashes.set(batch[at], hash));
+		});
+	}
+	return picked.map(({ section, entry, tracked }) => [
+		section,
+		entry.path,
+		...[
+			entry.kind,
+			tracked?.staged,
+			tracked?.unstaged,
+			tracked?.modes,
+			tracked?.hash
+		],
+		hashes.get(entry.path)
+	]);
+}
+/** Whether `git clean` has to run before `git restore`, which can need the place of a new file or bring rules to ignore it. */
+function mustCleanFirst({ untracked, intended, restored }) {
+	const back = new Set(restored.map(foldName));
+	const around = new Set([...back].flatMap(foldersOf));
+	return restored.some((path) => foldName(path).split("/").at(-1) === ".gitignore") || [...untracked, ...intended].map(foldName).some((path) => back.has(path) || around.has(path) || foldersOf(path).some((folder) => back.has(folder)));
+}
+/** Runs the commands until one fails. */
+async function discard(repo, targets, contents, deadline) {
+	const { untracked, intended, restored } = targets;
+	const clean = [...inBatches(untracked).map((batch) => ({
+		argv: [
+			"clean",
+			"-f",
+			"-q",
+			"--",
+			...batch
+		],
+		env: LITERAL_PATHS
+	})), ...inBatches(intended).map((batch) => ({
+		argv: [
+			"rm",
+			"-f",
+			"-q",
+			"--",
+			...batch
+		],
+		env: LITERAL_PATHS
+	}))];
+	const stdin = restored.map((path) => `:(literal)${path}`).join("\0");
+	const restore = restored.length > 0 ? [{
+		argv: [
+			"restore",
+			"--worktree",
+			"--pathspec-from-file=-",
+			"--pathspec-file-nul"
+		],
+		stdin
+	}] : [];
+	const [first, second, check] = mustCleanFirst(targets) ? [
+		clean,
+		restore,
+		"unstaged"
+	] : [
+		restore,
+		clean,
+		"untracked"
+	];
+	const steps = [
+		...first,
+		...first.length > 0 && second.length > 0 ? [{ check }] : [],
+		...second
+	];
+	let stderr = "";
+	for (const [index, step] of steps.entries()) {
+		if ("check" in step) {
+			const failure = await findChange(repo, targets, contents, step.check);
+			if (failure) return {
+				failure,
+				stderr
+			};
+			continue;
+		}
+		const ran = await runHistory(repo, {
+			...step,
+			argv: [...NO_RECURSE, ...step.argv],
+			noBefore: true
+		}, index === 0 ? deadline : 1e400);
+		stderr += ran.stderr;
+		if (ran.failure) return {
+			failure: ran.failure,
+			stderr
+		};
+	}
+	return {
+		failure: null,
+		stderr
+	};
+}
+/** Looks again at the files of the second half, the ones to restore or the new ones, once the first half is done. */
+async function findChange(repo, { untracked, intended, restored }, contents, half) {
+	const isNew = half === "untracked";
+	const message = `Some files changed while the ${isNew ? "others were restored" : "new ones were deleted"}, so those were left as they are.`;
+	try {
+		const now = await readTargets(repo, {
+			files: (isNew ? [...untracked, ...intended] : restored).map((path) => ({
+				section: half,
+				path
+			})),
+			all: []
+		});
+		if (now !== "busy") {
+			const seen = contents.filter(([section]) => section === half);
+			if (digest(await readContents(repo, now.targets)) === digest(seen)) {
+				await refuseHidden(repo, now.targets, isNew ? [] : [...untracked, ...intended]);
+				return null;
+			}
+		}
+	} catch (cause) {
+		if (!(cause instanceof AppFailure)) throw cause;
+		const detail = cause.error.detail ?? cause.error.files?.join("\n");
+		return new AppFailure({
+			code: cause.error.code,
+			message,
+			detail
+		}, cause.message);
+	}
+	return new AppFailure({
+		code: "git_failed",
+		message
+	}, "the other files are not as reviewed");
+}
+/** Finds out what the commands have done. */
+async function describe(repo, { picked, deleted }, failure, stderr) {
+	if (failure?.error.unsettled) throw failure;
+	const { status } = await afterChange(readOperation(repo));
+	const after = (await afterChange(listChanges(repo, status))).filter(({ section }) => section !== "staged");
+	const kindAt = new Map(after.map(({ section, entry }) => [`${section}\0${entry.path}`, entry.kind]));
+	const wasDeleted = new Set(deleted);
+	const [missing, left] = [[], []];
+	let [gone, restored] = [0, 0];
+	for (const { section, entry } of picked) {
+		const kind = kindAt.get(`${section}\0${entry.path}`);
+		if (kind === void 0) {
+			if (section === "untracked") gone++;
+			else restored++;
+		} else if (kind === "deleted" && !wasDeleted.has(entry.path)) missing.push(entry.path);
+		else left.push(entry.path);
+	}
+	if (missing.length + left.length === 0) return {
+		kind: "done",
+		...failure ? lateFailure(failure) : warningOf(stderr)
+	};
+	if (failure && left.length === picked.length) throw failure;
+	const lists = {
+		missing: firstPaths(missing, RESPONSE_BUDGET / 2),
+		left: firstPaths(left, RESPONSE_BUDGET / 2)
+	};
+	const isCut = lists.missing.length + lists.left.length < missing.length + left.length;
+	return {
+		kind: "partial",
+		deleted: gone,
+		restored,
+		...lists,
+		...isCut && { filesTruncated: true },
+		...failure && { error: failure.error }
+	};
+}
 // src/worker/git/remoteConfig.ts
 /** Adds a remote and contacts nobody. */
 async function addRemote(repo, { name, url }, limits) {
@@ -4014,7 +4753,7 @@ async function branchFromStash(repo, seen, limits) {
 		]));
 		if (!branch) {
 			const overlap = filesInTheWay(stderr);
-			if (overlap.files.length > 0 && await afterChange(readChanges(repo)) === ran.before) return {
+			if (overlap.files.length > 0 && await afterChange(readChanges$1(repo)) === ran.before) return {
 				kind: "overlap",
 				...overlap
 			};
@@ -4195,7 +4934,7 @@ async function changesInTheWay(repo, { writes, touched, isIndexApplied, entries,
 }
 /** Whether a command that failed has left the files as they were. `restored` had nothing in their places before. */
 async function isUntouched(repo, { before }, restored) {
-	const [after, there] = await Promise.all([readChanges(repo), findInTheWay(repo, restored, "everything")]);
+	const [after, there] = await Promise.all([readChanges$1(repo), findInTheWay(repo, restored, "everything")]);
 	return after === before && there.length === 0;
 }
 /** `filesInTheWay`, or the list of a merge that finds a change in the index: that one has spaces and no tabs. */
@@ -4255,7 +4994,7 @@ async function stillSeen(repo, seen, signal) {
 async function readState(repo, signal) {
 	const snapshot = await readSnapshot(repo, { track: true }, signal);
 	const { refs, worktrees, remotes, operation, stashes } = snapshot;
-	const { head, changedFiles, untrackedFiles } = operation.status;
+	const { head, changedFiles, untracked } = operation.status;
 	const remoteBranches = refs.remoteBranches.map(({ path, commit, at }) => ({
 		...splitRemotePath(path, remotes),
 		commit,
@@ -4282,7 +5021,7 @@ async function readState(repo, signal) {
 		worktrees,
 		remotes,
 		changedFiles,
-		untrackedFiles,
+		untrackedFiles: untracked.length,
 		operation: operation.summary,
 		stashCount: stashes.length,
 		fingerprint: fingerprintOf(snapshot),
@@ -4372,11 +5111,7 @@ function fingerprintOf({ refs, worktrees, remotes, operation, stashes }) {
 		refs.remoteBranches,
 		refs.tags,
 		worktrees,
-		[
-			status.head,
-			status.changedFiles,
-			status.untrackedFiles
-		],
+		[status.head, status.files],
 		remotes,
 		[
 			summary,
@@ -5317,7 +6052,7 @@ function createWorkspaces(orca) {
 		}
 		return { kind: "opened" };
 	}
-	async function openConflict(from, id, path, signal) {
+	async function openFile(from, id, path, signal) {
 		try {
 			await orca.host.call("editor.open", {
 				workspaceId: id,
@@ -5325,7 +6060,7 @@ function createWorkspaces(orca) {
 			});
 		} catch (cause) {
 			if (signal?.aborted) throw cause;
-			orca.log(`conflict.open: ${reasonOf(cause)}`);
+			orca.log(`file.open: ${reasonOf(cause)}`);
 			remembered.delete(id);
 			const { message, detail } = cause instanceof AppFailure ? cause.error : { detail: reasonOf(cause) };
 			return {
@@ -5372,7 +6107,7 @@ function createWorkspaces(orca) {
 	return {
 		openWorktree,
 		openConfig,
-		openConflict,
+		openFile,
 		open: (id, signal) => load(id, true, signal),
 		find: async (id, signal) => remembered.get(id) ?? load(id, false, signal),
 		forget: (id) => void remembered.delete(id)
@@ -5641,7 +6376,46 @@ function activate(orca) {
 		signal,
 		onLate: (change) => void logLate("conflict.resolve", signal, change)
 	})));
-	orca.panels.handle("conflict.open", answer("conflict.open", parseConflictPath, (workspace, { workspaceId, path }, signal) => workspaces.openConflict(workspace, workspaceId, path, signal)));
+	orca.panels.handle("file.open", answer("file.open", parseFile, (workspace, { workspaceId, path }, signal) => workspaces.openFile(workspace, workspaceId, path, signal)));
+	orca.panels.handle("changes.read", answer("changes.read", parseWorkspace, ({ repo }, _input, signal) => readChangeList(repo, signal)));
+	for (const [action, run, sections] of [[
+		"stage",
+		stageFiles,
+		["unstaged", "untracked"]
+	], [
+		"unstage",
+		unstageFiles,
+		["staged"]
+	]]) {
+		const name = `changes.${action}`;
+		const parse = (input) => ({
+			...parseTimed(input),
+			pick: parsePick(input, sections)
+		});
+		orca.panels.handle(name, answer(name, parse, ({ repo }, { deadline, pick }, signal) => run(repo, pick, {
+			deadline,
+			signal,
+			onLate: (change) => void logLate(name, signal, change)
+		})));
+	}
+	orca.panels.handle("changes.review", answer("changes.review", parseDiscard, ({ repo }, { pick }, signal) => reviewDiscard(repo, pick, signal)));
+	orca.panels.handle("changes.discard", answer("changes.discard", (input) => ({
+		...parseDiscard(input),
+		...parseToken(input)
+	}), ({ repo }, { deadline, pick, token }, signal) => discardFiles(repo, pick, token, {
+		deadline,
+		signal,
+		onLate: (change) => void logLate("changes.discard", signal, change)
+	})));
+	orca.panels.handle("changes.commit", answer("changes.commit", parseMessage, ({ repo }, { deadline, token, branch, message }, signal) => commitStaged(repo, {
+		token,
+		branch,
+		message
+	}, {
+		deadline,
+		signal,
+		onLate: (change) => void logLate("changes.commit", signal, change)
+	})));
 	orca.panels.handle("stash.list", answer("stash.list", parseWorkspace, ({ repo }, _input, signal) => listStashes(repo, signal)));
 	orca.panels.handle("stash.save", answer("stash.save", parseStashSave, ({ repo }, { deadline, message, includeUntracked }, signal) => saveStash(repo, {
 		message,
@@ -5961,7 +6735,7 @@ function parseContinue(input) {
 		...confirmMarkers && { confirmMarkers }
 	};
 }
-function parseConflictPath(input) {
+function parseFile(input) {
 	return {
 		...parseWorkspace(input),
 		path: parseRepoPath(input)
@@ -5974,6 +6748,41 @@ function parseResolve(input) {
 		...parseToken(input),
 		path: parseRepoPath(input),
 		...side !== void 0 && { side }
+	};
+}
+/** The files that the user picked, of these sections only. */
+function parsePick(input, sections) {
+	const pick = field(input, "pick");
+	const files = field(pick, "files");
+	const all = field(pick, "all");
+	const isSection = (value) => sections.some((section) => section === value);
+	if (!Array.isArray(files) || !isListOf(all, isSection)) throw invalid("pick");
+	return {
+		all,
+		files: files.map((file) => {
+			const section = field(file, "section");
+			if (!isSection(section)) throw invalid("section");
+			return {
+				section,
+				path: parseRepoPath(file)
+			};
+		})
+	};
+}
+function parseDiscard(input) {
+	return {
+		...parseWorkspace(input),
+		pick: parsePick(input, ["unstaged", "untracked"])
+	};
+}
+function parseMessage(input) {
+	const message = parseText(input, "message");
+	if (message.trim() === "" || message.includes("\0")) throw invalid("message");
+	const branch = field(input, "branch") === null ? null : parseText(input, "branch");
+	return {
+		...parseToken(input),
+		branch,
+		message
 	};
 }
 function parseRepoPath(input) {

@@ -8,17 +8,30 @@ export type Problem = {
   title: string;
   text: string;
   detail?: string;
-  /** Those in the way, when that is the problem. */
   files?: string[];
+  /** What `files` are, when they are not in the way of something. */
+  filesLabel?: string;
   /** There are more than those. */
   filesTruncated?: boolean;
   /** The folder that this is about. */
   path?: string;
-  next?:
-    "review" | "refresh" | "push" | "review force push" | "open workspace" | "stash" | "merge" | "rebase" | "resolve";
+  next?: ProblemStep;
   /** A second offer, such as Rebase beside Merge. */
-  also?: "rebase";
+  also?: "rebase" | "open file";
 };
+
+export type ProblemStep =
+  | "review"
+  | "refresh"
+  | "push"
+  | "review force push"
+  | "open workspace"
+  | "stash"
+  | "merge"
+  | "rebase"
+  | "resolve"
+  | "settings"
+  | "open file";
 
 export type DialogWork = {
   busy: "reading" | "changing" | null;
@@ -98,6 +111,21 @@ export function useStart(isReady: boolean, run: () => void): void {
     hasStarted.current = true;
     run();
   });
+}
+
+/** For a change on a screen that stays open. It is not known whether it was done, so this does not say that it failed. */
+export function unsettledToast(
+  { code, message, detail }: AppError,
+  /** `button` is what the user pressed. */
+  { button, hostName }: { button: string; hostName: string | null },
+): ToastMessage {
+  const isSilent = code !== "timeout" && hostName !== null;
+  return {
+    kind: "failed",
+    title: isSilent ? `${hostName} stopped answering` : "The result is not known",
+    text: `${code === "timeout" ? `${message} ` : ""}${button} may or may not have finished. The state shown here was read again.`,
+    detail,
+  };
 }
 
 /**

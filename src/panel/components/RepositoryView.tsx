@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import type { HistoryAction, Worktree } from "../../protocol";
 import type { PanelHost, ViewSettings } from "../host/types";
 import { defaultRemote, labelsByCommit, type Label } from "../state/labels";
+import type { Message } from "../state/messages";
 import { busyNote, inProgress, waitNote } from "../state/operation";
 import type { Problem } from "../state/dialogWork";
 import type { Refresh } from "../state/refresh";
@@ -24,6 +25,7 @@ import {
   type RefTarget,
   type UpdateTarget,
 } from "../state/targets";
+import ChangesView from "./ChangesView";
 import CommitDetail from "./CommitDetail";
 import ConflictsView from "./ConflictsView";
 import GraphView from "./GraphView";
@@ -50,6 +52,8 @@ type Props = Pick<Repository, "loadMore" | "check"> & {
   settings: ViewSettings;
   onToggleSetting(key: keyof ViewSettings): void;
   refresh: Refresh;
+  /** What is typed for the next commit of this worktree. */
+  message: Message;
 };
 
 /** The row that something was opened from: the one of `commit` in the graph, or of `ref`, a full name, in a list. */
@@ -63,10 +67,21 @@ type Overlay = { workspaceId: string; place: Place } & (
   | { kind: "dialog"; action: Action }
 );
 
+/** The height of the buttons at the bottom of the conflict screen. */
+const CONFLICT_ACTIONS_PX = 57;
 const ALL_LABELS: ViewSettings = { showRemoteBranches: true, showTags: true };
 
 /** The screen of an open repository. Its `key` is the repository, so what is selected or typed stays with that. */
-export default function RepositoryView({ host, view, settings, onToggleSetting, refresh, loadMore, check }: Props) {
+export default function RepositoryView({
+  host,
+  view,
+  settings,
+  onToggleSetting,
+  refresh,
+  loadMore,
+  check,
+  message,
+}: Props) {
   const { workspaceId, repo, state, graph, stale, pageError } = view;
   const [selected, setSelected] = useState<string | null>(null);
   /** What is typed into the search bar; null while it is closed. */
@@ -93,19 +108,27 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
   /** The conflict screen, the workspace it was opened in, and why the start that led there stopped. */
   const [conflictsAt, setConflictsAt] = useState<{ workspaceId: string; problem?: Problem } | null>(null);
   if (conflictsAt && conflictsAt.workspaceId !== workspaceId) setConflictsAt(null);
+  /** The screen of the uncommitted changes: the workspace it was opened in. The two others can cover it. */
+  const [changesAt, setChangesAt] = useState<string | null>(null);
+  if (changesAt !== null && changesAt !== workspaceId) setChangesAt(null);
+  /** The height of the bottom of that screen. */
+  const [footer, setFooter] = useState(0);
   /** What is typed on the settings screen and not saved. It stays when that is closed. */
   const [drafts, setDrafts] = useState<Drafts>({});
   const settingsButton = useRef<HTMLButtonElement>(null);
   const resolveButton = useRef<HTMLButtonElement>(null);
+  const changesButton = useRef<HTMLButtonElement>(null);
   /** Where the focus goes back to once the conflict screen is gone. */
   const focusBack = useRef<"resolve" | "settings" | null>(null);
   useLayoutEffect(() => {
     if (conflictsAt !== null || focusBack.current === null) return;
     const resolve = focusBack.current === "resolve" ? resolveButton.current : null;
     focusBack.current = null;
+    // That screen takes the focus itself.
+    if (changesAt !== null) return;
     // The strip goes away with the operation.
     (resolve ?? settingsButton.current)?.focus();
-  }, [conflictsAt]);
+  }, [conflictsAt, changesAt]);
 
   const query = searchText?.trim() ?? "";
   const { result, retry } = useSearch(host, { workspaceId, state, query, onOutdated: check });
@@ -406,6 +429,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
   }
 
   const isSearching = searchText !== null;
+  const staleStrip = stale && <StaleStrip stale={stale} host={repo.host} onRetry={check} />;
   const emptyScreen = (
     <>
       <div className="divided">
@@ -413,7 +437,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           <SettingsButton ref={settingsButton} onOpen={() => openSettings(null)} />
         </RepoBar>
       </div>
-      {stale && <StaleStrip stale={stale} host={repo.host} onRetry={check} />}
+      {staleStrip}
       <Notice
         icon="branch"
         title="No commits yet"
@@ -472,7 +496,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
           <ViewTabs current={shownView} onSelect={setShownView} />
         </div>
       )}
-      {stale && <StaleStrip stale={stale} host={repo.host} onRetry={check} />}
+      {staleStrip}
       {state.operation && (
         <OperationStrip ref={resolveButton} operation={state.operation} state={state} onResolve={openConflicts} />
       )}
@@ -501,6 +525,8 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
             onMenu={openMenu}
             onWorktree={showWorktree}
             onStash={openStash}
+            onChanges={() => setChangesAt(workspaceId)}
+            changesButton={changesButton}
           />
           {result && !result.done && <SearchProgress result={result} onRetry={retry} />}
           {selected !== null && (
@@ -572,9 +598,36 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
   return (
     <>
       {/* It keeps its place behind the settings, out of reach. */}
-      <div className="screen" inert={settingsAt !== null || conflictsAt !== null}>
+      <div className="screen" inert={settingsAt !== null || conflictsAt !== null || changesAt !== null}>
         {graph.commits.length === 0 ? emptyScreen : graphScreen}
       </div>
+      {changesAt !== null && (
+        <ChangesView
+          host={host}
+          workspaceId={workspaceId}
+          hostName={repo.host}
+          state={state}
+          isCovered={settingsAt !== null || conflictsAt !== null}
+          stale={staleStrip}
+          message={message}
+          onUpdate={updateCurrent}
+          onPush={pushCurrent}
+          onSetUpstream={() => openSettings("upstreams")}
+          onCreateBranch={createBranchAtHead}
+          onStash={openStash}
+          onResolve={() => openConflicts()}
+          onSettings={() => openSettings(null)}
+          onChanged={check}
+          say={(toast) => refresh.say(repo.key, toast)}
+          onFooter={setFooter}
+          onClose={() => {
+            // Nothing behind the screen takes the focus before it is gone.
+            flushSync(() => setChangesAt(null));
+            // The graph can be scrolled by less than a row, and stays so.
+            (changesButton.current ?? graphElement.current)?.focus({ preventScroll: true });
+          }}
+        />
+      )}
       {conflictsAt !== null && (
         <ConflictsView
           host={host}
@@ -607,7 +660,7 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
         onClose={() => {
           // Nothing behind the settings takes the focus before they are gone.
           flushSync(() => setSettingsAt(null));
-          settingsButton.current?.focus();
+          if (changesAt === null) settingsButton.current?.focus();
         }}
       />
       {overlay?.kind === "commitMenu" && (
@@ -672,7 +725,15 @@ export default function RepositoryView({ host, view, settings, onToggleSetting, 
       {refreshState.toasts.length > 0 && (
         <Toasts
           toasts={refreshState.toasts}
-          isRaised={conflictsAt !== null && inProgress(state.operation) !== null}
+          above={
+            settingsAt !== null
+              ? 0
+              : conflictsAt === null
+                ? footer
+                : inProgress(state.operation)
+                  ? CONFLICT_ACTIONS_PX
+                  : 0
+          }
           onDismiss={(toast) => refresh.dismiss(repo.key, toast)}
         />
       )}

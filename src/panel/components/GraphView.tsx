@@ -6,15 +6,18 @@ import {
   useState,
   type KeyboardEvent,
   type MouseEvent,
+  type Ref,
   type RefObject,
 } from "react";
 import { MAX_PAGE_COMMITS, type RepoState, type SearchPart } from "../../protocol";
+import { countFiles } from "../state/files";
 import type { Label } from "../state/labels";
 import { titleOfOperation } from "../state/operation";
 import type { Graph } from "../state/repository";
 import CommitRow from "./CommitRow";
 import { gutterWidth, ROW_HEIGHT } from "./geometry";
 import GraphLines from "./GraphLines";
+import Icon from "./Icon";
 import { useNow, useSize } from "./hooks";
 import { isMenuKey, type Point } from "./floating";
 
@@ -48,10 +51,14 @@ type Props = {
   onWorktree(at: Point, hash: string, label: Label): void;
   /** For the button of the uncommitted changes. An operation in progress has none. */
   onStash(): void;
+  /** Opens the list of the uncommitted changes. */
+  onChanges(): void;
+  /** The button that does so. */
+  changesButton: Ref<HTMLButtonElement>;
 };
 
-/** What the row above the commits stands for: the files of the operation in progress, or any changes. */
-function Uncommitted({ state: { operation, changedFiles, untrackedFiles } }: { state: RepoState }) {
+/** What the row above the commits stands for: the operation in progress, or any changes. */
+function Uncommitted({ state: { operation, changedFiles } }: { state: RepoState }) {
   // `git am` and bisect are named, but their files are like any others.
   if (!operation || operation.kind === "am" || operation.kind === "bisect") {
     return (
@@ -60,18 +67,17 @@ function Uncommitted({ state: { operation, changedFiles, untrackedFiles } }: { s
       </span>
     );
   }
-  const files = changedFiles - untrackedFiles;
   return (
     <span className="ellipsis">
       {titleOfOperation(operation)}
-      {files > 0 && ` (${files === 1 ? "1 file" : `${files} files`})`}
+      {changedFiles > 0 && ` (${countFiles(changedFiles)})`}
     </span>
   );
 }
 
 export default function GraphView(props: Props) {
   const { graph, state, labels, selected, marked, query, matches, target, targetHash, paused } = props;
-  const { scroller, onLoadMore, onSelect, onMenu, onWorktree, onStash } = props;
+  const { scroller, onLoadMore, onSelect, onMenu, onWorktree, onStash, onChanges, changesButton } = props;
   /** The last `target` that was scrolled to. */
   const reached = useRef<object>(null);
   const size = useSize(scroller);
@@ -166,8 +172,18 @@ export default function GraphView(props: Props) {
             />
           </button>
         ) : (
-          <div className="row-content row-uncommitted" style={{ paddingLeft: gutter }}>
-            <Uncommitted state={state} />
+          <div className="row-content row-uncommitted">
+            <button
+              ref={changesButton}
+              type="button"
+              className="uncommitted-open"
+              style={{ paddingLeft: gutter }}
+              title="See the changed files"
+              onClick={onChanges}
+            >
+              <Uncommitted state={state} />
+              <Icon name="chevronRight" size={14} />
+            </button>
             {!state.operation && (
               <button type="button" className="button button-outline" onClick={onStash}>
                 Stash…

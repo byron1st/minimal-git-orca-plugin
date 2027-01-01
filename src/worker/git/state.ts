@@ -11,7 +11,7 @@ import { listWorktrees } from "./worktree";
 export async function readState(repo: Repo, signal?: AbortSignal): Promise<RepoState> {
   const snapshot = await readSnapshot(repo, { track: true }, signal);
   const { refs, worktrees, remotes, operation, stashes } = snapshot;
-  const { head, changedFiles, untrackedFiles } = operation.status;
+  const { head, changedFiles, untracked } = operation.status;
   const remoteBranches = refs.remoteBranches
     .map(({ path, commit, at }) => ({ ...splitRemotePath(path, remotes), commit, at }))
     .filter(isBranch);
@@ -35,7 +35,7 @@ export async function readState(repo: Repo, signal?: AbortSignal): Promise<RepoS
     worktrees,
     remotes,
     changedFiles,
-    untrackedFiles,
+    untrackedFiles: untracked.length,
     operation: operation.summary,
     stashCount: stashes.length,
     fingerprint: fingerprintOf(snapshot),
@@ -120,7 +120,7 @@ function fingerprintOf({ refs, worktrees, remotes, operation, stashes }: Snapsho
     refs.remoteBranches,
     refs.tags,
     worktrees,
-    [status.head, status.changedFiles, status.untrackedFiles],
+    [status.head, status.files],
     remotes,
     [summary, token, conflicts],
     stashes,

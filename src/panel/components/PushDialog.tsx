@@ -207,6 +207,8 @@ function PushToRemote(props: Props & { firstRemote: string }) {
             case "merge":
             case "rebase":
             case "resolve":
+            case "settings":
+            case "open file":
               // Only a switch or an update offers these.
               return;
             default: {

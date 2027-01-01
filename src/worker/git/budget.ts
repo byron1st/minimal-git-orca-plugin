@@ -1,3 +1,5 @@
+import { MAX_CHANGED_FILES } from "../../protocol";
+
 /** Orca refuses responses over 1 MiB. The rest is room for the fields around the long lists. */
 export const RESPONSE_BUDGET = 900 * 1024;
 
@@ -10,6 +12,12 @@ export function fitting(items: unknown[], budget: number): number {
   let used = 0;
   const end = items.findIndex((item) => (used += jsonBytes(item) + 1) > budget);
   return end === -1 ? items.length : end;
+}
+
+/** The first of `files`, as many as a list in a response takes. */
+export function firstPaths(files: string[], budget: number): string[] {
+  const first = files.slice(0, MAX_CHANGED_FILES);
+  return first.slice(0, fitting(first, budget));
 }
 
 /** Linux takes no single argument over 128 KiB, and over SSH the whole command is one. */
@@ -34,7 +42,7 @@ export async function mapBatches<T>(paths: string[], run: (batch: string[]) => P
 }
 
 /** Splits paths over as many commands as it takes to pass them as arguments. */
-function inBatches(paths: string[]): string[][] {
+export function inBatches(paths: string[]): string[][] {
   const batches: string[][] = [];
   let left = 0;
   for (const path of paths) {

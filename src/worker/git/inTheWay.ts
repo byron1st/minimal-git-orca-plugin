@@ -3,9 +3,9 @@ import { AppFailure } from "../errors";
 import { mapBatches } from "./budget";
 import { LITERAL_PATHS, readGit, type Repo } from "./repo";
 
-/** The mode of a submodule in the index. */
+/** The modes of a submodule and of a symbolic link in the index. */
 export const SUBMODULE = "160000";
-const LINK = "120000";
+export const LINK = "120000";
 
 /** An entry of the index. `tag` is the letter of `git ls-files -v`: a small one for assume-unchanged. */
 export type IndexEntry = { tag: string; mode: string; hash: string; path: string };
@@ -23,11 +23,24 @@ export async function readIndex(repo: Repo, signal?: AbortSignal): Promise<Index
     });
 }
 
-/** Those of `paths` that are on disk. With an index that does not exist, Git lists every file as untracked. */
-export async function onDisk(repo: Repo, paths: string[], signal?: AbortSignal): Promise<string[]> {
-  const env = { ...LITERAL_PATHS, GIT_INDEX_FILE: `${repo.gitDir}/minimal-git-no-index` };
-  const lists = await mapBatches(paths, (batch) =>
-    readGit(repo, ["ls-files", "--others", "-z", "--", ...batch], { signal, env }),
+/** Whether Git was told that the disk ignores upper and lower case. */
+export async function ignoresCase(repo: Repo, signal?: AbortSignal): Promise<boolean> {
+  const argv = ["config", "--type=bool", "--get", "core.ignoreCase"];
+  // 1 means that it is not set.
+  const value = await readGit(repo, argv, { signal }, ({ exitCode }) => exitCode === 1);
+  return value.trim() === "true";
+}
+
+/**
+ * What is on disk at `paths` or inside of them. With an index that does not exist, Git lists every file as untracked,
+ * and another repository with a slash at the end. `inAnyCase` also finds what differs only in upper and lower case.
+ */
+export async function onDisk(repo: Repo, paths: string[], signal?: AbortSignal, inAnyCase = false): Promise<string[]> {
+  const env = { GIT_INDEX_FILE: `${repo.gitDir}/minimal-git-no-index` };
+  const magic = inAnyCase ? ":(icase,literal)" : ":(literal)";
+  const lists = await mapBatches(
+    paths.map((path) => magic + path),
+    (batch) => readGit(repo, ["ls-files", "--others", "-z", "--", ...batch], { signal, env }),
   );
   return lists.flatMap((list) => list.split("\0").filter(Boolean));
 }
@@ -75,14 +88,26 @@ export async function findHiddenEdits(
   return [...links.flat(), ...edited.flat()];
 }
 
-/** Whether `path` is still a link with this hash. `hash-object` would read what it points to. */
-async function isLinkTo(repo: Repo, path: string, hash: string | undefined, signal?: AbortSignal): Promise<boolean> {
+/** Whether `path` is still a link with this hash. */
+const isLinkTo = async (repo: Repo, path: string, hash: string | undefined, signal?: AbortSignal) =>
+  (await readLinkHash(repo, path, signal)) === hash;
+
+/** What the hash of a link on disk would be, or null when there is no link. `hash-object` reads what it points to. */
+export async function readLinkHash(repo: Repo, path: string, signal?: AbortSignal): Promise<string | null> {
   const options = ["--no-index", "--no-ext-diff", "--no-color", "--full-index"];
-  // 1 means that they differ, as any file does from nothing.
-  const isDifferent = ({ exitCode }: { exitCode: number }) => exitCode === 1;
-  const output = await readGit(repo, ["diff", ...options, "--", "/dev/null", path], { signal }, isDifferent);
-  return output.includes(`\nnew file mode ${LINK}\n`) && output.includes(`..${hash}\n`);
+  // 1 means that they differ, or that Git cannot compare them: it takes a link to a folder for a folder, and compares
+  // that only with another one.
+  const isRead = ({ exitCode }: { exitCode: number }) => exitCode === 1;
+  for (const other of ["/dev/null", `${repo.commonDir}/objects/info`]) {
+    const output = await readGit(repo, ["diff", ...options, "--", other, path], { signal }, isRead);
+    // What the other folder has counts as deleted.
+    const [, hash] = LINK_DIFF.exec(output) ?? [];
+    if (hash) return hash;
+  }
+  return null;
 }
+
+const LINK_DIFF = new RegExp(`^new file mode ${LINK}\\nindex 0+\\.\\.(\\w+)$`, "m");
 
 export const HIDDEN_EDITS =
   "Git was told not to look at these files (assume-unchanged), so it would overwrite the edits in them without a word. Keep a copy, or run git update-index --no-assume-unchanged on them and commit or stash the edits. Nothing was changed.";
@@ -109,7 +134,7 @@ export function refuseFiles(files: string[], message: string): void {
  * What a command would overwrite on disk that writes the files `written`: what is at one of the paths, inside of one, or
  * in the place of a folder around one. `ignored` is for a command that refuses to overwrite any other file, and
  * `everything` for one that needs an empty place: that finds tracked files and empty folders too. A disk that ignores
- * upper and lower case has the same place for `a` and `A`.
+ * upper and lower case has the same place for `a` and `A`; `inAnyCase` takes them for the same on every disk.
  */
 export async function findInTheWay(
   repo: Repo,
@@ -118,6 +143,7 @@ export async function findInTheWay(
   signal?: AbortSignal,
   /** The tracked and the deleted files, for a caller that asks more than once. */
   known?: { tracked: string[]; deleted: string[] },
+  inAnyCase = false,
 ): Promise<string[]> {
   const paths = [...written];
   if (paths.length === 0) return [];
@@ -125,16 +151,14 @@ export async function findInTheWay(
   const list = async (argv: string[], env?: Record<string, string>) =>
     (await readGit(repo, ["ls-files", "-z", ...argv], { signal, env })).split("\0").filter(Boolean);
   const others = ["--others", ...(isAll ? [] : ["--ignored", "--exclude-standard"])];
-  const [top, tracked, deleted, ignoreCase] = await Promise.all([
+  const [top, tracked, deleted, isFolded] = await Promise.all([
     // A folder without a tracked file is one entry, with a slash at the end: it can have very many files.
     list([...others, "--directory"]),
     isAll ? (known?.tracked ?? list(["--cached"])) : [],
     isAll ? (known?.deleted ?? list(["--deleted"])) : [],
-    // 1 means that it is not set.
-    readGit(repo, ["config", "--type=bool", "--get", "core.ignoreCase"], { signal }, ({ exitCode }) => exitCode === 1),
+    inAnyCase || ignoresCase(repo, signal),
   ]);
-  const isFolded = ignoreCase.trim() === "true";
-  const fold = (path: string) => (isFolded ? path.normalize("NFC").toLowerCase() : path);
+  const fold = (path: string) => (isFolded ? foldName(path) : path);
 
   const exact = new Set(paths.map(fold));
   const around = new Set([...exact].flatMap(foldersOf));
@@ -168,7 +192,10 @@ export async function findInTheWay(
   return [...new Set([...files, ...empty])];
 }
 
-const withoutSlash = (path: string) => path.replace(/\/$/, "");
+/** The same for two names that a disk can take for one: it can ignore upper and lower case, and how accents are written. */
+export const foldName = (path: string) => path.normalize("NFC").toLowerCase();
+
+export const withoutSlash = (path: string) => path.replace(/\/$/, "");
 
 /** The folders around a path, from the outermost one. */
 export function foldersOf(path: string): string[] {

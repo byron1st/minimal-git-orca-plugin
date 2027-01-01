@@ -1,5 +1,6 @@
 import type { PluginRequestInput, PluginRequestOutput } from "orca";
 import type { ConflictFile, HistoryParent, HistoryReview, OperationRead, Result, StashEntry } from "../../protocol";
+import { changesAnswers, noChanges, setChanges, type ChangesAnswers, type DevChanges } from "./devChanges";
 import type { ServedRepository } from "./devData";
 
 type HistoryRequest =
@@ -13,7 +14,6 @@ type HistoryRequest =
   | "operation.skip"
   | "operation.abort"
   | "conflict.resolve"
-  | "conflict.open"
   | "stash.list"
   | "stash.save"
   | "stash.apply"
@@ -30,6 +30,9 @@ const hoursAgo = (hours: number) => Math.floor(Date.now() / 1000) - hours * 3600
 /** Where the stashes of the design screen start. */
 const BASE = { hash: "2e91c05".padEnd(40, "0"), subject: "Return 409 on duplicate order keys" };
 
+/** What a stash brings back. */
+const STASHED: DevChanges["unstaged"] = [{ path: "internal/webhook/sender.go", kind: "modified" }];
+
 /** The conflicts of the design screens. An operation with `n` conflicts has the first `n`. */
 const CONFLICTS: ConflictFile[] = [
   { path: "internal/webhook/sender.go", kind: "bothModified" },
@@ -37,8 +40,8 @@ const CONFLICTS: ConflictFile[] = [
   { path: "assets/flow.png", kind: "bothModified", binary: true },
 ];
 
-/** In-memory merge, rebase, cherry-pick, revert, conflicts and stashes for the panel. */
-export function historyAnswers(repository: ServedRepository): HistoryAnswers {
+/** In-memory merge, rebase, cherry-pick, revert, conflicts, stashes and uncommitted changes for the panel. */
+export function historyAnswers(repository: ServedRepository): HistoryAnswers & ChangesAnswers {
   const stashes: StashEntry[] = Array.from({ length: repository.state.stashCount }, (_, index) => ({
     index,
     hash: `${index}`.padEnd(40, "a"),
@@ -154,7 +157,8 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
   }
 
   function finish(): void {
-    repository.state = { ...repository.state, operation: null, changedFiles: 0, untrackedFiles: 0 };
+    repository.state = { ...repository.state, operation: null };
+    setChanges(repository, noChanges());
     files = [];
     resolved = [];
     bump();
@@ -175,6 +179,7 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
   const done = async () => ok({ kind: "done" as const, commit: headCommit() });
 
   return {
+    ...changesAnswers(repository, read),
     async "history.review"({ action, commit, mainline }) {
       const target = chipOf(commit);
       const [first, second] = commitAt(commit)?.parents ?? [];
@@ -220,12 +225,11 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
       }
       if (summary && summary.kind !== "am" && summary.kind !== "bisect") {
         repository.state = { ...repository.state, operation: { ...summary, conflicts: files.length } };
+        const { changes } = repository;
+        setChanges(repository, { ...changes, staged: [...changes.staged, { path, kind: "modified" }] });
       }
       bump();
       return ok({ kind: "stopped" });
-    },
-    async "conflict.open"() {
-      return ok({ kind: "opened" });
     },
     async "stash.list"() {
       return ok({ entries: stashes.map((entry, index) => ({ ...entry, index })) });
@@ -233,6 +237,7 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
     async "stash.save"({ message, includeUntracked }) {
       const { operation, changedFiles, untrackedFiles, head } = repository.state;
       if (operation) return ok({ kind: "busy" });
+      const untracked = includeUntracked ? [] : repository.changes.untracked;
       const left = includeUntracked ? 0 : untrackedFiles;
       if (changedFiles === left) return ok({ kind: "nothing" });
       stashes.unshift({
@@ -245,7 +250,8 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
         files: ["internal/webhook/sender.go"],
         fileCount: 1,
       });
-      repository.state = { ...repository.state, changedFiles: left, untrackedFiles: left, stashCount: stashes.length };
+      repository.state = { ...repository.state, stashCount: stashes.length };
+      setChanges(repository, { ...noChanges(), untracked });
       bump();
       return ok({ kind: "done" });
     },
@@ -255,8 +261,8 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
       if (!entry || entry.hash !== hash) return ok({ kind: "moved" });
       if (drop) stashes.splice(index, 1);
       // Untracked files that were not stashed are still there, beside the one of the stash.
-      const changedFiles = repository.state.untrackedFiles + 1;
-      repository.state = { ...repository.state, changedFiles, stashCount: stashes.length };
+      repository.state = { ...repository.state, stashCount: stashes.length };
+      setChanges(repository, { ...repository.changes, staged: [], unstaged: STASHED });
       bump();
       return ok({ kind: "done" });
     },
@@ -279,8 +285,8 @@ export function historyAnswers(repository: ServedRepository): HistoryAnswers {
         head: { kind: "branch", name, commit },
         branches: [...repository.state.branches, { name, commit, at: 1 }],
         stashCount: stashes.length,
-        changedFiles: repository.state.untrackedFiles + 1,
       };
+      setChanges(repository, { ...repository.changes, staged: [], unstaged: STASHED });
       bump();
       return ok({ kind: "done" });
     },

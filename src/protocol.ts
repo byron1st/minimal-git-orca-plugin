@@ -128,9 +128,9 @@ export type RepoState = {
   tagsTruncated: boolean;
   worktrees: Worktree[];
   remotes: string[];
-  /** Entries of `git status`. */
+  /** Each file once, those in new folders too. A renamed file counts as two: the old and the new path. */
   changedFiles: number;
-  /** Those of them that Git does not track. A new folder counts as one. */
+  /** Those of them that Git does not track. */
   untrackedFiles: number;
   /** The operation of this worktree, or null when none is in progress and no conflict is unresolved. */
   operation: OperationSummary | null;
@@ -549,7 +549,114 @@ export type OperationStep =
   | { kind: "markers"; files: string[]; filesTruncated?: true }
   | { kind: "unresolved" };
 
-export type OpenedConflict = { kind: "opened" } | { kind: "refused"; path: string; detail: string };
+export type OpenedFile = { kind: "opened" } | { kind: "refused"; path: string; detail: string };
+
+/**
+ * A file with staged and unstaged changes is in both of those. `untracked` has the files that were added with
+ * `--intent-to-add` too, also when they are gone from the disk since then (`deleted`).
+ */
+export const CHANGE_SECTIONS = ["staged", "unstaged", "untracked"] as const;
+export type ChangeSection = (typeof CHANGE_SECTIONS)[number];
+
+export type ChangedEntry = {
+  path: string;
+  /**
+   * `submodule`: another commit is checked out in it. `submoduleInside`: only files in it have changed, and there is
+   * nothing to stage. `repository`: another repository that is no submodule, also one in the place of a tracked file.
+   */
+  kind: "modified" | "deleted" | "added" | "renamed" | "submodule" | "submoduleInside" | "repository";
+  /** The path before a rename. Only a staged file whose contents did not change counts as renamed. */
+  from?: string;
+  /** A submodule that is new or gone, or a file in the place of one. */
+  isSubmodule?: true;
+};
+
+export type ChangeList = {
+  /** The first `MAX_CHANGED_FILES`, or fewer when they do not fit in the response. */
+  files: ChangedEntry[];
+  /** The two numbers are about all files. */
+  count: number;
+  /** How many can be staged or unstaged. */
+  movable: number;
+};
+
+export type ChangesRead = {
+  /** Stands for HEAD, the current branch and all that is staged. Pass it to `changes.commit`. */
+  token: string;
+  /** `RepoState.changedFiles`, but with a renamed file as one. */
+  total: number;
+  sections: Record<ChangeSection, ChangeList>;
+  /** What is in progress, with the conflicts. Nothing can be staged, discarded or committed then. */
+  operation: OperationRead | null;
+  /** Of all, not only those in `operation`. */
+  conflicts: number;
+};
+
+/** Files as the user picked them. `all` takes whole sections, with the files that were left out of the response. */
+export type ChangePick = { files: { section: ChangeSection; path: string }[]; all: ChangeSection[] };
+
+/** Whether a file can be staged, or unstaged when it is. A list with `all` leaves out the others. */
+export const canMove = ({ kind }: ChangedEntry) => kind !== "repository" && kind !== "submoduleInside";
+
+export const canDiscard = (section: ChangeSection, { kind, isSubmodule }: ChangedEntry) =>
+  !isSubmodule &&
+  (section === "unstaged" ? kind === "modified" || kind === "deleted" : section === "untracked" && kind === "added");
+
+export type Staging =
+  /**
+   * `kept`: files that were picked and stay staged, because only Git still has what is staged of them: new ones that are
+   * gone from the disk, and when unstaging, edited ones too. `files` are the first of them.
+   */
+  | ({ kind: "done"; kept?: { files: string[]; count: number } } & Done)
+  /** None of the files is there anymore. */
+  | { kind: "moved" }
+  | { kind: "busy" };
+
+export type DiscardReview =
+  | {
+      kind: "ready";
+      /** Stands for the files and what is in them. */
+      token: string;
+      /** The first `MAX_CHANGED_FILES`, or fewer when they do not fit in the response. */
+      files: string[];
+      /** Of all, not only those in `files`. */
+      count: number;
+      /** How many of these also have a staged version, which they go back to. */
+      stagedCount: number;
+      /** How many untracked files could be deleted now, picked or not. */
+      untrackedCount: number;
+    }
+  | { kind: "moved" }
+  | { kind: "busy" };
+
+export type Discarded =
+  | ({ kind: "done" } & Done)
+  /** Git stopped on the way, or some files still have changes. The lists have at most `MAX_CHANGED_FILES`. */
+  | {
+      kind: "partial";
+      deleted: number;
+      restored: number;
+      /** Those that are gone from the disk now. Git still has the version that they were to go back to. */
+      missing: string[];
+      /** Those that are as they were, or still have changes. */
+      left: string[];
+      filesTruncated?: true;
+      error?: AppError;
+    }
+  /** The files, or what is in them, are not what the user saw. Nothing was discarded. */
+  | { kind: "moved" }
+  | { kind: "busy" };
+
+export type Committed =
+  /** `files` are those of the commit. `isChanged`: a hook has committed something else than what was staged. */
+  | ({ kind: "done"; files: number; isChanged?: true } & Done)
+  /** HEAD or what is staged is not what the user saw. `head`: another branch is current. */
+  | { kind: "moved"; head?: true }
+  | { kind: "nothing" }
+  | { kind: "noIdentity" }
+  /** Nothing was committed. `isHook`: a hook has stopped it, and `detail` is what it said. */
+  | { kind: "refused"; isHook?: true; detail?: string }
+  | { kind: "busy" };
 
 export type StashEntry = {
   index: number;
@@ -595,7 +702,7 @@ declare module "orca" {
     "workspace.focused": { input: undefined; output: Result<{ id: string; name: string }> };
     "repo.open": { input: WorkspaceInput; output: Result<RepoInfo> };
     "repo.state": { input: WorkspaceInput; output: Result<RepoState> };
-    /** Whether HEAD, a ref, an upstream, a worktree, a remote, changed files, the operation or stashes differ from `fingerprint`. */
+    /** Whether HEAD, a ref, an upstream, a worktree, a remote, changed files, what is staged, the operation or stashes differ from `fingerprint`. */
     "repo.check": { input: WorkspaceInput & { fingerprint: string }; output: Result<{ changed: boolean }> };
     "graph.page": { input: WorkspaceInput & { skip: number; limit: number }; output: Result<GraphPage> };
     "graph.search": { input: SearchInput; output: Result<SearchPart> };
@@ -667,7 +774,23 @@ declare module "orca" {
       input: WorkspaceInput & { token: string; path: string; side?: ConflictSide };
       output: Result<OperationStep>;
     };
-    "conflict.open": { input: WorkspaceInput & { path: string }; output: Result<OpenedConflict> };
+    /** Opens a file of the worktree in the editor of Orca. */
+    "file.open": { input: WorkspaceInput & { path: string }; output: Result<OpenedFile> };
+    "changes.read": { input: WorkspaceInput; output: Result<ChangesRead> };
+    /** Only `unstaged` and `untracked` files. */
+    "changes.stage": { input: WorkspaceInput & { pick: ChangePick }; output: Result<Staging> };
+    /** Only `staged` files. */
+    "changes.unstage": { input: WorkspaceInput & { pick: ChangePick }; output: Result<Staging> };
+    /** What `changes.discard` would do. Never for `staged` files. Reads all of the files. */
+    "changes.review": { input: WorkspaceInput & { pick: ChangePick }; output: Result<DiscardReview> };
+    /** Takes files back to their staged version, or else to the last commit, and deletes untracked ones. */
+    "changes.discard": { input: WorkspaceInput & { pick: ChangePick; token: string }; output: Result<Discarded> };
+    /** Commits all that is staged. */
+    /** `branch` is the current one as the user saw it, null when HEAD is detached. */
+    "changes.commit": {
+      input: WorkspaceInput & { token: string; branch: string | null; message: string };
+      output: Result<Committed>;
+    };
     "stash.list": { input: WorkspaceInput; output: Result<StashList> };
     "stash.save": {
       input: WorkspaceInput & { message: string; includeUntracked: boolean };

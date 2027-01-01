@@ -4,13 +4,13 @@ import Icon from "./Icon";
 
 type Props = {
   toasts: ToastMessage[];
-  /** Above the buttons at the bottom of the conflict screen. */
-  isRaised?: boolean;
+  /** The height of what the bottom of the screen has, which stays free. */
+  above?: number;
   onDismiss(toast: ToastMessage): void;
 };
 
 /** The messages, with the newest at the bottom. */
-export default function Toasts({ toasts, isRaised = false, onDismiss }: Props) {
+export default function Toasts({ toasts, above = 0, onDismiss }: Props) {
   const list = useRef<HTMLDivElement>(null);
   const newest = toasts.at(-1);
   // They scroll when they are too many for the panel.
@@ -18,7 +18,7 @@ export default function Toasts({ toasts, isRaised = false, onDismiss }: Props) {
     if (list.current) list.current.scrollTop = list.current.scrollHeight;
   }, [newest]);
   return (
-    <div ref={list} className={isRaised ? "toasts toasts-raised" : "toasts"}>
+    <div ref={list} className="toasts" style={{ bottom: above, maxHeight: `calc(100% - ${above}px)` }}>
       {toasts.map((toast) => (
         <Toast key={toastKey(toast)} toast={toast} onDismiss={() => onDismiss(toast)} />
       ))}

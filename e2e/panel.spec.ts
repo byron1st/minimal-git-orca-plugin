@@ -13,7 +13,7 @@ test("the panel shows the graph without requests outside localhost", async ({ pa
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "orders-api" })).toBeVisible();
   await expect(page.getByText("2 to push, up to date with origin")).toBeVisible();
-  await expect(rows(page).first()).toHaveText("Uncommitted changes (3)Stash…");
+  await expect(rows(page).first()).toHaveText("Uncommitted changes (5)Stash…");
   await expect(rows(page).nth(1)).toContainText("Retry webhook delivery with backoff");
   expect(external).toEqual([]);
 });
@@ -803,9 +803,9 @@ test("a merge from a branch menu finishes, and uncommitted changes can be stashe
   await expect(page.getByText("Merged fix/order-total")).toBeVisible();
 
   await button(page, "Stash…").click();
-  await expect(page.getByRole("dialog", { name: "Stash 2 changes" })).toBeVisible();
-  await page.getByRole("checkbox", { name: /^Include 1 untracked file/ }).check();
   await expect(page.getByRole("dialog", { name: "Stash 3 changes" })).toBeVisible();
+  await page.getByRole("checkbox", { name: /^Include 2 untracked files/ }).check();
+  await expect(page.getByRole("dialog", { name: "Stash 5 changes" })).toBeVisible();
   await confirm(page, "Stash");
   await expect(page.getByText("Stashed the changes")).toBeVisible();
 });
@@ -872,7 +872,7 @@ test("files in the way of a switch offer a stash, and a diverged update offers a
   await expect(page.getByRole("dialog", { name: "Your changes conflict with hotfix/mask-tokens" })).toBeVisible();
   // The offered dialog takes the place of the open one.
   await confirm(page, "Stash changes…");
-  await expect(page.getByRole("dialog", { name: "Stash 2 changes" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Stash 3 changes" })).toBeVisible();
 
   await page.goto("/?scenario=update-diverged");
   await button(page, "Update").click();
@@ -888,7 +888,7 @@ test("a stash offered after an update is saved with its message", async ({ page 
   await button(page, "Update").click();
   await expect(page.getByRole("dialog", { name: "Your changes conflict with origin" })).toBeVisible();
   await confirm(page, "Stash changes…");
-  const dialog = page.getByRole("dialog", { name: "Stash 2 changes" });
+  const dialog = page.getByRole("dialog", { name: "Stash 3 changes" });
   await dialog.getByLabel("Message (optional)").fill("before the update");
   await confirm(page, "Stash");
   await expect(page.getByText("Stashed the changes")).toBeVisible();
@@ -908,7 +908,7 @@ test("files in the way of a new branch offer a stash, which does not create the 
     "internal/log/redact.go",
   ]);
   await confirm(page, "Stash changes…");
-  await expect(page.getByRole("dialog", { name: "Stash 2 changes" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Stash 3 changes" })).toBeVisible();
   await confirm(page, "Stash");
   await expect(page.getByText("Stashed the changes")).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -971,7 +971,7 @@ test("a cherry-pick of a merge commit asks which side to take", async ({ page })
 test("conflicts of a stash have only their files, and fit a narrow sidebar", async ({ page }) => {
   await page.setViewportSize({ width: 280, height: 760 });
   await page.goto("/?scenario=stash-conflicts");
-  await page.getByRole("button", { name: "Resolve" }).click();
+  await page.getByRole("button", { name: "Resolve", exact: true }).click();
   await expect(page.getByRole("heading", { name: "2 files have unresolved conflicts" })).toBeVisible();
   await expect(page.getByText(/it is still in Stashes/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Abort…" })).toHaveCount(0);
@@ -997,11 +997,101 @@ test("a stash becomes a branch from its menu, and another one is applied and del
 
   // The branch has the changes of the stash now, so they can be stashed again.
   await page.getByRole("button", { name: "Stash…", exact: true }).click();
-  await page.getByRole("checkbox", { name: /^Include 1 untracked file/ }).check();
+  await page.getByRole("checkbox", { name: /^Include 2 untracked files/ }).check();
   await confirm(page, "Stash");
   await expect(page.getByText("Stashed the changes")).toBeVisible();
   await page.getByRole("button", { name: /Actions for/ }).click();
   await page.getByRole("menuitem", { name: /^Apply and delete/ }).click();
   await expect(page.getByText("Applied, stash deleted")).toBeVisible();
   await expect(page.getByRole("heading", { name: "No stashes" })).toBeVisible();
+});
+
+test("files are picked, staged and committed, and the graph follows", async ({ page }) => {
+  await page.goto("/");
+  await page.getByTitle("See the changed files").press("Enter");
+  const changes = page.getByRole("main", { name: "Uncommitted changes" });
+  await expect(page.getByRole("button", { name: "Back to the graph" })).toBeFocused();
+  await changes.getByRole("checkbox", { name: "Select jitter.go" }).click();
+  await changes.getByRole("button", { name: "Stage 1" }).click();
+  await expect(changes.getByRole("region", { name: "Staged", exact: true }).getByRole("listitem")).toHaveCount(3);
+  await changes.getByRole("textbox", { name: "Commit message" }).fill("Add jitter to webhook retries");
+  await changes.getByRole("button", { name: "Commit 3 files" }).click();
+
+  const toast = page.getByText("Committed 3 files");
+  await expect(toast).toBeVisible();
+  // The message leaves the commit area free.
+  const [message, area] = [await toast.boundingBox(), await page.locator(".changes-footer").boundingBox()];
+  expect(message!.y + message!.height).toBeLessThan(area!.y);
+  await expect(changes.getByText("3 to push, up to date with origin")).toBeVisible();
+
+  await page.getByRole("button", { name: "Back to the graph" }).click();
+  await expect(rows(page).first()).toHaveText("Uncommitted changes (2)Stash…");
+  await expect(rows(page).nth(1)).toContainText("Add jitter to webhook retries");
+  await expect(page.getByTitle("See the changed files")).toBeFocused();
+});
+
+test("discarding all unstaged edits can delete the new files too", async ({ page }) => {
+  await page.setViewportSize({ width: 280, height: 760 });
+  await page.goto("/");
+  await expect(rows(page).first()).toHaveText(/^Uncommitted.* \(5\)Stash…$/);
+  await page.getByTitle("See the changed files").click();
+  await page.getByRole("button", { name: "More actions for all files" }).click();
+  await page.getByRole("menuitem", { name: "Discard all unstaged…" }).click();
+  await page.getByRole("checkbox", { name: /^Also delete 2 untracked files/ }).check();
+  await page.waitForTimeout(600);
+  await page.getByRole("button", { name: "Discard 3 files" }).click();
+  await expect(page.getByText("Discarded 3 files")).toBeVisible();
+  const changes = page.getByRole("main", { name: "Uncommitted changes" });
+  await expect(changes.getByText("2 changed files")).toBeVisible();
+  await expect(changes.getByRole("region", { name: "Unstaged" })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+});
+
+test("the graph keeps its place behind the changed files, and the message is there again", async ({ page }) => {
+  await page.setViewportSize({ width: 380, height: 300 });
+  await page.goto("/");
+  // By its class, because it has no role while it is out of reach.
+  const graph = page.locator(".graph");
+  const row = page.getByTitle("See the changed files");
+  await row.focus();
+  // Less than a row, so that the button is still in sight.
+  await graph.evaluate((element) => (element.scrollTop = 12));
+  await page.keyboard.press("Space");
+  const message = page.getByRole("textbox", { name: "Commit message" });
+  await message.fill("Half a sentence");
+  expect(await graph.evaluate((element) => element.scrollTop)).toBe(12);
+  await page.getByRole("button", { name: "Back to the graph" }).press("Enter");
+  await expect(row).toBeFocused();
+  expect(await graph.evaluate((element) => element.scrollTop)).toBe(12);
+  await row.click();
+  await expect(message).toHaveValue("Half a sentence");
+});
+
+test("each kind of change fits a narrow sidebar, and a deleted name is struck through", async ({ page }) => {
+  await page.setViewportSize({ width: 280, height: 760 });
+  await page.goto("/?scenario=partial");
+  await page.getByTitle("See the changed files").click();
+  const staged = page.getByRole("region", { name: "Staged", exact: true });
+  await expect(staged.getByText("legacy.go")).toHaveCSS("text-decoration-line", "line-through");
+  await expect(staged.getByText("mask.go", { exact: true })).toHaveCSS("text-decoration-line", "none");
+  await expect(page.getByText("Submodule with changes inside")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+  // The names give way, not the buttons.
+  for (const button of await page.getByRole("button", { name: /^More actions for/ }).all()) {
+    const box = (await button.boundingBox())!;
+    expect(box.x + box.width).toBeLessThanOrEqual(280);
+  }
+});
+
+test("during a merge the changed files only open, and Resolve comes back to them", async ({ page }) => {
+  await page.goto("/?scenario=merging");
+  await page.getByTitle("See the changed files").click();
+  const changes = page.getByRole("main", { name: "Uncommitted changes" });
+  await expect(changes.getByRole("region", { name: "Conflicts" })).toBeVisible();
+  await expect(changes.getByText(/^Continue the merge to commit these files\./)).toBeVisible();
+  await expect(changes.getByRole("checkbox")).toHaveCount(0);
+  await expect(changes.getByRole("textbox")).toHaveCount(0);
+  await changes.getByRole("button", { name: "Resolve", exact: true }).click();
+  await page.getByRole("main", { name: "Conflicts" }).getByRole("button", { name: "Back" }).click();
+  await expect(changes.getByRole("button", { name: "Resolve", exact: true })).toBeFocused();
 });
